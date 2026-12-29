@@ -142,6 +142,9 @@ pub enum ViewerToAgent {
     ShareClipboard(bool),
     /// Text that was copied at the viewer.
     Clipboard(String),
+    /// Show another screen: a position in the last [`AgentToViewer::Screens`]. Pointer positions refer
+    /// to this screen from then on.
+    SelectScreen(u32),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -150,12 +153,31 @@ pub enum AgentToViewer {
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
     Started,
-    /// One H.264 access unit. Its resolution is in the bitstream and can change at any time.
-    Frame(Vec<u8>),
+    /// One H.264 access unit, and which of the screens it shows. Its resolution is in the bitstream and
+    /// can change at any time.
+    Frame {
+        screen: u32,
+        data: Vec<u8>,
+    },
     /// Text that was copied on the computer.
     Clipboard(String),
+    /// Sent at the start and after every change.
+    Screens {
+        all: Vec<Screen>,
+        selected: u32,
+    },
+    /// Where the pointer is on the shown screen, on the same scale as [`InputEvent::PointerMove`]. `None`
+    /// if it is on another screen or hidden.
+    Pointer(Option<(u16, u16)>),
     /// The session is over; the connection closes after this.
     Ended(String),
+}
+
+/// One of the computer's screens. The list goes from left to right.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screen {
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

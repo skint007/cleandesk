@@ -250,3 +250,35 @@ async fn clipboard_goes_both_ways_only_while_shared() {
     session.send_clipboard("end".into());
     until("the last text", || session.take_copied() == Some("remote 2 end".into())).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_screens() {
+    let mut world = world(Access::Unattended, false).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, wake());
+    until("two screens", || session.screens().all.len() == 2).await;
+    assert_eq!(session.screens().selected, 0);
+    until("the pointer", || session.pointer().is_some()).await;
+
+    let held = InputEvent::Key { code: keys::LEFT_SHIFT, pressed: true };
+    session.input().send(held).unwrap();
+    assert_eq!(world.input.recv().await, Some(held));
+    session.select_screen(1);
+    let mut size = None;
+    until("the other screen", || {
+        size = session.take_picture().map(|picture| picture.size).or(size);
+        size == Some([800, 600])
+    })
+    .await;
+    assert_eq!(session.screens().selected, 1);
+    // Keys that were held for the first screen are let go.
+    let released = InputEvent::Key { code: keys::LEFT_SHIFT, pressed: false };
+    assert_eq!(world.input.recv().await, Some(released));
+
+    // There is no such screen, so the first one counts.
+    session.select_screen(7);
+    until("the first screen", || session.take_picture().is_some_and(|p| p.size == [1280, 720])).await;
+    assert_eq!(session.screens().selected, 0);
+}

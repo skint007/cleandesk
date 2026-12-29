@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{connect, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, SESSION_VERSION, Secret, VIDEO_LIMIT,
-    ViewerToAgent, read_msg, write_msg,
+    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, SESSION_VERSION, Screen, Secret,
+    VIDEO_LIMIT, ViewerToAgent, read_msg, write_msg,
 };
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
@@ -27,6 +27,8 @@ pub enum Phase {
 }
 
 pub struct Picture {
+    /// Which of the screens it shows.
+    pub screen: usize,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
 }
@@ -39,13 +41,22 @@ struct Shared {
     share_clipboard: bool,
     /// The newest text copied on the computer that has not been taken yet.
     copied: Option<String>,
+    screens: Screens,
+    pointer: Option<(u16, u16)>,
+}
+
+/// The computer's screens, and which of them is shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Screens {
+    pub all: Vec<Screen>,
+    pub selected: usize,
 }
 
 /// Disconnects when dropped.
 pub struct Session {
     shared: Arc<Mutex<Shared>>,
     input: mpsc::UnboundedSender<InputEvent>,
-    clipboard: mpsc::UnboundedSender<ViewerToAgent>,
+    messages: mpsc::UnboundedSender<ViewerToAgent>,
     task: tokio::task::AbortHandle,
 }
 
@@ -57,13 +68,15 @@ impl Session {
             frames: 0,
             share_clipboard: false,
             copied: None,
+            screens: Screens::default(),
+            pointer: None,
         }));
         let (input, input_rx) = mpsc::unbounded_channel();
-        let (clipboard, clipboard_rx) = mpsc::unbounded_channel();
+        let (messages, messages_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn({
             let shared = shared.clone();
             async move {
-                let channels = Channels { input: input_rx, clipboard: clipboard_rx };
+                let channels = Channels { input: input_rx, messages: messages_rx };
                 let reason = match run(&address, ticket, channels, &shared, &wake).await {
                     Ok(reason) => reason,
                     Err(e) => format!("{e:#}"),
@@ -73,7 +86,7 @@ impl Session {
             }
         })
         .abort_handle();
-        Self { shared, input, clipboard, task }
+        Self { shared, input, messages, task }
     }
 
     pub fn phase(&self) -> Phase {
@@ -99,12 +112,27 @@ impl Session {
         shared.share_clipboard = share;
         shared.copied = None;
         drop(shared);
-        let _ = self.clipboard.send(ViewerToAgent::ShareClipboard(share));
+        let _ = self.messages.send(ViewerToAgent::ShareClipboard(share));
     }
 
     /// Puts text on the computer's clipboard.
     pub fn send_clipboard(&self, text: String) {
-        let _ = self.clipboard.send(ViewerToAgent::Clipboard(text));
+        let _ = self.messages.send(ViewerToAgent::Clipboard(text));
+    }
+
+    pub fn screens(&self) -> Screens {
+        lock(&self.shared).screens.clone()
+    }
+
+    /// Shows another one of [`Self::screens`].
+    pub fn select_screen(&self, screen: usize) {
+        let _ = self.messages.send(ViewerToAgent::SelectScreen(screen as u32));
+    }
+
+    /// Where the pointer is on the shown screen, as in [`InputEvent::PointerMove`]. `None` if it is not
+    /// there.
+    pub fn pointer(&self) -> Option<(u16, u16)> {
+        lock(&self.shared).pointer
     }
 
     /// Text that was copied on the computer since the last call.
@@ -122,7 +150,7 @@ impl Drop for Session {
 /// The background task's ends of the channels in [`Session`].
 struct Channels {
     input: mpsc::UnboundedReceiver<InputEvent>,
-    clipboard: mpsc::UnboundedReceiver<ViewerToAgent>,
+    messages: mpsc::UnboundedReceiver<ViewerToAgent>,
 }
 
 /// Returns the reason the agent gave for ending the session.
@@ -163,8 +191,8 @@ async fn run(
         loop {
             let phase = match read_live(&mut reader, VIDEO_LIMIT).await? {
                 AgentToViewer::Ping => continue,
-                AgentToViewer::Frame(data) => {
-                    video_tx.send(data).await.context("the video decoder stopped")?;
+                AgentToViewer::Frame { screen, data } => {
+                    video_tx.send((screen as usize, data)).await.context("the video decoder stopped")?;
                     continue;
                 }
                 AgentToViewer::Clipboard(text) => {
@@ -173,6 +201,16 @@ async fn run(
                         shared.copied = Some(text);
                         wake();
                     }
+                    continue;
+                }
+                AgentToViewer::Screens { all, selected } => {
+                    lock(shared).screens = Screens { all, selected: selected as usize };
+                    wake();
+                    continue;
+                }
+                AgentToViewer::Pointer(pointer) => {
+                    lock(shared).pointer = pointer;
+                    wake();
                     continue;
                 }
                 AgentToViewer::AwaitingApproval => Phase::AwaitingApproval,
@@ -187,8 +225,8 @@ async fn run(
         loop {
             let msg = tokio::select! {
                 biased;
-                // First, so that a paste right after this uses it.
-                Some(msg) = channels.clipboard.recv() => msg,
+                // First, so that a paste right after copied text uses it.
+                Some(msg) = channels.messages.recv() => msg,
                 Some(event) = channels.input.recv() => ViewerToAgent::Input(event),
                 else => break,
             };
@@ -207,13 +245,13 @@ async fn run(
 
 /// Runs until the connection closes.
 fn decode(
-    mut video: mpsc::Receiver<Vec<u8>>,
+    mut video: mpsc::Receiver<(usize, Vec<u8>)>,
     tx: &mpsc::Sender<ViewerToAgent>,
     shared: &Mutex<Shared>,
     wake: &Wake,
 ) -> Result<()> {
     let mut decoder = Decoder::new()?;
-    while let Some(data) = video.blocking_recv() {
+    while let Some((screen, data)) = video.blocking_recv() {
         if let Some(yuv) = decoder.decode(&data)? {
             let (width, height) = yuv.dimensions();
             if width.max(height) > MAX_SIDE {
@@ -222,7 +260,7 @@ fn decode(
             let mut rgba = vec![0; width * height * 4];
             yuv.write_rgba8(&mut rgba);
             let mut shared = lock(shared);
-            shared.picture = Some(Picture { size: [width, height], rgba });
+            shared.picture = Some(Picture { screen, size: [width, height], rgba });
             shared.frames += 1;
         }
         let _ = tx.blocking_send(ViewerToAgent::Ack);

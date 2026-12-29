@@ -9,7 +9,7 @@ use cleandesk_proto::{
     SESSION_VERSION, ViewerToAgent, keys, read_msg, write_msg,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::flow::Flow;
@@ -17,6 +17,7 @@ use crate::{Agent, Offer, lock, video};
 
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+const POINTER_INTERVAL: Duration = Duration::from_millis(33);
 
 pub(crate) async fn accept(agent: Arc<Agent>, listener: TcpListener) -> Result<()> {
     let handshakes = Handshakes::default();
@@ -118,6 +119,9 @@ async fn session(
     let _notice = agent.backend.announce(&offer.viewer).await;
     tx.send(AgentToViewer::Started).await?;
 
+    let mut next_pointer = tokio::time::Instant::now();
+    desktop.screens.all.mark_changed();
+
     let flow = Arc::new(Flow::new());
     let mut encoder = video::spawn(desktop.frames, flow.clone(), tx.clone());
     let mut held = Held::default();
@@ -141,12 +145,35 @@ async fn session(
                         let _ = desktop.clipboard.set.try_send(text);
                     }
                 }
+                Some(ViewerToAgent::SelectScreen(screen)) => {
+                    // What is held belongs to the old screen.
+                    for event in held.track(InputEvent::ReleaseAll) {
+                        let _ = desktop.input.send(event).await;
+                    }
+                    desktop.screens.selected.send_replace(screen as usize);
+                    desktop.screens.all.mark_changed();
+                }
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. }) => {}
                 None => break Ok("the viewer left"),
             },
             Some(text) = desktop.clipboard.copied.recv() => {
                 if *desktop.clipboard.watch.borrow() {
                     let _ = tx.send(AgentToViewer::Clipboard(text)).await;
+                }
+            }
+            Ok(()) = desktop.screens.all.changed() => {
+                let all = desktop.screens.all.borrow_and_update().clone();
+                let selected = *desktop.screens.selected.borrow();
+                let selected = if selected < all.len() { selected as u32 } else { 0 };
+                let _ = tx.send(AgentToViewer::Screens { all, selected }).await;
+            }
+            moved = pointer_moved(&mut desktop.screens.pointer, next_pointer) => {
+                next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
+                match (moved, tx.try_reserve()) {
+                    (Some(pointer), Ok(slot)) => slot.send(AgentToViewer::Pointer(pointer)),
+                    // The connection is busy. Try again with the position it has by then.
+                    (Some(_), Err(_)) => desktop.screens.pointer.mark_changed(),
+                    (None, _) => {}
                 }
             }
             // The encoder may be waiting for the viewer and not notice either of these.
@@ -163,6 +190,19 @@ async fn session(
         let _ = desktop.input.send(event).await;
     }
     reason
+}
+
+type Pointer = Option<(u16, u16)>;
+
+/// Waits for a movement, but not less than until `earliest`. Never returns `None` in practice: that
+/// would mean that the desktop is gone, which ends the session elsewhere.
+async fn pointer_moved(
+    pointer: &mut watch::Receiver<Pointer>,
+    earliest: tokio::time::Instant,
+) -> Option<Pointer> {
+    tokio::time::sleep_until(earliest).await;
+    pointer.changed().await.ok()?;
+    Some(*pointer.borrow_and_update())
 }
 
 async fn disconnected(incoming: &mut mpsc::Receiver<ViewerToAgent>) {
