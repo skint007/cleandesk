@@ -1,0 +1,50 @@
+# Maintainer: skint007 <archlinux.repose742@passmail.net>
+# Built from source by the `paw` personal repo CI (not the official AUR).
+pkgname=cleandesk
+pkgver=0.0.0
+pkgrel=1
+pkgdesc="Remote desktop for the computers on your own Tailscale network"
+arch=('x86_64')
+url="https://github.com/skint007/cleandesk"
+license=('MIT')
+# The viewer loads some of these only while it runs: libglvnd, libxkbcommon and wayland, and on X11 also
+# libx11, libxcursor, libxi and libxkbcommon-x11.
+depends=('glibc' 'libgcc' 'libglvnd' 'libpipewire' 'libstdc++' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon'
+         'libxkbcommon-x11' 'systemd' 'tailscale' 'wayland' 'xdg-desktop-portal')
+makedepends=('clang' 'git' 'nasm' 'rust')
+optdepends=('xdg-desktop-portal-kde: let this computer be controlled on KDE Plasma')
+# The bundled video encoder is C++, which the Rust linker cannot read if it was built for LTO.
+options=('!debug' '!lto')
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/$pkgname"
+    # The version from Cargo.toml and a git suffix that goes up with every commit, e.g. 0.1.0.r42.a1b2c3d.
+    local v r h
+    v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+    r=$(git rev-list --count HEAD)
+    h=$(git rev-parse --short=7 HEAD)
+    printf '%s.r%s.%s' "$v" "$r" "$h"
+}
+
+prepare() {
+    cd "$srcdir/$pkgname"
+    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    cd "$srcdir/$pkgname"
+    cargo build --release --frozen -p cleandesk-agent -p cleandesk-viewer
+}
+
+package() {
+    cd "$srcdir/$pkgname"
+    install -Dm755 -t "$pkgdir/usr/bin" target/release/cleandesk-{agent,viewer}
+    install -Dm644 -t "$pkgdir/usr/share/applications" packaging/dev.skint007.cleandesk{,.viewer}.desktop
+    # The file in the repository is for a program in the user's own folder.
+    sed 's|%h/.local/bin|/usr/bin|; /^# Install as/d' packaging/app-dev.skint007.cleandesk.service |
+        install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/app-dev.skint007.cleandesk.service"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

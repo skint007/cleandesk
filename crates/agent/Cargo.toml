@@ -27,7 +27,7 @@ ashpd = { version = "0.14.3", features = ["clipboard", "remote_desktop", "screen
 futures-util = "0.3.34"
 ksni = "0.4.0"
 pipewire = "0.10.1"
-rustix = { version = "1.1.7", features = ["event", "fs"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "process"] }
 wayland-client = "0.31.15"
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 zbus = "6.9.0"

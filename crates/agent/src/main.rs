@@ -1,7 +1,9 @@
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use anyhow::bail;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cleandesk_agent::Config;
@@ -36,6 +38,23 @@ enum Command {
         name: Option<String>,
         /// Allow connections without someone here approving each one
         #[arg(long)]
+        unattended: bool,
+    },
+    /// Do everything a newly installed computer needs: approve screen sharing, add it to the directory, and
+    /// start the agent now and at every login. Can be repeated
+    #[cfg(target_os = "linux")]
+    Setup {
+        /// Server name or address, with an optional port. Not needed if the computer is in the directory already
+        #[arg(long, requires = "code")]
+        server: Option<String>,
+        /// Code from `cleandesk-server enroll-code`
+        #[arg(long, requires = "server")]
+        code: Option<String>,
+        /// Name to show in the directory [default: host name]
+        #[arg(long, requires = "code")]
+        name: Option<String>,
+        /// Allow connections without someone here approving each one
+        #[arg(long, requires = "code")]
         unattended: bool,
     },
     /// Approve screen sharing in the desktop's own dialog now, so it does not appear later
@@ -76,6 +95,10 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if matches!(cli.command, Command::Run { .. }) {
+        cleandesk_agent::update::remember_program();
+    }
     match &cli.command {
         #[cfg(windows)]
         Command::Install => {
@@ -132,24 +155,37 @@ async fn run(cli: Cli) -> Result<()> {
     };
 
     match cli.command {
-        Command::Enroll { server, code, name, unattended } => {
-            let name = name.unwrap_or_else(|| {
-                let host = gethostname::gethostname().to_string_lossy().into_owned();
-                // macOS adds this.
-                host.strip_suffix(".local").map(str::to_owned).unwrap_or(host)
-            });
-            let access = if unattended { Access::Unattended } else { Access::Ask };
-            let server = net::server_address(&server);
-            // Before using up the code, so that a failure here can be retried.
-            #[cfg(windows)]
-            if path == Config::default_path()? {
-                cleandesk_agent::service::prepare_data_dir()?;
+        #[cfg(target_os = "linux")]
+        Command::Setup { server, code, name, unattended } => {
+            use cleandesk_agent::setup;
+            if path != Config::default_path()? {
+                bail!("setup does not work with --config, because the service would not use it");
             }
-            let mut config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
-            // What someone here has chosen stays.
-            config.ask_first = Config::load(&path).is_ok_and(|before| before.ask_first);
-            config.save(&path)?;
-            println!("Added to the directory.");
+            setup::check()?;
+            let new = server.zip(code);
+            if new.is_none() && !path.exists() {
+                bail!("this computer is not in a directory yet; add --server and --code");
+            }
+            println!("If your desktop asks, let CleanDesk share the screen and control the computer.");
+            // First, because the code works only once.
+            setup::approve()?;
+            if let Some((server, code)) = new {
+                let known = path.exists();
+                let added = enroll(&path, &server, code, name, unattended).await;
+                if known {
+                    added.context(
+                        "could not add this computer again. If it is in the directory already, run \
+                         `cleandesk-agent setup` without options",
+                    )?;
+                } else {
+                    added?;
+                }
+            }
+            setup::start()?;
+            println!("The CleanDesk agent is running and will start with your desktop.");
+        }
+        Command::Enroll { server, code, name, unattended } => {
+            enroll(&path, &server, code, name, unattended).await?;
             if cfg!(windows) {
                 println!("Next: cleandesk-agent install");
             } else if cfg!(target_os = "macos") {
@@ -175,6 +211,33 @@ async fn run(cli: Cli) -> Result<()> {
         #[cfg(windows)]
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
     }
+    Ok(())
+}
+
+async fn enroll(
+    path: &Path,
+    server: &str,
+    code: String,
+    name: Option<String>,
+    unattended: bool,
+) -> Result<()> {
+    let name = name.unwrap_or_else(|| {
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        // macOS adds this.
+        host.strip_suffix(".local").map(str::to_owned).unwrap_or(host)
+    });
+    let access = if unattended { Access::Unattended } else { Access::Ask };
+    let server = net::server_address(server);
+    // Before using up the code, so that a failure here can be retried.
+    #[cfg(windows)]
+    if path == Config::default_path()? {
+        cleandesk_agent::service::prepare_data_dir()?;
+    }
+    let mut config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
+    // What someone here has chosen stays.
+    config.ask_first = Config::load(path).is_ok_and(|before| before.ask_first);
+    config.save(path)?;
+    println!("Added to the directory.");
     Ok(())
 }
 

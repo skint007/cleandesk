@@ -39,13 +39,40 @@ On the server:
 These two, and the commands under [Access](#access), must use the same database as the running server. With the packaged service, that means
 running them as root with `--db /var/lib/cleandesk/server.db`.
 
-On each Linux computer to control:
+On Arch Linux, install the package from the [paw](https://github.com/skint007/paw) repository. The first line
+adds that repository and is only needed once:
+
+    curl -fsSL https://raw.githubusercontent.com/skint007/paw/main/install.sh | bash
+    sudo pacman -Syu cleandesk
+
+If Tailscale is new there, connect it too:
+
+    sudo systemctl enable --now tailscaled
+    sudo tailscale up
+
+That is all a computer needs to run the viewer. To let it be controlled as well, run this as the user who uses
+the desktop:
+
+    cleandesk-agent setup --server SERVER --code CODE    # add --unattended to skip approval
+
+The desktop asks for permission to share the screen. On KDE, leave "Allow the application to do this without
+asking next time" ticked, or it will ask every time. Updates come with `pacman -Syu`. The agent switches to the
+new version by itself within a few minutes, once nobody is connected.
+
+If CleanDesk was installed by hand before, remove `~/.local/bin/cleandesk-*`,
+`~/.config/systemd/user/app-dev.skint007.cleandesk.service` and
+`~/.local/share/applications/dev.skint007.cleandesk*` first, because these come before the package. Then run
+`cleandesk-agent setup` without options. The computer keeps its place in the directory.
+
+On any other Linux computer to control, copy the program to `~/.local/bin` and the files in `packaging` to
+where their comments say. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,
+or do it step by step:
 
     cleandesk-agent enroll --server SERVER --code CODE   # add --unattended to skip approval
     cleandesk-agent authorize                            # approve the desktop's own dialog once
     cleandesk-agent run                                  # or use packaging/app-dev.skint007.cleandesk.service
 
-If nobody can answer that dialog on KDE, approve CleanDesk ahead of time instead. This works only when the
+If nobody can answer the desktop's dialog on KDE, approve CleanDesk ahead of time instead. This works only when the
 agent runs from the packaged service, because KDE identifies it by the service name:
 
     flatpak permission-set kde-authorized remote-desktop dev.skint007.cleandesk yes

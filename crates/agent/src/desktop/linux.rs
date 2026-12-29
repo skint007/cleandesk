@@ -456,7 +456,8 @@ mod clipboard {
     }
 }
 
-fn token_path() -> Option<PathBuf> {
+/// Where the desktop's approval is kept.
+pub fn token_path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("cleandesk/portal-token"))
 }
 
