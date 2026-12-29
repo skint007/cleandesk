@@ -19,7 +19,7 @@ encryption, so the server and agent listen only on the Tailscale address unless 
 | Windows 11 | yes, including the login screen | not tested |
 | macOS 27 | yes, while someone is signed in | not tested |
 
-Not there yet: choosing between several monitors, copying anything but text, file transfer, sound, the
+Not there yet: seeing several monitors at once, copying anything but text, file transfer, sound, the
 Linux login screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
 
 ## Set up
@@ -91,7 +91,9 @@ to the directory and to new connections; it does not cut off a session that is a
 
 Every session starts in "View only": you see the screen, but nothing you do reaches the other computer, so
 you do not get in the way of someone who is using it. Untick it in the session's bar to take control, and
-tick it again to only watch. The pointer of the other computer is not visible yet.
+tick it again to only watch. While viewing, you also see the other computer's pointer.
+
+If the computer has more than one screen, the bar has a list to choose from.
 
 ## Shortcuts
 

@@ -17,7 +17,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use anyhow::Result;
-use cleandesk_proto::InputEvent;
+use cleandesk_proto::{InputEvent, Screen};
 use tokio::sync::{mpsc, watch};
 
 /// Holds the newest frame. Closes when capture ends.
@@ -28,6 +28,59 @@ pub struct Desktop {
     pub frames: Frames,
     pub input: mpsc::Sender<InputEvent>,
     pub clipboard: Clipboard,
+    pub screens: Screens,
+}
+
+/// The computer's screens, one of which is captured and gets the pointer.
+pub struct Screens {
+    pub all: watch::Receiver<Vec<Screen>>,
+    /// A position in `all`. The first screen counts if there is no such one.
+    pub selected: watch::Sender<usize>,
+    /// Where the pointer is on the selected screen.
+    pub pointer: watch::Receiver<Option<(u16, u16)>>,
+}
+
+/// The platform's side of [`Screens`].
+#[derive(Clone)]
+pub(crate) struct ScreensBackend {
+    pub all: watch::Sender<Vec<Screen>>,
+    pub selected: watch::Receiver<usize>,
+    pub pointer: watch::Sender<Option<(u16, u16)>>,
+}
+
+impl Screens {
+    pub(crate) fn new(selected: usize) -> (Self, ScreensBackend) {
+        let (all_tx, all) = watch::channel(Vec::new());
+        let (selected, selected_rx) = watch::channel(selected);
+        let (pointer_tx, pointer) = watch::channel(None);
+        (
+            Self { all, selected, pointer },
+            ScreensBackend { all: all_tx, selected: selected_rx, pointer: pointer_tx },
+        )
+    }
+}
+
+impl ScreensBackend {
+    /// Picks the selected one of the platform's own descriptions of the screens.
+    pub fn pick<'a, T>(&self, screens: &'a [T]) -> Option<&'a T> {
+        screens.get(*self.selected.borrow()).or(screens.first())
+    }
+
+    pub fn report(&self, all: Vec<Screen>) {
+        self.all.send_if_modified(|current| {
+            let changed = *current != all;
+            *current = all;
+            changed
+        });
+    }
+
+    /// Takes a position relative to a screen of this size.
+    pub fn report_pointer(&self, position: Option<(f64, f64)>, (width, height): (f64, f64)) {
+        let inside = position.filter(|(x, y)| (0.0..width).contains(x) && (0.0..height).contains(y));
+        let scale = |v: f64, size: f64| (v / (size - 1.0).max(1.0) * f64::from(u16::MAX)) as u16;
+        let pointer = inside.map(|(x, y)| (scale(x, width), scale(y, height)));
+        self.pointer.send_if_modified(|current| std::mem::replace(current, pointer) != pointer);
+    }
 }
 
 /// The computer's clipboard. Works until dropped, and does nothing if the platform refused access.
@@ -144,6 +197,16 @@ mod tests {
         assert_eq!((frame.width, frame.height), (2, 2));
         assert_eq!(frame.bgra, [[0u8; 8], [1u8; 8]].concat());
         assert!(Frame::from_rows(&data[..20], 3, 3, 16).is_none());
+    }
+
+    #[test]
+    fn pointer_positions() {
+        let (screens, backend) = Screens::new(0);
+        backend.report_pointer(Some((0.0, 99.0)), (200.0, 100.0));
+        assert_eq!(*screens.pointer.borrow(), Some((0, u16::MAX)));
+        // On the next screen.
+        backend.report_pointer(Some((200.0, 5.0)), (200.0, 100.0));
+        assert_eq!(*screens.pointer.borrow(), None);
     }
 
     #[test]

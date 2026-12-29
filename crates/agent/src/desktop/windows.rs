@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cleandesk_proto::{InputEvent, MouseButton, keys};
+use cleandesk_proto::{InputEvent, MouseButton, Screen, keys};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::*;
@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{Clipboard, Desktop, Frame, clipboard_helper};
+use super::{Clipboard, Desktop, Frame, Screens, ScreensBackend, clipboard_helper};
 use crate::video::frame_channel;
 
 const FRAME_TIME: Duration = Duration::from_millis(33);
@@ -36,20 +36,22 @@ pub async fn open() -> Result<Desktop> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
     let (frame_tx, frames) = frame_channel();
-    std::thread::Builder::new().name("capture".into()).spawn(move || capture(&frame_tx))?;
+    let (screens, backend) = Screens::new(primary_screen());
+    let screen_for_input = backend.clone();
+    std::thread::Builder::new().name("capture".into()).spawn(move || capture(&frame_tx, &backend))?;
     let (input, mut events) = mpsc::channel(256);
     std::thread::Builder::new().name("input".into()).spawn(move || {
         let mut desktop = InputDesktop::default();
         while let Some(event) = events.blocking_recv() {
             desktop.follow();
-            if let Err(e) = inject(event) {
+            if let Err(e) = inject(event, &screen_for_input) {
                 warn!("could not inject input: {e}");
             }
         }
     })?;
     let (clipboard, backend) = Clipboard::new();
     clipboard_helper::start(backend);
-    Ok(Desktop { frames, input, clipboard })
+    Ok(Desktop { frames, input, clipboard, screens })
 }
 
 pub async fn ask(viewer: &str) -> Result<bool> {
@@ -191,25 +193,73 @@ impl Drop for InputDesktop {
     }
 }
 
-/// Publishes the screen whenever it changes, until nobody is watching.
-fn capture(frames: &watch::Sender<Option<Arc<Frame>>>) {
+/// Where the screens are on the desktop that they form together, from left to right.
+fn screen_areas() -> Vec<RECT> {
+    unsafe extern "system" fn add(_: HMONITOR, _: HDC, area: *mut RECT, list: LPARAM) -> i32 {
+        // SAFETY: Windows passes a valid area, and `list` is the vector below.
+        unsafe { (*(list as *mut Vec<RECT>)).push(*area) };
+        TRUE
+    }
+    let mut areas: Vec<RECT> = Vec::new();
+    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(add), (&raw mut areas) as LPARAM) };
+    areas.sort_by_key(|area| (area.left, area.top));
+    areas
+}
+
+/// The main screen always starts at the origin.
+fn primary_screen() -> usize {
+    screen_areas().iter().position(|area| (area.left, area.top) == (0, 0)).unwrap_or(0)
+}
+
+fn size_of_area(area: &RECT) -> (i32, i32) {
+    (area.right - area.left, area.bottom - area.top)
+}
+
+fn report_pointer(screens: &ScreensBackend, area: &RECT) {
+    let mut info: CURSORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<CURSORINFO>() as u32;
+    let known = unsafe { GetCursorInfo(&mut info) } != 0 && info.flags & CURSOR_SHOWING != 0;
+    let position = (info.ptScreenPos.x - area.left, info.ptScreenPos.y - area.top);
+    let (width, height) = size_of_area(area);
+    screens.report_pointer(
+        known.then_some((position.0.into(), position.1.into())),
+        (width.into(), height.into()),
+    );
+}
+
+/// Publishes the selected screen whenever it changes, until nobody is watching.
+fn capture(frames: &watch::Sender<Option<Arc<Frame>>>, screens: &ScreensBackend) {
     let mut desktop = InputDesktop::default();
-    let mut screen: Option<Screen> = None;
+    let mut screen: Option<ScreenCopy> = None;
     let mut failing = false;
     while !frames.is_closed() {
         let started = Instant::now();
-        let size = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        if desktop.follow() || screen.as_ref().is_some_and(|screen| screen.size != size) {
+        let changed_desktop = desktop.follow();
+        let areas = screen_areas();
+        screens.report(
+            areas
+                .iter()
+                .map(size_of_area)
+                .map(|(width, height)| Screen { width: width as u32, height: height as u32 })
+                .collect(),
+        );
+        let Some(area) = screens.pick(&areas).copied() else {
+            std::thread::sleep(FRAME_TIME);
+            continue;
+        };
+        report_pointer(screens, &area);
+        if changed_desktop || screen.as_ref().is_some_and(|screen| !same_area(&screen.area, &area)) {
             screen = None;
         }
         let result = match &mut screen {
             Some(screen) => Ok(screen),
-            None => Screen::open(size).map(|opened| {
-                info!("capturing {}x{}", size.0, size.1);
+            None => ScreenCopy::open(area).map(|opened| {
+                let (width, height) = size_of_area(&area);
+                info!("capturing {width}x{height}");
                 screen.insert(opened)
             }),
         }
-        .and_then(Screen::grab);
+        .and_then(ScreenCopy::grab);
         match result {
             Ok(frame) => {
                 failing = false;
@@ -231,17 +281,22 @@ fn capture(frames: &watch::Sender<Option<Arc<Frame>>>) {
     }
 }
 
-/// The main screen and a bitmap to copy it into.
-struct Screen {
-    size: (i32, i32),
+fn same_area(a: &RECT, b: &RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+/// One screen and a bitmap to copy it into.
+struct ScreenCopy {
+    area: RECT,
     source: HDC,
     memory: HDC,
     bitmap: HBITMAP,
     pixels: *mut c_void,
 }
 
-impl Screen {
-    fn open(size: (i32, i32)) -> io::Result<Self> {
+impl ScreenCopy {
+    fn open(area: RECT) -> io::Result<Self> {
+        let size = size_of_area(&area);
         unsafe {
             let source = GetDC(null_mut());
             let memory = CreateCompatibleDC(source);
@@ -259,7 +314,7 @@ impl Screen {
             let mut pixels = null_mut();
             let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
             // Dropping this on failure releases whatever was created.
-            let screen = Self { size, source, memory, bitmap, pixels };
+            let screen = Self { area, source, memory, bitmap, pixels };
             if source.is_null() || memory.is_null() || bitmap.is_null() || pixels.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -269,9 +324,19 @@ impl Screen {
     }
 
     fn grab(&mut self) -> io::Result<Frame> {
-        let (width, height) = self.size;
+        let (width, height) = size_of_area(&self.area);
         let pixels = unsafe {
-            check(BitBlt(self.memory, 0, 0, width, height, self.source, 0, 0, SRCCOPY))?;
+            check(BitBlt(
+                self.memory,
+                0,
+                0,
+                width,
+                height,
+                self.source,
+                self.area.left,
+                self.area.top,
+                SRCCOPY,
+            ))?;
             GdiFlush();
             // SAFETY: the bitmap is this large and lives as long as `self`; 32-bit rows have no padding.
             std::slice::from_raw_parts(self.pixels.cast::<u8>(), width as usize * height as usize * 4)
@@ -281,7 +346,7 @@ impl Screen {
     }
 }
 
-impl Drop for Screen {
+impl Drop for ScreenCopy {
     fn drop(&mut self) {
         unsafe {
             DeleteDC(self.memory);
@@ -291,7 +356,25 @@ impl Drop for Screen {
     }
 }
 
-fn inject(event: InputEvent) -> io::Result<()> {
+/// Converts a position on the selected screen to one on the desktop that all screens form.
+fn locate(x: u16, y: u16, area: &RECT) -> (i32, i32) {
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let axis = |v: u16, from: i32, size: i32, all_from: i32, all: i32| {
+        let pixel = f64::from(v) / f64::from(u16::MAX) * f64::from(size - 1) + f64::from(from - all_from);
+        (pixel / f64::from((all - 1).max(1)) * f64::from(u16::MAX)).round() as i32
+    };
+    let size = size_of_area(area);
+    (axis(x, area.left, size.0, left, width), axis(y, area.top, size.1, top, height))
+}
+
+fn inject(event: InputEvent, screens: &ScreensBackend) -> io::Result<()> {
     let mouse = |dx, dy, data: i32, flags| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -301,9 +384,11 @@ fn inject(event: InputEvent) -> io::Result<()> {
     // One wheel notch.
     let notches = |v: f32| (v * 120.0).round() as i32;
     let inputs = match event {
-        // Windows uses the same 0..=65535 range across the main screen.
         InputEvent::PointerMove { x, y } => {
-            vec![mouse(x.into(), y.into(), 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)]
+            let areas = screen_areas();
+            let Some(area) = screens.pick(&areas) else { return Ok(()) };
+            let (x, y) = locate(x, y, area);
+            vec![mouse(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]
         }
         InputEvent::PointerButton { button, pressed } => {
             let (down, up, data) = match button {

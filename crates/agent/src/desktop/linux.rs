@@ -10,14 +10,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream};
 use ashpd::desktop::{PersistMode, Session};
-use cleandesk_proto::{InputEvent, MouseButton, write_private};
+use cleandesk_proto::{InputEvent, MouseButton, Screen, write_private};
 use futures_util::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use super::{Clipboard, Desktop};
+use super::{Clipboard, Desktop, Frame, Screens, ScreensBackend};
+use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The portal normally answers within a few milliseconds.
@@ -48,10 +49,10 @@ pub async fn open() -> Result<Desktop> {
             &session,
             SelectSourcesOptions::default()
                 .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
-                // The viewer shows its own pointer, which responds without a round trip. KWin also
-                // does not reliably send a frame when only an embedded pointer moves.
-                .set_cursor_mode(CursorMode::HIDDEN)
-                .set_multiple(false),
+                // Not in the picture, so that the viewer can show its own pointer without a round trip.
+                // We only pass on where it is.
+                .set_cursor_mode(CursorMode::METADATA)
+                .set_multiple(true),
         )
         .await?;
     let granted = remote
@@ -66,22 +67,25 @@ pub async fn open() -> Result<Desktop> {
     {
         warn!("the desktop will ask for approval again next time: {e:#}");
     }
-    let Some(stream) = granted.streams().first() else {
+    let mut targets: Vec<Target> = granted.streams().iter().map(Target::new).collect();
+    if targets.is_empty() {
         bail!("no screen was selected at the computer");
-    };
+    }
+    // The portal does not say which is the main one. Desktops list it first.
+    let main = targets[0].node;
+    targets.sort_by_key(|target| target.position);
+    let main = targets.iter().position(|target| target.node == main).unwrap_or(0);
+    info!(?targets, "portal granted screens");
     if !granted.devices().contains(DeviceType::KEYBOARD | DeviceType::POINTER) {
         warn!("the desktop did not allow full keyboard and mouse control");
     }
 
-    let fd = screencast.open_pipe_wire_remote(&session, Default::default()).await?;
-    let node = stream.pipe_wire_node_id();
-    info!(size = ?stream.size(), position = ?stream.position(), "portal granted a screen");
-    let (stop, frames) = capture::start(fd, node)?;
-    let target = Target {
-        node,
-        size: stream.size().map(|(w, h)| (f64::from(w), f64::from(h))),
-        frames: frames.clone(),
-    };
+    let (screens, screens_backend) = Screens::new(main);
+    screens_backend.report(targets.iter().map(Target::screen).collect());
+    let (frame_tx, frames) = frame_channel();
+    let capture =
+        Capture { screencast, session: session.clone(), frames: frame_tx, screens: screens_backend };
+    let shown = capture.start(&targets).await?;
     let (input, input_rx) = mpsc::channel(256);
     let (clipboard, backend) = Clipboard::new();
     if granted.is_clipboard_enabled()
@@ -92,12 +96,10 @@ pub async fn open() -> Result<Desktop> {
         info!("the desktop does not share its clipboard");
     }
     tokio::spawn(async move {
-        run(&remote, &session, &target, input_rx).await;
-        // Also ends capture, whichever side finished first.
-        let _ = stop.send(());
+        run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });
-    Ok(Desktop { frames, input, clipboard })
+    Ok(Desktop { frames, input, clipboard, screens })
 }
 
 /// Closes the session when dropped. That also removes the portal's dialog if the viewer gives up
@@ -111,30 +113,66 @@ impl Drop for PortalSession {
     }
 }
 
-/// The screen that pointer positions refer to.
+/// A screen that we may capture and point at.
+#[derive(Debug)]
 struct Target {
     node: u32,
-    /// Size in the desktop's logical pixels, which is what the portal expects.
-    size: Option<(f64, f64)>,
-    frames: super::Frames,
+    position: (i32, i32),
+    /// In the desktop's logical pixels, which is what the portal expects for the pointer.
+    size: Option<(i32, i32)>,
 }
 
 impl Target {
-    fn locate(&self, x: u16, y: u16) -> Option<(f64, f64)> {
-        let (width, height) = self.size.or_else(|| {
-            let frame = self.frames.borrow();
-            frame.as_ref().map(|frame| (frame.width as f64, frame.height as f64))
-        })?;
+    fn new(stream: &Stream) -> Self {
+        Self {
+            node: stream.pipe_wire_node_id(),
+            position: stream.position().unwrap_or_default(),
+            size: stream.size(),
+        }
+    }
+
+    fn screen(&self) -> Screen {
+        let (width, height) = self.size.unwrap_or_default();
+        Screen { width: width.max(0) as u32, height: height.max(0) as u32 }
+    }
+
+    fn locate(&self, x: u16, y: u16, frames: &watch::Sender<Option<Arc<Frame>>>) -> Option<(f64, f64)> {
+        let (width, height) = match self.size {
+            Some((width, height)) => (f64::from(width), f64::from(height)),
+            None => {
+                let frame = frames.borrow();
+                frame.as_ref().map(|frame| (frame.width as f64, frame.height as f64))?
+            }
+        };
         let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
         Some((scale(x, width), scale(y, height)))
     }
 }
 
-/// Injects input until the session is dropped or the user stops sharing.
+/// Everything needed to start capturing a screen.
+struct Capture {
+    screencast: Screencast,
+    session: Arc<Session<RemoteDesktop>>,
+    frames: watch::Sender<Option<Arc<Frame>>>,
+    screens: ScreensBackend,
+}
+
+impl Capture {
+    /// Captures the selected screen until the result is dropped.
+    async fn start(&self, targets: &[Target]) -> Result<capture::Running> {
+        let target = self.screens.pick(targets).context("there is no screen")?;
+        let fd = self.screencast.open_pipe_wire_remote(&self.session, Default::default()).await?;
+        capture::start(fd, target.node, self.frames.clone(), self.screens.clone())
+    }
+}
+
+/// Injects input and switches screens until the session is dropped or the user stops sharing.
 async fn run(
     remote: &RemoteDesktop,
     session: &Session<RemoteDesktop>,
-    target: &Target,
+    targets: &[Target],
+    capture: Capture,
+    mut shown: capture::Running,
     mut input: mpsc::Receiver<InputEvent>,
 ) {
     let closed = async {
@@ -171,7 +209,9 @@ async fn run(
                 InputEvent::Key { code, pressed: false } => _ = held.remove(&code),
                 _ => {}
             }
-            match tokio::time::timeout(INJECT_TIMEOUT, inject(remote, session, target, event)).await {
+            let Some(target) = capture.screens.pick(targets) else { return };
+            let inject = inject(remote, session, target, &capture.frames, event);
+            match tokio::time::timeout(INJECT_TIMEOUT, inject).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => warn!("could not inject input: {e:#}"),
                 Err(_) => {
@@ -181,9 +221,24 @@ async fn run(
             }
         }
     };
+    let mut selected = capture.screens.selected.clone();
+    selected.mark_unchanged();
+    let show_selected = async {
+        loop {
+            tokio::select! {
+                Ok(()) = selected.changed() => match capture.start(targets).await {
+                    // Also ends the capture of the screen before.
+                    Ok(running) => shown = running,
+                    Err(e) => return warn!("could not show the other screen: {e:#}"),
+                },
+                () = shown.ended() => return,
+            }
+        }
+    };
     tokio::select! {
         () = closed => info!("screen sharing was stopped from the desktop"),
         () = inject_all => {}
+        () = show_selected => {}
     }
 }
 
@@ -191,12 +246,13 @@ async fn inject(
     remote: &RemoteDesktop,
     session: &Session<RemoteDesktop>,
     target: &Target,
+    frames: &watch::Sender<Option<Arc<Frame>>>,
     event: InputEvent,
 ) -> Result<()> {
     let state = |pressed| if pressed { KeyState::Pressed } else { KeyState::Released };
     match event {
         InputEvent::PointerMove { x, y } => {
-            let Some((x, y)) = target.locate(x, y) else { return Ok(()) };
+            let Some((x, y)) = target.locate(x, y, frames) else { return Ok(()) };
             remote.notify_pointer_motion_absolute(session, target.node, x, y, Default::default()).await?;
         }
         InputEvent::PointerButton { button, pressed } => {
@@ -373,40 +429,61 @@ mod capture {
     use pipewire as pw;
     use pw::properties::properties;
     use pw::spa;
+    use spa::buffer::meta::MetaCursor;
     use spa::param::ParamType;
     use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
     use spa::param::video::{VideoFormat, VideoInfoRaw};
-    use spa::pod::{Pod, Value, serialize::PodSerializer};
-    use spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
-    use tokio::sync::watch;
+    use spa::pod::{ChoiceValue, Object, Pod, Property, Value, serialize::PodSerializer};
+    use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes};
+    use tokio::sync::oneshot;
 
     use super::*;
-    use crate::desktop::{Frame, Frames};
-    use crate::video::frame_channel;
 
     struct State {
         format: VideoInfoRaw,
         frames: watch::Sender<Option<Arc<Frame>>>,
+        screens: ScreensBackend,
     }
 
-    /// Streams on its own thread until told to stop or the stream ends.
-    pub fn start(fd: OwnedFd, node: u32) -> Result<(pw::channel::Sender<()>, Frames)> {
-        let (stop, stopped) = pw::channel::channel();
-        let (frame_tx, frames) = frame_channel();
-        std::thread::Builder::new().name("capture".into()).spawn(move || {
-            if let Err(e) = run(fd, node, frame_tx, stopped) {
-                warn!("screen capture failed: {e:#}");
-            }
-        })?;
-        Ok((stop, frames))
+    /// Stops capturing when dropped.
+    pub struct Running {
+        stop: pw::channel::Sender<()>,
+        ended: oneshot::Receiver<()>,
     }
 
-    fn run(
+    impl Running {
+        /// Waits until capture ends by itself, for example because the screen was unplugged.
+        pub async fn ended(&mut self) {
+            let _ = (&mut self.ended).await;
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+        }
+    }
+
+    /// Streams on its own thread.
+    pub fn start(
         fd: OwnedFd,
         node: u32,
         frames: watch::Sender<Option<Arc<Frame>>>,
-        stopped: pw::channel::Receiver<()>,
-    ) -> Result<()> {
+        screens: ScreensBackend,
+    ) -> Result<Running> {
+        let (stop, stopped) = pw::channel::channel();
+        let (ended_tx, ended) = oneshot::channel();
+        std::thread::Builder::new().name("capture".into()).spawn(move || {
+            let state = State { format: VideoInfoRaw::default(), frames, screens };
+            if let Err(e) = run(fd, node, state, stopped) {
+                warn!("screen capture failed: {e:#}");
+            }
+            let _ = ended_tx.send(());
+        })?;
+        Ok(Running { stop, ended })
+    }
+
+    fn run(fd: OwnedFd, node: u32, state: State, stopped: pw::channel::Receiver<()>) -> Result<()> {
         pw::init();
         let mainloop = pw::main_loop::MainLoopRc::new(None)?;
         let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -426,7 +503,7 @@ mod capture {
             },
         )?;
         let _listener = stream
-            .add_local_listener_with_user_data(State { format: VideoInfoRaw::default(), frames })
+            .add_local_listener_with_user_data(state)
             .state_changed({
                 let mainloop = mainloop.clone();
                 move |_, _, _, new| match new {
@@ -438,29 +515,40 @@ mod capture {
                     _ => {}
                 }
             })
-            .param_changed(|_, state, id, param| {
+            .param_changed(|stream, state, id, param| {
                 if let Some(param) = param
                     && id == ParamType::Format.as_raw()
                 {
                     match state.format.parse(param) {
-                        Ok(_) => info!("capturing {:?}", state.format.size()),
+                        Ok(_) => {
+                            info!("capturing {:?}", state.format.size());
+                            if let Err(e) = ask_for_pointer(stream) {
+                                warn!("the pointer's position will be missing: {e:#}");
+                            }
+                        }
                         Err(e) => warn!("could not read the video format: {e}"),
                     }
                 }
             })
             .process(|stream, state| {
-                // Skip to the newest buffer. The others go back to the compositor on drop.
+                // Skip to the newest picture. The other buffers go back to the compositor on drop.
                 let mut newest = None;
-                while let Some(buffer) = stream.dequeue_buffer() {
-                    newest = Some(buffer);
+                while let Some(mut buffer) = stream.dequeue_buffer() {
+                    if let Some(cursor) = buffer.find_meta::<MetaCursor>() {
+                        report_pointer(state, cursor);
+                    }
+                    // Without a picture, it is only about the pointer.
+                    let has_picture = buffer.datas_mut().first().is_some_and(|data| {
+                        let chunk = data.chunk();
+                        chunk.size() != 0 && !chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED)
+                    });
+                    if has_picture {
+                        newest = Some(buffer);
+                    }
                 }
                 let Some(mut buffer) = newest else { return };
                 let Some(data) = buffer.datas_mut().first_mut() else { return };
                 let chunk = data.chunk();
-                // Zero-sized chunks carry only metadata, such as a cursor movement.
-                if chunk.size() == 0 || chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) {
-                    return;
-                }
                 let (offset, stride) = (chunk.offset() as usize, chunk.stride().max(0) as usize);
                 let size = state.format.size();
                 let frame = data.data().and_then(|bytes| bytes.get(offset..)).and_then(|bytes| {
@@ -518,6 +606,42 @@ mod capture {
             &mut params,
         )?;
         mainloop.run();
+        Ok(())
+    }
+
+    fn report_pointer(state: &State, cursor: &MetaCursor) {
+        let (position, size) = (cursor.position(), state.format.size());
+        // An invalid one stands for a pointer that is hidden or on another screen.
+        let position = cursor.is_valid().then_some((position.x.into(), position.y.into()));
+        state.screens.report_pointer(position, (size.width.into(), size.height.into()));
+    }
+
+    /// Asks for the pointer's position with every buffer.
+    fn ask_for_pointer(stream: &pw::stream::Stream) -> Result<()> {
+        // With room for a picture of the pointer, because compositors expect that.
+        let size = |side: usize| {
+            let bytes = size_of::<spa::sys::spa_meta_cursor>() + size_of::<spa::sys::spa_meta_bitmap>();
+            (bytes + side * side * 4) as i32
+        };
+        let meta = Object {
+            type_: SpaTypes::ObjectParamMeta.as_raw(),
+            id: ParamType::Meta.as_raw(),
+            properties: vec![
+                Property::new(spa::sys::SPA_PARAM_META_type, Value::Id(Id(spa::sys::SPA_META_Cursor))),
+                Property::new(
+                    spa::sys::SPA_PARAM_META_size,
+                    Value::Choice(ChoiceValue::Int(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range { default: size(64), min: size(1), max: size(1024) },
+                    ))),
+                ),
+            ],
+        };
+        let bytes = PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(meta))
+            .context("building the request")?
+            .0
+            .into_inner();
+        stream.update_params(&mut [Pod::from_bytes(&bytes).context("building the request")?])?;
         Ok(())
     }
 }

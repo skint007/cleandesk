@@ -532,6 +532,7 @@ impl Remote {
                             ui.checkbox(&mut self.view_only, "View only")
                                 .on_hover_text("Untick this to use the other computer's mouse and keyboard");
                         }
+                        self.show_screen_picker(ui, phase);
                         // The rest does nothing while viewing.
                         if !self.view_only {
                             ui.checkbox(&mut options.share_clipboard, "Share clipboard")
@@ -566,17 +567,25 @@ impl Remote {
                     let area = ui.available_rect_before_wrap();
                     // Claims its clicks. egui also gives a button those that land just next to it, and the
                     // bar is right above.
-                    ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
+                    let picture =
+                        ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
+                    // Not if a list of the bar is open on top of it.
+                    let free = picture.contains_pointer();
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
                     // Pointer events since the last frame are from before the user took control.
+                    if self.view_only
+                        && let Some(pointer) = self.session.pointer()
+                    {
+                        paint_pointer(ui, rect, pointer);
+                    }
                     if self.view_only || was_viewing {
-                        self.explain_view_only(ui, rect);
+                        self.explain_view_only(ui, rect, free);
                     } else {
-                        self.send_pointer(ui, rect);
+                        self.send_pointer(ui, rect, free);
                     }
                 }
                 _ => {
@@ -592,6 +601,26 @@ impl Remote {
             }
         });
         leave
+    }
+
+    fn show_screen_picker(&mut self, ui: &mut Ui, phase: &Phase) {
+        let screens = self.session.screens();
+        if screens.all.len() < 2 || *phase != Phase::Active {
+            return;
+        }
+        let name = |index: usize| format!("Screen {}", index + 1);
+        let mut selected = screens.selected;
+        egui::ComboBox::from_id_salt("screen").selected_text(name(selected)).width(90.0).show_ui(ui, |ui| {
+            for (index, screen) in screens.all.iter().enumerate() {
+                let text = format!("{} ({}x{})", name(index), screen.width, screen.height);
+                ui.selectable_value(&mut selected, index, text);
+            }
+        });
+        if selected != screens.selected {
+            self.session.select_screen(selected);
+            // Where it was on the old screen says nothing about the new one.
+            self.last_pointer = None;
+        }
     }
 
     fn sync_clipboard(&mut self, ctx: &egui::Context, local: &mut LocalClipboard, share: bool) {
@@ -629,11 +658,12 @@ impl Remote {
     }
 
     /// Tells a user who clicks on the picture or types why nothing happens.
-    fn explain_view_only(&mut self, ui: &Ui, rect: Rect) {
+    fn explain_view_only(&mut self, ui: &Ui, rect: Rect, free: bool) {
         // The first movement after taking control always counts, and buttons were let go.
         self.last_pointer = None;
         self.held_buttons.clear();
-        let clicked = self.view_only
+        let clicked = free
+            && self.view_only
             && ui.input(|i| {
                 i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
             });
@@ -652,9 +682,10 @@ impl Remote {
         ui.painter().galley(area.min, text, Color32::WHITE);
     }
 
-    fn send_pointer(&mut self, ui: &Ui, rect: Rect) {
+    /// `free` says whether the pointer is on the picture with nothing on top.
+    fn send_pointer(&mut self, ui: &Ui, rect: Rect, free: bool) {
         let send = |event| _ = self.session.input().send(event);
-        let hovering = ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| rect.contains(pos));
+        let hovering = free && ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| rect.contains(pos));
         let mut last_pointer = self.last_pointer;
         let mut held_buttons = std::mem::take(&mut self.held_buttons);
         let mut move_to = |pos| {
@@ -666,7 +697,9 @@ impl Remote {
         ui.input(|i| {
             for event in &i.events {
                 match event {
-                    egui::Event::PointerMoved(pos) if rect.contains(*pos) || !held_buttons.is_empty() => {
+                    egui::Event::PointerMoved(pos)
+                        if (free && rect.contains(*pos)) || !held_buttons.is_empty() =>
+                    {
                         move_to(*pos);
                     }
                     egui::Event::PointerButton { pos, button, pressed, .. } => {
@@ -676,10 +709,10 @@ impl Remote {
                         if let Some(index) = held {
                             held_buttons.remove(index);
                         }
-                        if *pressed && rect.contains(*pos) {
+                        if *pressed && free && rect.contains(*pos) {
                             held_buttons.push(*button);
                         }
-                        let counts = if *pressed { rect.contains(*pos) } else { held.is_some() };
+                        let counts = if *pressed { free && rect.contains(*pos) } else { held.is_some() };
                         if counts {
                             move_to(*pos);
                             let button = match button {
@@ -719,6 +752,27 @@ impl Fps {
             self.frames = total;
             self.since = Instant::now();
         }
+    }
+}
+
+/// Draws the other computer's pointer as an arrow, with its tip at the position.
+fn paint_pointer(ui: &Ui, rect: Rect, (x, y): (u16, u16)) {
+    let part = |v: u16| f32::from(v) / f32::from(u16::MAX);
+    let tip = rect.min + vec2(part(x) * rect.width(), part(y) * rect.height());
+    // The arrow in two convex halves, because egui only fills convex shapes.
+    let at = |x: f32, y: f32| tip + vec2(x, y);
+    let halves = [
+        vec![at(0.0, 0.0), at(0.0, 17.0), at(4.0, 13.2)],
+        vec![at(0.0, 0.0), at(4.0, 13.2), at(12.0, 12.0)],
+        vec![at(3.2, 13.0), at(6.2, 19.4), at(8.8, 18.2), at(6.0, 11.8)],
+    ];
+    let painter = ui.painter().with_clip_rect(rect);
+    for half in &halves {
+        let outline = egui::Stroke::new(2.5, Color32::BLACK);
+        painter.add(egui::Shape::convex_polygon(half.clone(), Color32::BLACK, outline));
+    }
+    for half in halves {
+        painter.add(egui::Shape::convex_polygon(half, Color32::WHITE, egui::Stroke::NONE));
     }
 }
 
