@@ -12,7 +12,7 @@ use eframe::egui::{
 
 use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
-use crate::keyboard::Grab;
+use crate::keyboard::{Grab, Target};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::{Settings, Wake};
@@ -76,9 +76,11 @@ struct Remote {
     /// Watching without touching anything. Every session starts like this, so that connecting does not
     /// interrupt someone who is using the computer.
     view_only: bool,
-    /// When the user last tried to click while only viewing.
-    refused_click: Option<Instant>,
+    /// When the user last clicked or pressed a key while only viewing.
+    refused: Option<Instant>,
     last_pointer: Option<(u16, u16)>,
+    /// Buttons that are down because of a press on the picture.
+    held_buttons: Vec<egui::PointerButton>,
     fullscreen: bool,
     fullscreen_since: Instant,
     show_bar: bool,
@@ -104,7 +106,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load(&settings_path);
         let wake: Wake = Arc::new(move || ctx.request_repaint());
-        grab.on_release(wake.clone());
+        grab.on_change(wake.clone());
         let mut app = Self {
             shortcuts: Some(Shortcuts::new(cc)),
             clipboard: LocalClipboard::start(wake.clone()),
@@ -411,7 +413,7 @@ impl App {
     }
 
     fn leave_session(&mut self, ctx: &egui::Context) {
-        self.grab.set(None);
+        self.grab.set(Target::App);
         self.capture_shortcuts(false);
         if self.remote.take().is_some_and(|remote| remote.fullscreen) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -425,9 +427,6 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if let Some(remote) = &mut self.remote {
             let phase = remote.session.phase();
-            // Dialog keys must keep working until there is something to control.
-            let controlling = phase == Phase::Active && !remote.view_only;
-            self.grab.set(controlling.then(|| remote.session.input().clone()));
             let saved = self.settings.as_ref();
             let mut options = Options {
                 share_clipboard: saved.is_some_and(|s| s.share_clipboard),
@@ -436,7 +435,16 @@ impl eframe::App for App {
                 shortcuts_released: self.grab.released(),
             };
             let leave = remote.show(ui, &phase, &mut options);
+            if self.grab.take_refused() {
+                remote.refused = Some(Instant::now());
+            }
             let controlling = phase == Phase::Active && !remote.view_only;
+            // Dialog keys must keep working until there is something to see.
+            self.grab.set(match phase {
+                Phase::Active if controlling => Target::Remote(remote.session.input().clone()),
+                Phase::Active => Target::Nowhere,
+                _ => Target::App,
+            });
             if phase == Phase::Active {
                 remote.sync_clipboard(&ctx, &mut self.clipboard, controlling && options.share_clipboard);
             }
@@ -482,8 +490,9 @@ impl Remote {
             session,
             texture: None,
             view_only: true,
-            refused_click: None,
+            refused: None,
             last_pointer: None,
+            held_buttons: Vec::new(),
             fullscreen: false,
             fullscreen_since: Instant::now(),
             show_bar: true,
@@ -611,17 +620,18 @@ impl Remote {
         self.show_bar
     }
 
-    /// Tells a user who clicks on the picture why nothing happens.
+    /// Tells a user who clicks on the picture or types why nothing happens.
     fn explain_view_only(&mut self, ui: &Ui, rect: Rect) {
-        // The first movement after taking control always counts.
+        // The first movement after taking control always counts, and buttons were let go.
         self.last_pointer = None;
+        self.held_buttons.clear();
         let clicked = ui.input(|i| {
             i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
         });
         if clicked {
-            self.refused_click = Some(Instant::now());
+            self.refused = Some(Instant::now());
         }
-        let Some(left) = self.refused_click.and_then(|at| HINT_TIME.checked_sub(at.elapsed())) else {
+        let Some(left) = self.refused.and_then(|at| HINT_TIME.checked_sub(at.elapsed())) else {
             return;
         };
         ui.ctx().request_repaint_after(left);
@@ -637,6 +647,7 @@ impl Remote {
         let send = |event| _ = self.session.input().send(event);
         let hovering = ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| rect.contains(pos));
         let mut last_pointer = self.last_pointer;
+        let mut held_buttons = std::mem::take(&mut self.held_buttons);
         let mut move_to = |pos| {
             let target = normalize(pos, rect);
             if last_pointer.replace(target) != Some(target) {
@@ -646,12 +657,21 @@ impl Remote {
         ui.input(|i| {
             for event in &i.events {
                 match event {
-                    egui::Event::PointerMoved(pos) if rect.contains(*pos) || i.pointer.any_down() => {
+                    egui::Event::PointerMoved(pos) if rect.contains(*pos) || !held_buttons.is_empty() => {
                         move_to(*pos);
                     }
                     egui::Event::PointerButton { pos, button, pressed, .. } => {
-                        // Releases always count, so dragging out of the picture cannot get stuck.
-                        if rect.contains(*pos) || !pressed {
+                        // A release belongs to its press, wherever it happens. One from a click on the
+                        // bar must not move the remote pointer.
+                        let held = held_buttons.iter().position(|held| held == button);
+                        if let Some(index) = held {
+                            held_buttons.remove(index);
+                        }
+                        if *pressed && rect.contains(*pos) {
+                            held_buttons.push(*button);
+                        }
+                        let counts = if *pressed { rect.contains(*pos) } else { held.is_some() };
+                        if counts {
                             move_to(*pos);
                             let button = match button {
                                 egui::PointerButton::Primary => MouseButton::Left,
@@ -678,6 +698,7 @@ impl Remote {
             }
         });
         self.last_pointer = last_pointer;
+        self.held_buttons = held_buttons;
     }
 }
 

@@ -102,9 +102,9 @@ shortcuts never reach any program, such as Ctrl+Alt+F1.
 
 ## Clipboard
 
-While you are connected, text you copy on one computer can be pasted on the other. The viewer sends its
-own text when a session starts and when you come back to its window, which replaces what was copied on the
-remote computer. Turn this off with "Share clipboard" in the session's bar.
+While you control a computer, text you copy on one of the two can be pasted on the other. The viewer sends
+its own text when you take control and when you come back to its window, which replaces what was copied on
+the remote computer. Turn this off with "Share clipboard" in the session's bar.
 
 Text that a password manager marked as secret is not shared. This does not work for a viewer on X11, where
 there is no such mark. Neither is anything over 1 MB.

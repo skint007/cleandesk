@@ -4,8 +4,8 @@
 //! keyboard we take key events from winit before egui sees them.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use cleandesk_proto::{InputEvent, keys};
@@ -19,54 +19,91 @@ use winit::window::WindowId;
 
 use crate::Wake;
 
-/// Where key presses go. While empty, they go to the app's own interface.
-#[derive(Clone, Default)]
-pub struct Grab(Arc<Mutex<Option<UnboundedSender<InputEvent>>>>, Arc<Released>);
-
-/// Whether the user has given shortcuts back to this computer for now, by tapping Right Ctrl.
+/// Where key presses go.
 #[derive(Default)]
-struct Released {
-    now: AtomicBool,
+pub enum Target {
+    /// To the app's own interface.
+    #[default]
+    App,
+    /// Nowhere, because the user is only watching. Otherwise someone who forgets that and types could
+    /// press buttons in the session's bar.
+    Nowhere,
+    Remote(UnboundedSender<InputEvent>),
+}
+
+#[derive(Clone, Default)]
+pub struct Grab(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    target: Mutex<Target>,
+    /// Goes up when the target becomes another one.
+    changes: AtomicU64,
+    /// The user has given shortcuts back to this computer for now, by tapping Right Ctrl.
+    released: AtomicBool,
+    /// A key went nowhere since the last look.
+    refused: AtomicBool,
     wake: OnceLock<Wake>,
 }
 
 impl Grab {
-    pub fn set(&self, target: Option<UnboundedSender<InputEvent>>) {
-        let mut current = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if target.is_none()
-            && let Some(previous) = &*current
-        {
+    pub fn set(&self, target: Target) {
+        let mut current = self.target();
+        let same = match (&*current, &target) {
+            (Target::Remote(a), Target::Remote(b)) => a.same_channel(b),
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        };
+        if same {
+            return;
+        }
+        if let Target::Remote(previous) = &*current {
             let _ = previous.send(InputEvent::ReleaseAll);
             // The next session starts afresh.
-            self.1.now.store(false, Ordering::Relaxed);
+            self.0.released.store(false, Ordering::Relaxed);
         }
         *current = target;
+        self.0.changes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `wake` is called when [`Self::released`] changes.
-    pub fn on_release(&self, wake: Wake) {
-        let _ = self.1.wake.set(wake);
+    /// `wake` is called when [`Self::released`] changes or a key was refused.
+    pub fn on_change(&self, wake: Wake) {
+        let _ = self.0.wake.set(wake);
     }
 
     pub fn released(&self) -> bool {
-        self.1.now.load(Ordering::Relaxed)
+        self.0.released.load(Ordering::Relaxed)
+    }
+
+    /// Whether the user pressed a key while only watching.
+    pub fn take_refused(&self) -> bool {
+        self.0.refused.swap(false, Ordering::Relaxed)
     }
 
     fn set_released(&self, released: bool) {
-        if self.1.now.swap(released, Ordering::Relaxed) != released
-            && let Some(wake) = self.1.wake.get()
-        {
+        if self.0.released.swap(released, Ordering::Relaxed) != released {
+            self.wake();
+        }
+    }
+
+    fn refuse(&self) {
+        self.0.refused.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = self.0.wake.get() {
             wake();
         }
     }
 
-    fn is_active(&self) -> bool {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
+    fn target(&self) -> MutexGuard<'_, Target> {
+        self.0.target.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn send(&self, event: InputEvent) -> bool {
-        let current = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        current.as_ref().is_some_and(|target| target.send(event).is_ok())
+    fn send(&self, event: InputEvent) {
+        if let Target::Remote(target) = &*self.target() {
+            let _ = target.send(event);
+        }
     }
 }
 
@@ -75,12 +112,14 @@ pub struct WithKeyboard<'a> {
     pub app: EframeWinitApplication<'a>,
     pub grab: Grab,
     keys: Keys,
+    /// [`Shared::changes`] when `keys` was last used.
+    changes: u64,
     tap: Tap,
 }
 
 impl<'a> WithKeyboard<'a> {
     pub fn new(app: EframeWinitApplication<'a>, grab: Grab) -> Self {
-        Self { app, grab, keys: Keys::default(), tap: Tap::default() }
+        Self { app, grab, keys: Keys::default(), changes: 0, tap: Tap::default() }
     }
 }
 
@@ -118,6 +157,11 @@ struct Keys {
 }
 
 impl Keys {
+    /// The keys go somewhere else from now on. What is still down belongs to the old place.
+    fn moved(&mut self) {
+        self.elsewhere.extend(self.sent.drain());
+    }
+
     fn should_send(&mut self, code: u16, pressed: bool, repeat: bool, elsewhere: bool) -> bool {
         if !pressed {
             self.elsewhere.remove(&code);
@@ -145,21 +189,33 @@ impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
                     PhysicalKey::Code(code) => evdev(code),
                     PhysicalKey::Unidentified(_) => None,
                 };
-                let grabbed = self.grab.is_active();
+                let changes = self.grab.0.changes.load(Ordering::Relaxed);
+                if std::mem::replace(&mut self.changes, changes) != changes {
+                    self.keys.moved();
+                }
+                let (remote, app) = match &*self.grab.target() {
+                    Target::App => (false, true),
+                    Target::Nowhere => (false, false),
+                    Target::Remote(_) => (true, false),
+                };
                 // Synthetic presses are keys that were already down when the window got focus.
-                let elsewhere = *is_synthetic || !grabbed;
+                let elsewhere = *is_synthetic || !remote;
                 if let Some(code) = code
                     && self.keys.should_send(code, pressed, key.repeat, elsewhere)
                 {
                     self.grab.send(InputEvent::Key { code, pressed });
                 }
-                if grabbed {
-                    if let Some(code) = code
-                        && !is_synthetic
-                        && self.tap.is_complete(code, pressed, key.repeat)
-                    {
-                        self.grab.set_released(!self.grab.released());
-                    }
+                if remote
+                    && let Some(code) = code
+                    && !is_synthetic
+                    && self.tap.is_complete(code, pressed, key.repeat)
+                {
+                    self.grab.set_released(!self.grab.released());
+                }
+                if !remote && !app && pressed && !is_synthetic {
+                    self.grab.refuse();
+                }
+                if !app {
                     return;
                 }
             }
@@ -288,7 +344,11 @@ mod tests {
         assert!(held.should_send(keys::BACKSPACE, true, false, false));
         assert!(held.should_send(keys::BACKSPACE, true, true, false));
         assert!(held.should_send(keys::BACKSPACE, false, false, false));
-        // Still held when the session ends and another one starts.
+        // Still held when the session ends and another one starts, with or without a repeat in between.
+        assert!(held.should_send(keys::BACKSPACE, true, false, false));
+        held.moved();
+        assert!(!held.should_send(keys::BACKSPACE, true, true, false));
+        assert!(!held.should_send(keys::BACKSPACE, false, false, false));
         assert!(held.should_send(keys::BACKSPACE, true, false, false));
         assert!(!held.should_send(keys::BACKSPACE, true, true, true));
         assert!(!held.should_send(keys::BACKSPACE, true, true, false));
