@@ -57,6 +57,11 @@ pub async fn open() -> Result<Desktop> {
     }
 
     let awake = Awake::start();
+    // macOS does not list sleeping displays, so the main one is only known once they are awake.
+    let waking = Instant::now();
+    while displays().is_empty() && waking.elapsed() < GIVE_UP_AFTER {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let (frame_tx, frames) = frame_channel();
     let (started_tx, started) = oneshot::channel();
     let (capturing, capture_ended) = oneshot::channel::<()>();
