@@ -564,6 +564,9 @@ impl Remote {
             match (&self.texture, phase) {
                 (Some(texture), Phase::Active) => {
                     let area = ui.available_rect_before_wrap();
+                    // Claims its clicks. egui also gives a button those that land just next to it, and the
+                    // bar is right above.
+                    ui.interact(area, ui.id().with("picture"), egui::Sense::click_and_drag());
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);
