@@ -22,6 +22,8 @@ pub fn check() -> Result<()> {
         tailnet_ip().is_some(),
         "Tailscale is not connected; run `sudo systemctl enable --now tailscaled` and `sudo tailscale up` first"
     );
+    // systemd remembers units that have been removed since.
+    let _ = systemctl(&["daemon-reload"]).status();
     // Units in the user's own folder come before those of a package.
     let shown = systemctl(&["show", "--property=ExecStart", "--value", SERVICE]).output();
     let shown = String::from_utf8_lossy(&shown.context("could not run systemctl")?.stdout).into_owned();
@@ -32,7 +34,7 @@ pub fn check() -> Result<()> {
     ensure!(
         program.canonicalize().ok() == this.canonicalize().ok(),
         "{SERVICE} starts {}, but this is {}. If that is from an older installation, remove it and \
-         ~/.config/systemd/user/{SERVICE}, run `systemctl --user daemon-reload`, and try again",
+         ~/.config/systemd/user/{SERVICE}, and try again",
         program.display(),
         this.display()
     );
