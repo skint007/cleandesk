@@ -67,10 +67,12 @@ impl Keys {
             self.elsewhere.remove(&code);
             return self.sent.remove(&code);
         }
-        if self.sent.contains(&code) {
+        if !elsewhere && self.sent.contains(&code) {
             return true;
         }
         if repeat || elsewhere || self.elsewhere.contains(&code) {
+            // It may have been sent to a session that is over by now.
+            self.sent.remove(&code);
             self.elsewhere.insert(code);
             return false;
         }
@@ -200,5 +202,9 @@ mod tests {
         assert!(held.should_send(keys::BACKSPACE, true, false, false));
         assert!(held.should_send(keys::BACKSPACE, true, true, false));
         assert!(held.should_send(keys::BACKSPACE, false, false, false));
+        // Still held when the session ends and another one starts.
+        assert!(held.should_send(keys::BACKSPACE, true, false, false));
+        assert!(!held.should_send(keys::BACKSPACE, true, true, true));
+        assert!(!held.should_send(keys::BACKSPACE, true, true, false));
     }
 }

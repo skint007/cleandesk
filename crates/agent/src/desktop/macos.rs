@@ -471,6 +471,8 @@ struct Injector {
     caps_before: bool,
     /// Caps Lock as the viewer sees it. A simulated press does not switch the real one.
     caps: bool,
+    /// Where the viewer points, and where that was on the screen at the last event.
+    pointer: (u16, u16),
     position: CGPoint,
     /// With the number of the press, in the order they were pressed. A drag belongs to the first.
     held_buttons: Vec<(MouseButton, i64)>,
@@ -496,6 +498,7 @@ impl Injector {
             held_keys: Vec::new(),
             caps_before: caps,
             caps,
+            pointer: (0, 0),
             position: CGPoint::ZERO,
             held_buttons: Vec::new(),
             last_click: None,
@@ -510,12 +513,8 @@ impl Injector {
         let source = source.as_deref();
         let event = match event {
             InputEvent::PointerMove { x, y } => {
-                let screen = CGDisplayBounds(CGMainDisplayID());
-                let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
-                self.position = CGPoint::new(
-                    screen.origin.x + scale(x, screen.size.width),
-                    screen.origin.y + scale(y, screen.size.height),
-                );
+                self.pointer = (x, y);
+                self.position = locate(self.pointer);
                 let dragging = self.held_buttons.first().copied();
                 let kind = match dragging.map(|(button, _)| button) {
                     None => CGEventType::MouseMoved,
@@ -535,6 +534,8 @@ impl Injector {
                 event
             }
             InputEvent::PointerButton { button, pressed } => {
+                // The resolution may have changed since the pointer last moved.
+                self.position = locate(self.pointer);
                 if pressed {
                     self.count_click(button);
                 }
@@ -603,11 +604,9 @@ impl Injector {
         for (button, _) in self.held_buttons.clone() {
             self.inject(InputEvent::PointerButton { button, pressed: false });
         }
-        if self.caps != self.caps_before {
-            // macOS remembers the flags of the last event. This release changes nothing else.
-            self.caps = self.caps_before;
-            self.inject(InputEvent::Key { code: keys::LEFT_META, pressed: false });
-        }
+        // macOS remembers the flags of the last event. This one puts them back, and does nothing else.
+        self.caps = self.caps_before;
+        self.inject(InputEvent::Key { code: keys::LEFT_META, pressed: false });
     }
 
     /// Updates which buttons are held. A release gets the number of its own press.
@@ -637,6 +636,16 @@ impl Injector {
         self.clicks = if repeated { self.clicks + 1 } else { 1 };
         self.last_click = Some(Click { button, position: self.position, time: Instant::now() });
     }
+}
+
+/// The point on the main display for a position from the viewer.
+fn locate((x, y): (u16, u16)) -> CGPoint {
+    let screen = CGDisplayBounds(CGMainDisplayID());
+    let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
+    CGPoint::new(
+        screen.origin.x + scale(x, screen.size.width),
+        screen.origin.y + scale(y, screen.size.height),
+    )
 }
 
 fn set_field(event: Option<&CGEvent>, field: CGEventField, value: i64) {
