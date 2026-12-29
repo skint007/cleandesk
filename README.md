@@ -45,14 +45,24 @@ adds that repository and is only needed once:
     curl -fsSL https://raw.githubusercontent.com/skint007/paw/main/install.sh | bash
     sudo pacman -Syu cleandesk
 
+If Tailscale is new there, connect it too:
+
+    sudo systemctl enable --now tailscaled
+    sudo tailscale up
+
 That is all a computer needs to run the viewer. To let it be controlled as well, run this as the user who uses
 the desktop:
 
     cleandesk-agent setup --server SERVER --code CODE    # add --unattended to skip approval
 
 The desktop asks for permission to share the screen. On KDE, leave "Allow the application to do this without
-asking next time" ticked, or it will ask every time. Updates come with `pacman -Syu`. The agent switches to the new version by itself within a few
-minutes, once nobody is connected.
+asking next time" ticked, or it will ask every time. Updates come with `pacman -Syu`. The agent switches to the
+new version by itself within a few minutes, once nobody is connected.
+
+If CleanDesk was installed by hand before, remove `~/.local/bin/cleandesk-*`,
+`~/.config/systemd/user/app-dev.skint007.cleandesk.service` and
+`~/.local/share/applications/dev.skint007.cleandesk*` first, because these come before the package. Then run
+`cleandesk-agent setup` without options. The computer keeps its place in the directory.
 
 On any other Linux computer to control, copy the program to `~/.local/bin` and the files in `packaging` to
 where their comments say. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,

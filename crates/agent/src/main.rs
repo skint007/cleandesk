@@ -95,6 +95,10 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if matches!(cli.command, Command::Run { .. }) {
+        cleandesk_agent::update::remember_program();
+    }
     match &cli.command {
         #[cfg(windows)]
         Command::Install => {
@@ -166,7 +170,16 @@ async fn run(cli: Cli) -> Result<()> {
             // First, because the code works only once.
             setup::approve()?;
             if let Some((server, code)) = new {
-                enroll(&path, &server, code, name, unattended).await?;
+                let known = path.exists();
+                let added = enroll(&path, &server, code, name, unattended).await;
+                if known {
+                    added.context(
+                        "could not add this computer again. If it is in the directory already, run \
+                         `cleandesk-agent setup` without options",
+                    )?;
+                } else {
+                    added?;
+                }
             }
             setup::start()?;
             println!("The CleanDesk agent is running and will start with your desktop.");

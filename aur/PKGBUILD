@@ -7,9 +7,10 @@ pkgdesc="Remote desktop for the computers on your own Tailscale network"
 arch=('x86_64')
 url="https://github.com/skint007/cleandesk"
 license=('MIT')
-# The viewer loads libglvnd, libxkbcommon and wayland while it runs.
-depends=('glibc' 'libgcc' 'libglvnd' 'libpipewire' 'libstdc++' 'libxkbcommon' 'systemd' 'tailscale' 'wayland'
-         'xdg-desktop-portal')
+# The viewer loads some of these only while it runs: libglvnd, libxkbcommon and wayland, and on X11 also
+# libx11, libxcursor, libxi and libxkbcommon-x11.
+depends=('glibc' 'libgcc' 'libglvnd' 'libpipewire' 'libstdc++' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon'
+         'libxkbcommon-x11' 'systemd' 'tailscale' 'wayland' 'xdg-desktop-portal')
 makedepends=('clang' 'git' 'nasm' 'rust')
 optdepends=('xdg-desktop-portal-kde: let this computer be controlled on KDE Plasma')
 # The bundled video encoder is C++, which the Rust linker cannot read if it was built for LTO.
