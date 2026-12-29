@@ -384,8 +384,11 @@ async fn the_person_at_the_computer_decides() {
     let (address, first) = ticket(&mut directory, &device).await;
     let session = Session::open(address, first, "Anna".into(), wake());
     until("a frame", || session.frames() > 0).await;
-    assert_eq!(status().connected.as_deref(), Some("Anna"));
-    choose(Choice::Disconnect);
+    let (number, name) = status().connected.unwrap();
+    assert_eq!(name, "Anna");
+    // From a menu that was opened during another session.
+    choose(Choice::Disconnect(number + 1));
+    choose(Choice::Disconnect(number));
     assert!(ended(&session).await.contains("ended at the computer"));
     until("nobody", || status().connected.is_none()).await;
 
@@ -416,6 +419,7 @@ async fn the_person_at_the_computer_decides() {
     // They can give it back, and then an admin can change it.
     choose(Choice::Access(Access::Unattended));
     device_where(&mut directory, |d| !d.locked && d.access == Access::Unattended).await;
+    until("the confirmation", || !status().locked && status().access == Some(Access::Unattended)).await;
     directory.send(ViewerToServer::SetAccess { device: id, access: Access::Ask });
     device_where(&mut directory, |d| !d.locked && d.access == Access::Ask).await;
     until("the change", || status().access == Some(Access::Ask)).await;

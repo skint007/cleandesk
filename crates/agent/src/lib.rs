@@ -11,6 +11,7 @@ mod session;
 mod video;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use cleandesk_proto::{
 };
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 pub use config::Config;
@@ -50,8 +51,10 @@ pub(crate) struct Agent {
     status: watch::Sender<Status>,
     /// Set while there is a connection to the server.
     server: Mutex<Option<mpsc::Sender<AgentToServer>>>,
-    /// Someone at the computer wants the session to end.
-    pub ended: Notify,
+    /// Counts them.
+    sessions: AtomicU64,
+    /// The session that someone at the computer wants to end.
+    pub ended: watch::Sender<u64>,
     pub files: files::Files,
 }
 
@@ -62,48 +65,71 @@ impl Agent {
         offers.push(offer);
     }
 
-    fn asks_first(&self) -> bool {
+    pub fn asks_first(&self) -> bool {
         lock(&self.config).ask_first
     }
 
     /// Does what someone at the computer has chosen.
     fn choose(&self, choice: Choice) {
-        match choice {
-            Choice::Disconnect => self.ended.notify_waiters(),
-            Choice::Access(access) => {
-                let server = lock(&self.server).clone();
-                if access == Access::Unattended && server.is_none() {
-                    return warn!("not letting people in without asking: the server cannot be reached");
-                }
-                {
-                    let mut config = lock(&self.config);
-                    config.ask_first = access == Access::Ask;
-                    if let Err(e) = config.save(&self.config_path) {
-                        warn!("the choice is lost when the agent restarts: {e:#}");
-                    }
-                }
-                info!(?access, "chosen at the computer");
-                // Being asked is in effect now. The other only once the server confirms it.
-                if access == Access::Ask {
-                    self.show_access(access);
-                }
+        let server = lock(&self.server).clone();
+        match (choice, server) {
+            (Choice::Disconnect(session), _) => _ = self.ended.send_replace(session),
+            (Choice::Access(Access::Ask), server) => {
+                info!("someone here wants to be asked first");
+                self.set_ask_first(true);
                 if let Some(server) = server {
-                    // If this fails, the connection is about to end. The next login says it again, or shows that
-                    // it is still as before.
-                    let _ = server.try_send(AgentToServer::SetAccess(access));
+                    // If this fails, the connection is about to end. The next login says it again.
+                    let _ = server.try_send(AgentToServer::SetAccess(Access::Ask));
                 }
+            }
+            (Choice::Access(Access::Unattended), Some(server)) => {
+                info!("someone here wants to let people in without asking");
+                // Counts only once the server has confirmed it. Otherwise nobody would keep what was chosen before.
+                if server.try_send(AgentToServer::SetAccess(Access::Unattended)).is_ok() {
+                    self.status.send_modify(|status| status.releasing = true);
+                }
+            }
+            (Choice::Access(Access::Unattended), None) => {
+                warn!("not letting people in without asking: the server cannot be reached");
             }
         }
     }
 
-    fn show_access(&self, access: Access) {
+    /// Notes what the server says is set for this computer.
+    fn access_is(&self, access: Access) {
+        if access == Access::Unattended && self.status.borrow().releasing {
+            self.set_ask_first(false);
+        }
+        let access = if self.asks_first() { Access::Ask } else { access };
         self.status.send_modify(|status| status.access = Some(access));
     }
 
+    fn set_ask_first(&self, ask_first: bool) {
+        let mut config = lock(&self.config);
+        config.ask_first = ask_first;
+        // The computer can have been enrolled again since we started. That must not be undone.
+        let saved = match Config::load(&self.config_path) {
+            Ok(other) if other.id != config.id => Err(anyhow::anyhow!("this computer was enrolled again")),
+            _ => config.save(&self.config_path),
+        };
+        if let Err(e) = saved {
+            warn!("the choice is lost when the agent restarts: {e:#}");
+        }
+        drop(config);
+        self.status.send_modify(|status| {
+            (status.locked, status.releasing) = (ask_first, false);
+            if ask_first {
+                status.access = Some(Access::Ask);
+            }
+        });
+    }
+
     /// Shows in the tray that someone is connected until the result is dropped.
-    pub fn show_connected(&self, name: &str) -> Connected<'_> {
-        self.status.send_modify(|status| status.connected = Some(name.to_owned()));
-        Connected(self)
+    /// The number is for [`Self::ended`].
+    pub fn show_connected(&self, name: &str) -> (u64, Connected<'_>) {
+        let session = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        self.status.send_modify(|status| status.connected = Some((session, name.to_owned())));
+        (session, Connected(self))
     }
 
     /// Tickets work once, and only until they expire.
@@ -142,7 +168,8 @@ impl<'a> Online<'a> {
 impl Drop for Online<'_> {
     fn drop(&mut self) {
         *lock(&self.0.server) = None;
-        self.0.status.send_modify(|status| status.online = false);
+        // Whether the server has heard of the last choice comes out at the next login.
+        self.0.status.send_modify(|status| (status.online, status.releasing) = (false, false));
     }
 }
 
@@ -167,7 +194,8 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
     }
     let address = address.to_string();
     let access = config.ask_first.then_some(Access::Ask);
-    let (status_tx, status) = watch::channel(Status { access, ..Status::default() });
+    let (status_tx, status) =
+        watch::channel(Status { access, locked: config.ask_first, ..Status::default() });
     let (choices_tx, mut choices) = mpsc::unbounded_channel();
     backend.show_tray(Tray { status, choices: choices_tx });
     let agent = Arc::new(Agent {
@@ -175,7 +203,8 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         config_path: path,
         status: status_tx,
         server: Mutex::default(),
-        ended: Notify::new(),
+        sessions: AtomicU64::new(0),
+        ended: watch::Sender::new(0),
         backend,
         offers: Mutex::default(),
         active: Mutex::default(),
@@ -236,9 +265,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
     loop {
         match read_live(&mut reader, CONTROL_LIMIT).await? {
             ServerToAgent::Ping => {}
-            ServerToAgent::Access(access) => {
-                agent.show_access(if agent.asks_first() { Access::Ask } else { access });
-            }
+            ServerToAgent::Access(access) => agent.access_is(access),
             ServerToAgent::Offer { offer, ticket, viewer, access } => {
                 let expires = Instant::now() + TICKET_LIFETIME;
                 agent.add_offer(Offer { ticket, viewer, access, expires });

@@ -1,6 +1,8 @@
 //! The tray icon on Linux desktops that support the StatusNotifierItem protocol. KDE does.
 
-use ksni::menu::{CheckmarkItem, StandardItem};
+use std::time::Duration;
+
+use ksni::menu::{RadioGroup, RadioItem, StandardItem};
 use ksni::{Category, Icon, MenuItem, ToolTip, TrayMethods};
 use tracing::warn;
 
@@ -13,12 +15,24 @@ struct TrayIcon {
 
 /// Shows the icon for as long as there is a status.
 pub(super) async fn show(mut tray: Tray) {
-    let status = tray.status.borrow_and_update().clone();
-    let icon = TrayIcon { status, choices: tray.choices };
-    // The agent often starts before the panel. Then the icon appears once that is there.
-    let handle = match icon.assume_sni_available(true).spawn().await {
-        Ok(handle) => handle,
-        Err(e) => return warn!("there is no icon in the tray: {e}"),
+    let mut failed = false;
+    let handle = loop {
+        let status = tray.status.borrow_and_update().clone();
+        let icon = TrayIcon { status, choices: tray.choices.clone() };
+        // The agent often starts before the panel. Then the icon appears once that is there.
+        match icon.assume_sni_available(true).spawn().await {
+            Ok(handle) => break handle,
+            Err(e) => {
+                // Once is enough for the log.
+                if !std::mem::replace(&mut failed, true) {
+                    warn!("there is no icon in the tray for now: {e}");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if tray.status.has_changed().is_err() {
+            return;
+        }
     };
     while tray.status.changed().await.is_ok() {
         let status = tray.status.borrow_and_update().clone();
@@ -62,32 +76,44 @@ impl ksni::Tray for TrayIcon {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let entry = |entry| match entry {
-            Entry::Separator => MenuItem::Separator,
-            Entry::Text(label) => StandardItem { label, enabled: false, ..StandardItem::default() }.into(),
-            Entry::Action { label, chosen, choice } => {
-                let enabled = choice.is_some();
-                let choose = move |icon: &mut Self, _token| {
-                    if let Some(choice) = choice {
-                        let _ = icon.choices.send(choice);
+        let mut menu = Vec::new();
+        // Those that exclude each other have to be one group. As single items with a tick, KDE takes the tick
+        // away when the user clicks on the one that has it.
+        let mut group: Vec<(RadioItem, Option<Choice>)> = Vec::new();
+        let mut selected = usize::MAX;
+        for entry in self.status.menu() {
+            match entry {
+                Entry::Separator => menu.push(MenuItem::Separator),
+                Entry::Text(label) => {
+                    menu.push(StandardItem { label, enabled: false, ..StandardItem::default() }.into());
+                }
+                Entry::Action { label, chosen: None, choice } => {
+                    let activate = Box::new(move |icon: &mut Self, _token| icon.choose(choice));
+                    let enabled = choice.is_some();
+                    menu.push(StandardItem { label, enabled, activate, ..StandardItem::default() }.into());
+                }
+                Entry::Action { label, chosen: Some(chosen), choice } => {
+                    if chosen {
+                        selected = group.len();
                     }
-                };
-                match chosen {
-                    None => {
-                        StandardItem { label, enabled, activate: Box::new(choose), ..StandardItem::default() }
-                            .into()
-                    }
-                    Some(checked) => CheckmarkItem {
-                        label,
-                        enabled,
-                        checked,
-                        activate: Box::new(choose),
-                        ..CheckmarkItem::default()
-                    }
-                    .into(),
+                    let enabled = choice.is_some();
+                    group.push((RadioItem { label, enabled, ..RadioItem::default() }, choice));
                 }
             }
-        };
-        self.status.menu().into_iter().map(entry).collect()
+        }
+        let (options, choices): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+        let select = Box::new(move |icon: &mut Self, index: usize, _token| {
+            icon.choose(choices.get(index).copied().flatten());
+        });
+        menu.push(RadioGroup { selected, select, options }.into());
+        menu
+    }
+}
+
+impl TrayIcon {
+    fn choose(&self, choice: Option<Choice>) {
+        if let Some(choice) = choice {
+            let _ = self.choices.send(choice);
+        }
     }
 }

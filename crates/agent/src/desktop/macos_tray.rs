@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use cleandesk_proto::Access;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -97,14 +98,21 @@ fn menu(main: MainThreadMarker, status: &Status, chooser: &Chooser) -> Retained<
     menu
 }
 
-const CHOICES: [Choice; 3] = [
-    Choice::Disconnect,
-    Choice::Access(cleandesk_proto::Access::Ask),
-    Choice::Access(cleandesk_proto::Access::Unattended),
-];
-
+/// Choices as numbers, because that is what an item of a menu can carry.
 fn tag(choice: Choice) -> isize {
-    CHOICES.iter().position(|other| *other == choice).map_or(-1, |index| index as isize)
+    match choice {
+        Choice::Access(Access::Ask) => 0,
+        Choice::Access(Access::Unattended) => 1,
+        Choice::Disconnect(session) => session as isize + 2,
+    }
+}
+
+fn choice(tag: isize) -> Option<Choice> {
+    match tag {
+        0 => Some(Choice::Access(Access::Ask)),
+        1 => Some(Choice::Access(Access::Unattended)),
+        _ => Some(Choice::Disconnect(u64::try_from(tag.checked_sub(2)?).ok()?)),
+    }
 }
 
 define_class!(
@@ -120,9 +128,8 @@ define_class!(
     impl Chooser {
         #[unsafe(method(choose:))]
         fn choose(&self, item: &NSMenuItem) {
-            let index = usize::try_from(item.tag()).ok();
-            if let Some(choice) = index.and_then(|index| CHOICES.get(index)) {
-                let _ = self.ivars().send(*choice);
+            if let Some(choice) = choice(item.tag()) {
+                let _ = self.ivars().send(choice);
             }
         }
     }
@@ -133,5 +140,23 @@ impl Chooser {
         let this = Self::alloc(main).set_ivars(choices);
         // SAFETY: the signature of NSObject's `init`.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choices_survive_as_numbers() {
+        for original in [
+            Choice::Access(Access::Ask),
+            Choice::Access(Access::Unattended),
+            Choice::Disconnect(0),
+            Choice::Disconnect(41),
+        ] {
+            assert_eq!(choice(tag(original)), Some(original));
+        }
+        assert_eq!(choice(-1), None);
     }
 }

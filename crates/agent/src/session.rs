@@ -125,10 +125,12 @@ async fn session(
         desktop = prepare => desktop?,
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
-    let ended = agent.ended.notified();
-    tokio::pin!(ended);
-    ended.as_mut().enable();
-    let _connected = agent.show_connected(caller.who());
+    // Someone may have changed their mind while it was opening.
+    if offer.access == Access::Unattended && agent.asks_first() {
+        bail!("someone at the computer now wants to be asked first");
+    }
+    let mut ended = agent.ended.subscribe();
+    let (number, _connected) = agent.show_connected(caller.who());
     let _notice = agent.backend.announce(caller).await;
     let (files, _allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
@@ -207,7 +209,7 @@ async fn session(
     let reason = tokio::select! {
         biased;
         // On its own, because the work can be waiting for a viewer that does not respond.
-        () = &mut ended => Ok("the session was ended at the computer"),
+        _ = ended.wait_for(|ended| *ended == number) => Ok("the session was ended at the computer"),
         reason = work => reason,
     };
     flow.close();

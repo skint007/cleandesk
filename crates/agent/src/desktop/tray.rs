@@ -9,18 +9,22 @@ use tokio::sync::{mpsc, watch};
 pub struct Status {
     /// Whether the directory shows this computer as online.
     pub online: bool,
-    /// Who is connected to this computer.
-    pub connected: Option<String>,
+    /// Who is connected to this computer, and the number of that session.
+    pub connected: Option<(u64, String)>,
     /// `None` until the server has said it.
     pub access: Option<Access>,
+    /// Someone here chose to be asked, so nobody else can change it.
+    pub locked: bool,
+    /// Someone here chose to let people in, but the server has not confirmed it yet.
+    pub releasing: bool,
 }
 
 /// What the person at the computer has chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Access(Access),
-    /// End the session.
-    Disconnect,
+    /// End the session with this number.
+    Disconnect(u64),
 }
 
 /// The two ends that a tray icon needs.
@@ -45,7 +49,7 @@ pub(crate) enum Entry {
 impl Status {
     pub(crate) fn title(&self) -> String {
         match &self.connected {
-            Some(name) => format!("{name} is connected"),
+            Some((_, name)) => format!("{name} is connected"),
             None if self.online => "Nobody is connected".into(),
             None => "Not connected to the server".into(),
         }
@@ -53,23 +57,27 @@ impl Status {
 
     pub(crate) fn menu(&self) -> Vec<Entry> {
         let mut menu = vec![Entry::Text(self.title())];
-        if let Some(name) = &self.connected {
-            let (label, choice) = (format!("Disconnect {name}"), Some(Choice::Disconnect));
+        if let Some((session, name)) = &self.connected {
+            let (label, choice) = (format!("Disconnect {name}"), Some(Choice::Disconnect(*session)));
             menu.push(Entry::Action { label, chosen: None, choice });
         }
         menu.push(Entry::Separator);
         menu.push(Entry::Text("When someone wants to connect:".into()));
-        for (access, label) in
-            [(Access::Ask, "Ask me first"), (Access::Unattended, "Let them in without asking")]
-        {
-            // Being asked works on its own. For the other, the server has to know.
-            let possible = access == Access::Ask || self.online;
-            menu.push(Entry::Action {
-                label: label.into(),
-                chosen: Some(self.access == Some(access)),
-                choice: possible.then_some(Choice::Access(access)),
-            });
-        }
+        let ask = if self.locked { "Ask me first (only you can change this)" } else { "Ask me first" };
+        menu.push(Entry::Action {
+            label: ask.into(),
+            chosen: Some(self.access == Some(Access::Ask) && !self.releasing),
+            choice: Some(Choice::Access(Access::Ask)),
+        });
+        // For this, the server has to know. And not while someone is connected, who could be the one that
+        // is clicking here, to be let in without asking from then on.
+        let possible = self.online && self.connected.is_none() && !self.releasing;
+        let let_in = "Let them in without asking";
+        menu.push(Entry::Action {
+            label: if self.releasing { format!("{let_in} (waiting for the server)") } else { let_in.into() },
+            chosen: Some(self.access == Some(Access::Unattended) || self.releasing),
+            choice: possible.then_some(Choice::Access(Access::Unattended)),
+        });
         menu
     }
 
@@ -125,23 +133,34 @@ mod tests {
     #[test]
     fn menu_shows_what_is_possible() {
         let (ask, let_in) = (Choice::Access(Access::Ask), Choice::Access(Access::Unattended));
+        let parts = |status: &Status| {
+            let menu = choices(status).into_iter().filter(|(_, chosen, _)| chosen.is_some());
+            menu.map(|(_, chosen, choice)| (chosen.unwrap(), choice)).collect::<Vec<_>>()
+        };
         let mut status = Status::default();
-        let menu = choices(&status);
-        assert_eq!(menu[0], ("Ask me first".into(), Some(false), Some(ask)));
-        assert_eq!((menu[1].1, menu[1].2), (Some(false), None));
+        assert_eq!(parts(&status), [(false, Some(ask)), (false, None)]);
+        (status.online, status.access) = (true, Some(Access::Ask));
+        assert_eq!(parts(&status), [(true, Some(ask)), (false, Some(let_in))]);
+        assert_eq!(choices(&status)[0].0, "Ask me first");
+        status.locked = true;
+        assert!(choices(&status)[0].0.contains("only you"));
+        status.releasing = true;
+        assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
 
-        status = Status { online: true, connected: Some("Anna".into()), access: Some(Access::Unattended) };
-        let menu = choices(&status);
-        assert_eq!(menu[0], ("Disconnect Anna".into(), None, Some(Choice::Disconnect)));
-        assert_eq!((menu[1].1, menu[2].1, menu[2].2), (Some(false), Some(true), Some(let_in)));
+        status = Status { online: true, access: Some(Access::Unattended), ..Status::default() };
+        assert_eq!(parts(&status), [(false, Some(ask)), (true, Some(let_in))]);
+        // Whoever is connected could be the one that is using the menu.
+        status.connected = Some((7, "Anna".into()));
+        assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
+        assert_eq!(choices(&status)[0], ("Disconnect Anna".into(), None, Some(Choice::Disconnect(7))));
     }
 
     #[test]
     fn icons_differ() {
         let status = |online, connected: Option<&str>| Status {
             online,
-            connected: connected.map(str::to_owned),
-            access: None,
+            connected: connected.map(|name| (1, name.to_owned())),
+            ..Status::default()
         };
         let icons = [status(true, None), status(false, None), status(true, Some("Anna"))]
             .map(|status| status.icon(22).unwrap().data().to_vec());

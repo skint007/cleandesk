@@ -138,10 +138,8 @@ impl Server {
         spawn_writer(writer, rx, ServerToAgent::Ping);
         let connection = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (kick, kicked) = oneshot::channel();
-        if let Some(access) = self.db.device_access(&id)? {
-            tx.send(ServerToAgent::Access(access)).await?;
-        }
         lock(&self.agents).insert(id.clone(), OnlineAgent { connection, address, tx, _kick: kick });
+        self.tell_access(&id)?;
         self.changed.send_replace(());
         info!(id, "computer online");
 
@@ -152,7 +150,7 @@ impl Server {
                     AgentToServer::SetAccess(access) => {
                         info!(id, ?access, "chosen at the computer");
                         self.db.choose_access(&id, access)?;
-                        self.tell_access(&id).await?;
+                        self.tell_access(&id)?;
                         self.changed.send_replace(());
                     }
                     AgentToServer::OfferReady { offer } => {
@@ -244,12 +242,12 @@ impl Server {
         match change {
             ViewerToServer::Ping | ViewerToServer::Connect { .. } => unreachable!("handled above"),
             ViewerToServer::SetAccess { device, access } => {
-                if !self.db.set_access(&device, access)? {
+                if !self.db.set_access(&device, access)? && self.db.device_access(&device)?.is_some() {
                     let reason =
                         "someone at this computer chose to be asked first; only they can change that";
                     tx.send(ServerToViewer::Rejected(reason.into())).await?;
                 }
-                self.tell_access(&device).await?;
+                self.tell_access(&device)?;
             }
             ViewerToServer::Rename { device, name } => match clean_name(&name) {
                 Some(name) => self.db.rename_device(&device, &name)?,
@@ -265,11 +263,12 @@ impl Server {
     }
 
     /// Tells a computer what is set for it now.
-    async fn tell_access(&self, device: &str) -> Result<()> {
-        let agent = lock(&self.agents).get(device).map(|agent| agent.tx.clone());
-        if let (Some(agent), Some(access)) = (agent, self.db.device_access(device)?) {
+    fn tell_access(&self, device: &str) -> Result<()> {
+        // Locked until it is on its way, so that two changes cannot arrive in the wrong order.
+        let agents = lock(&self.agents);
+        if let (Some(agent), Some(access)) = (agents.get(device), self.db.device_access(device)?) {
             // Fails if it is just leaving. It hears of it when it comes back.
-            let _ = agent.try_send(ServerToAgent::Access(access));
+            let _ = agent.tx.try_send(ServerToAgent::Access(access));
         }
         Ok(())
     }

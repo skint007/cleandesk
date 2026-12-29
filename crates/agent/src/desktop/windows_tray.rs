@@ -97,8 +97,9 @@ fn run(
             ChangeWindowMessageFilterEx(window, msg, MSGFLT_ALLOW, null_mut());
         }
         let mut icon = Icon { window, status, choices, image: null_mut(), added: false, new_taskbar };
-        SetWindowLongPtrW(window, GWLP_USERDATA, (&raw mut icon) as isize);
         icon.update();
+        // Only used through this pointer from here on, until it is taken back.
+        SetWindowLongPtrW(window, GWLP_USERDATA, (&raw mut icon) as isize);
         SetTimer(window, TIMER, 5000, None);
         if ready.send(window as usize).is_ok() {
             let mut msg: MSG = std::mem::zeroed();
@@ -106,8 +107,8 @@ fn run(
                 DispatchMessageW(&msg);
             }
         }
-        icon.remove();
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        icon.remove();
         DestroyWindow(window);
     }
     Ok(())
@@ -136,8 +137,10 @@ impl Icon {
             let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.window).max(96));
             let image = status.icon(size.max(16) as u32).map_or(null_mut(), |icon| to_icon(&icon));
             data.hIcon = image;
-            // Fails while there is no taskbar, for example before anybody has signed in.
-            self.added = Shell_NotifyIconW(if self.added { NIM_MODIFY } else { NIM_ADD }, &data) != 0;
+            // Asks the taskbar rather than remembering whether it has the icon. Windows also announces a new
+            // taskbar when only the scaling has changed, and does not add an icon that is still there.
+            // Both fail while there is no taskbar, for example before anybody has signed in.
+            self.added = Shell_NotifyIconW(NIM_MODIFY, &data) != 0 || Shell_NotifyIconW(NIM_ADD, &data) != 0;
             // Only now, because the taskbar has used the old one until here.
             if !self.image.is_null() {
                 DestroyIcon(self.image);
@@ -234,10 +237,8 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_STATUS => (*icon).update(),
             WM_TIMER if !(*icon).added => (*icon).update(),
             WM_CLOSE => PostQuitMessage(0),
-            msg if msg == (*icon).new_taskbar => {
-                (*icon).added = false;
-                (*icon).update();
-            }
+            // Later, because this can arrive in the middle of an update, which waits for the taskbar.
+            msg if msg == (*icon).new_taskbar => _ = PostMessageW(window, WM_STATUS, 0, 0),
             _ => return DefWindowProcW(window, msg, wparam, lparam),
         }
         0

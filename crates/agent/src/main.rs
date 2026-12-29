@@ -145,7 +145,9 @@ async fn run(cli: Cli) -> Result<()> {
             if path == Config::default_path()? {
                 cleandesk_agent::service::prepare_data_dir()?;
             }
-            let config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
+            let mut config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
+            // What someone here has chosen stays.
+            config.ask_first = Config::load(&path).is_ok_and(|before| before.ask_first);
             config.save(&path)?;
             println!("Added to the directory.");
             if cfg!(windows) {
