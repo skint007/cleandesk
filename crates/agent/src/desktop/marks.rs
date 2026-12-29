@@ -3,6 +3,8 @@
 //! [`Scene`] knows what there is and draws it. Each platform has a [`Surface`] that puts the result on the
 //! screen in a window that clicks pass through.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -75,40 +77,80 @@ impl Attempts {
     }
 }
 
-/// A sender for [`start`], and the other end.
-pub(crate) fn queue() -> (SyncSender<Mark>, Receiver<Mark>) {
-    sync_channel(MAX_WAITING)
+/// Sends marks to the thread that draws them.
+pub struct Marks {
+    sender: SyncSender<Mark>,
+    /// One did not fit.
+    lost: Arc<AtomicBool>,
+}
+
+/// The other end of [`Marks`].
+pub(crate) struct Queue {
+    pub marks: Receiver<Mark>,
+    lost: Arc<AtomicBool>,
+}
+
+impl Marks {
+    pub(crate) fn new() -> (Self, Queue) {
+        let (sender, marks) = sync_channel(MAX_WAITING);
+        let lost = Arc::new(AtomicBool::new(false));
+        (Self { sender, lost: lost.clone() }, Queue { marks, lost })
+    }
+
+    /// Never waits, because the session must not depend on whether drawing works.
+    pub fn send(&self, mut mark: Mark) {
+        if let Mark::Extend(points) = &mut mark {
+            points.truncate(MAX_POINTS);
+            points.shrink_to_fit();
+        }
+        if self.sender.try_send(mark).is_err() {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Queue {
+    /// Brings the scene up to date with everything that has arrived.
+    pub fn apply(&self, scene: &mut Scene, now: Instant) {
+        // Read first. What is sent after a loss can still be waiting, and must not survive it either.
+        let lost = self.lost.swap(false, Ordering::Acquire);
+        for mark in self.marks.try_iter() {
+            scene.apply(mark, now);
+        }
+        if lost {
+            // It could have been the one that takes everything away. Better nothing than something that stays.
+            scene.reset();
+        }
+    }
 }
 
 /// Shows what arrives until the sender is dropped. `open` runs on a new thread.
 pub(crate) fn start<S: Surface>(
     name: String,
     open: impl FnOnce() -> anyhow::Result<S> + Send + 'static,
-) -> SyncSender<Mark> {
-    let (sender, marks) = queue();
+) -> Marks {
+    let (sender, queue) = Marks::new();
     std::thread::spawn(move || {
         match open() {
             Ok(mut surface) => {
-                run(&marks, &mut surface, Scene::new(name));
+                run(&queue, &mut surface, Scene::new(name));
                 surface.hide();
             }
             Err(e) => {
                 warn!("cannot show anything on top of the screen: {e:#}");
                 // So that the sender does not fail.
-                while marks.recv().is_ok() {}
+                while queue.marks.recv().is_ok() {}
             }
         }
     });
     sender
 }
 
-fn run(marks: &Receiver<Mark>, surface: &mut impl Surface, mut scene: Scene) {
+fn run(queue: &Queue, surface: &mut impl Surface, mut scene: Scene) {
     let mut shown: Option<(Place, Pixmap)> = None;
     loop {
         let started = Instant::now();
-        while let Ok(mark) = marks.try_recv() {
-            scene.apply(mark, started);
-        }
+        queue.apply(&mut scene, started);
         scene.expire(started);
         if scene.is_empty() {
             if shown.take().is_some() {
@@ -140,7 +182,7 @@ fn run(marks: &Receiver<Mark>, surface: &mut impl Surface, mut scene: Scene) {
             (None, false) if !scene.is_empty() => RETRY,
             (None, false) => Duration::from_secs(3600),
         };
-        match marks.recv_timeout(wait) {
+        match queue.marks.recv_timeout(wait) {
             Ok(mark) => scene.apply(mark, Instant::now()),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -275,6 +317,14 @@ impl Scene {
                 }
             }
             Mark::Clear => self.clear(),
+        }
+    }
+
+    /// Removes everything, including the pointer.
+    pub fn reset(&mut self) {
+        self.clear();
+        if let Some(pointer) = self.pointer.take() {
+            self.discard(&pointer);
         }
     }
 
@@ -739,6 +789,25 @@ mod tests {
         assert!(!test.is_blank() && test.scene.is_moving());
         test.after(1000).draw();
         assert!(test.is_blank() && test.scene.is_empty());
+    }
+
+    #[test]
+    fn nothing_stays_if_marks_get_lost() {
+        let (marks, queue) = Marks::new();
+        let mut test = Test::new();
+        marks.send(Mark::Pointer { at: Some(MIDDLE), color: RED });
+        marks.send(start(Shape::Pen, false));
+        for _ in 0..2 * MAX_WAITING {
+            marks.send(Mark::Extend(vec![MIDDLE]));
+        }
+        marks.send(Mark::Clear);
+        queue.apply(&mut test.scene, test.now);
+        test.draw();
+        assert!(test.is_blank() && test.scene.is_empty());
+        // And it goes on working.
+        marks.send(Mark::Ping { at: MIDDLE, color: RED });
+        queue.apply(&mut test.scene, test.now);
+        assert_eq!(test.scene.items.len(), 1);
     }
 
     #[test]

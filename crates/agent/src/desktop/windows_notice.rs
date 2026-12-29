@@ -4,6 +4,7 @@
 use std::io;
 use std::ptr::{null, null_mut};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::*;
@@ -21,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::native::{check, wide};
 use crate::service::UserToken;
 
-const ASK_SECONDS: u32 = 30;
+const ASK_TIME: Duration = Duration::from_secs(30);
 const TIMER: usize = 1;
 
 /// Takes a window away when dropped.
@@ -54,7 +55,7 @@ impl Drop for Shown {
 
 /// Returns whether the answer was yes. No answer in time means no, and so does taking the window away.
 pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u32>) -> io::Result<bool> {
-    let mut notice = Notice::new(question, origin.unwrap_or_default(), Some(ASK_SECONDS));
+    let mut notice = Notice::new(question, origin.unwrap_or_default(), Some(Instant::now() + ASK_TIME));
     let (width, padding, gap) = (notice.scale(440), notice.scale(22), notice.scale(8));
     let (button_width, button_height) = (notice.scale(104), notice.scale(34));
     let text = notice.measure(width - 2 * padding);
@@ -88,7 +89,7 @@ pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u
                 return Err(io::Error::last_os_error());
             }
         }
-        SetTimer(window.0, TIMER, 1000, None);
+        SetTimer(window.0, TIMER, 500, None);
         // Does not take the keyboard away. Someone who is typing would answer without having seen it.
         ShowWindow(window.0, SW_SHOWNOACTIVATE);
         MessageBeep(MB_ICONQUESTION);
@@ -175,14 +176,14 @@ struct Notice {
     text: Vec<u16>,
     origin: String,
     /// `None` if this is not a question.
-    seconds: Option<u32>,
+    deadline: Option<Instant>,
     answer: Option<bool>,
     font: HFONT,
     small_font: HFONT,
 }
 
 impl Notice {
-    fn new(text: &str, origin: &str, seconds: Option<u32>) -> Self {
+    fn new(text: &str, origin: &str, deadline: Option<Instant>) -> Self {
         dpi_aware();
         let dpi = main_screen_dpi();
         let font = |percent: i32, weight: i32| unsafe {
@@ -195,13 +196,13 @@ impl Notice {
             font.lfWeight = weight;
             CreateFontIndirectW(&font)
         };
-        let (percent, weight) = if seconds.is_some() { (125, 600) } else { (100, 400) };
+        let (percent, weight) = if deadline.is_some() { (125, 600) } else { (100, 400) };
         Self {
             dark: prefers_dark(),
             dpi: dpi as i32,
             text: wide(text),
             origin: origin.to_owned(),
-            seconds,
+            deadline,
             answer: None,
             font: font(percent, weight),
             small_font: font(100, 400),
@@ -216,9 +217,13 @@ impl Notice {
         if self.dark { &DARK } else { &LIGHT }
     }
 
+    fn time_left(&self) -> Duration {
+        self.deadline.map_or(Duration::ZERO, |deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
     /// The small print.
     fn details(&self) -> Vec<u16> {
-        let seconds = self.seconds.unwrap_or_default();
+        let seconds = self.time_left().as_secs_f32().round();
         let time = format!("Without an answer, nobody is let in. {seconds} seconds left.");
         wide(&if self.origin.is_empty() { time } else { format!("{}\n{time}", self.origin) })
     }
@@ -312,7 +317,7 @@ impl Notice {
             SetBkMode(dc, TRANSPARENT as i32);
             let mut area: RECT = std::mem::zeroed();
             GetClientRect(window, &mut area);
-            if self.seconds.is_some() {
+            if self.deadline.is_some() {
                 let padding = self.scale(22);
                 area = RECT {
                     left: padding,
@@ -362,7 +367,9 @@ impl Notice {
     }
 
     fn settle(&mut self, answer: bool) {
-        // Only the first one counts.
+        // Only the first one counts. A yes can come too late, if the computer was too busy to take the question
+        // away in time.
+        let answer = answer && !self.time_left().is_zero();
         self.answer.get_or_insert(answer);
         unsafe { PostQuitMessage(0) };
     }
@@ -401,9 +408,7 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
             // Declining is what happens if someone presses a key without looking.
             WM_SETFOCUS => _ = SetFocus(GetDlgItem(window, IDNO)),
             WM_TIMER => {
-                let left = (*notice).seconds.unwrap_or_default().saturating_sub(1);
-                (*notice).seconds = Some(left);
-                if left == 0 {
+                if (*notice).time_left().is_zero() {
                     (*notice).settle(false);
                 }
                 InvalidateRect(window, null(), FALSE);

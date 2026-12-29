@@ -81,6 +81,8 @@ struct Remote {
     /// would be meant for the old picture, but land on the new screen.
     awaited_screen: Option<(usize, Instant)>,
     last_pointer: Option<(u16, u16)>,
+    /// Where the pointer was at the end of the last frame.
+    pointer: Option<egui::Pos2>,
     /// Buttons that are down because of a press on the picture.
     held_buttons: Vec<egui::PointerButton>,
     fullscreen: bool,
@@ -513,6 +515,7 @@ impl Remote {
             refused: None,
             awaited_screen: None,
             last_pointer: None,
+            pointer: None,
             held_buttons: Vec::new(),
             fullscreen: false,
             bar: Bar::new(),
@@ -554,9 +557,7 @@ impl Remote {
                     let picture =
                         ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
                     // Not while a list of the bar is open: a click next to it is meant to close it.
-                    let usable = picture.contains_pointer()
-                        && !self.is_switching_screen()
-                        && !egui::Popup::is_any_open(&ctx);
+                    let usable = !self.is_switching_screen() && !egui::Popup::is_any_open(&ctx);
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);
@@ -577,6 +578,7 @@ impl Remote {
                     } else {
                         // The first movement after taking control always counts, and buttons were let go.
                         self.last_pointer = None;
+                        self.pointer = ctx.pointer_latest_pos();
                         self.held_buttons.clear();
                         if self.mode == Mode::Pointing {
                             self.point(ui, rect, &free);
@@ -739,8 +741,9 @@ impl Remote {
     fn send_pointer(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
         let send = |event| _ = self.session.input().send(event);
         // Taken out first, because `free` needs access to the same state.
-        let (events, pointer) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
-        let hovering = pointer.is_some_and(free);
+        let (events, latest) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        // Where it is at each event.
+        let mut pointer = self.pointer;
         let mut last_pointer = self.last_pointer;
         let mut held_buttons = std::mem::take(&mut self.held_buttons);
         let mut move_to = |pos| {
@@ -750,6 +753,13 @@ impl Remote {
             }
         };
         for event in &events {
+            match event {
+                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+                    pointer = Some(*pos)
+                }
+                egui::Event::PointerGone => pointer = None,
+                _ => {}
+            }
             match event {
                 egui::Event::PointerMoved(pos) if free(*pos) || !held_buttons.is_empty() => {
                     move_to(*pos);
@@ -777,7 +787,7 @@ impl Remote {
                         send(InputEvent::PointerButton { button, pressed: *pressed });
                     }
                 }
-                egui::Event::MouseWheel { unit, delta, .. } if hovering => {
+                egui::Event::MouseWheel { unit, delta, .. } if pointer.is_some_and(free) => {
                     let notches = match unit {
                         egui::MouseWheelUnit::Line => *delta,
                         egui::MouseWheelUnit::Point => *delta / 40.0,
@@ -794,6 +804,7 @@ impl Remote {
                 _ => {}
             }
         }
+        self.pointer = latest;
         self.last_pointer = last_pointer;
         self.held_buttons = held_buttons;
     }

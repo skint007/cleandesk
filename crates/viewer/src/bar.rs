@@ -16,6 +16,10 @@ use crate::session::Screens;
 /// How long the pointer has to rest at the edge. The other computer has things up there too, and moving
 /// past must not cover them.
 const DWELL: Duration = Duration::from_millis(250);
+/// How far the pointer may move along the edge while it rests.
+const STILL: f32 = 30.0;
+/// How long the bar waits for a pointer that has left the window at the top.
+const COME_BACK: Duration = Duration::from_millis(1500);
 /// How long the bar stays after the pointer has left it.
 const LINGER: Duration = Duration::from_millis(450);
 /// How close to the edge counts. A window needs more, because the pointer does not stop at its edge.
@@ -62,8 +66,10 @@ impl Mode {
 #[derive(Default)]
 struct Visibility {
     open: bool,
-    /// Since when the pointer has been at the edge.
-    resting: Option<Instant>,
+    /// Since when, and where, the pointer has been at the edge.
+    resting: Option<(Instant, f32)>,
+    /// Since when the pointer has been outside the window.
+    outside: Option<Instant>,
     /// Since when nothing has kept the bar open.
     leaving: Option<Instant>,
     /// Where the pointer was before it left the window.
@@ -89,17 +95,35 @@ impl Visibility {
         let above = |pos: Pos2, distance: f32| {
             around.bar.x_range().contains(pos.x) && pos.y - around.bar.top() <= distance
         };
+        let outside = match around.pointer {
+            Some(_) => Duration::ZERO,
+            None => now - *self.outside.get_or_insert(now),
+        };
+        if around.pointer.is_some() {
+            self.outside = None;
+        }
         let at_edge = match around.pointer {
             Some(pos) => above(pos, edge),
-            // It went over the edge of the window, probably on the way to the bar.
-            None => around.in_window && self.last.is_some_and(|last| above(last, 2.0 * HEIGHT)),
+            // It went over the edge of the window, maybe because it was on the way to the bar. If it was on the
+            // way to somewhere else, it does not come back.
+            None => {
+                around.in_window
+                    && outside < COME_BACK
+                    && self.last.is_some_and(|last| above(last, 2.0 * HEIGHT))
+            }
         };
         self.last = around.pointer.or(self.last);
         let mut wait = None;
         if at_edge && !around.dragging {
-            let resting = now - *self.resting.get_or_insert(now);
-            self.open |= resting >= DWELL;
-            wait = DWELL.checked_sub(resting);
+            let x = self.last.map_or(0.0, |last| last.x);
+            let (since, start) =
+                self.resting.filter(|(_, start)| (x - start).abs() <= STILL).unwrap_or((now, x));
+            self.resting = Some((since, start));
+            self.open |= now - since >= DWELL;
+            wait = DWELL.checked_sub(now - since);
+            if around.pointer.is_none() {
+                wait = wait.or(COME_BACK.checked_sub(outside));
+            }
         } else {
             self.resting = None;
         }
@@ -115,9 +139,13 @@ impl Visibility {
     }
 }
 
-/// The middle closest to this one with which a bar of this width does not stick out.
+/// The middle closest to this one with which a bar of this width does not stick out. If there is not enough
+/// room, the right end is visible, which has the way out.
 fn within(window: Rect, middle: f32, width: f32) -> f32 {
-    let room = ((window.width() - width) / 2.0).max(0.0);
+    let room = (window.width() - width) / 2.0;
+    if room < 0.0 {
+        return window.right() - width / 2.0;
+    }
     middle.clamp(window.center().x - room, window.center().x + room)
 }
 
@@ -163,6 +191,8 @@ pub(crate) struct Bar {
     visibility: Visibility,
     /// From the last time it was shown.
     size: Vec2,
+    /// How wide it is with everything in it.
+    full_width: f32,
     middle: f32,
     /// Open at least until then.
     introduced: Instant,
@@ -173,6 +203,7 @@ impl Bar {
         Self {
             visibility: Visibility::default(),
             size: vec2(420.0, 46.0),
+            full_width: 0.0,
             middle: 0.0,
             introduced: Instant::now(),
         }
@@ -197,6 +228,7 @@ impl Bar {
             ctx.request_repaint_after(introduction);
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos());
+        Click::follow(ctx);
         let place =
             |middle: f32| Rect::from_min_size(pos2(middle - self.size.x / 2.0, picture.top()), self.size);
         // Stays where it is while it is used. Opening the files makes the picture narrower, and moving the bar
@@ -225,8 +257,13 @@ impl Bar {
             return None;
         }
         let top = pos2(self.middle, picture.top() - (1.0 - shown) * (self.size.y + 8.0));
-        let area = floating(ctx, "session bar", top, |ui| contents(ui, status, options));
+        // Without the words, if there is no room for them.
+        let compact = self.full_width > ctx.content_rect().width();
+        let area = floating(ctx, "session bar", top, |ui| contents(ui, status, options, compact));
         self.size = area.response.rect.size();
+        if !compact {
+            self.full_width = self.size.x;
+        }
         let mut action = area.inner;
         if status.active && status.mode == Mode::Pointing {
             let below = top + vec2(0.0, self.size.y);
@@ -274,6 +311,51 @@ fn floating<R>(
         })
 }
 
+/// Where the primary button was last pressed and let go. egui decides what was clicked by where the pointer is at
+/// the end of a frame. With a quick movement that can be a button of the bar, although the click was on the
+/// other computer's screen.
+#[derive(Clone, Copy, Default)]
+struct Click {
+    pressed: Option<Pos2>,
+    released: Option<Pos2>,
+}
+
+impl Click {
+    fn id() -> egui::Id {
+        egui::Id::unique("last click")
+    }
+
+    /// Has to be called once in each frame.
+    fn follow(ctx: &egui::Context) {
+        let mut click: Self = ctx.data(|data| data.get_temp(Self::id())).unwrap_or_default();
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, ..
+                } = event
+                {
+                    *(if *pressed { &mut click.pressed } else { &mut click.released }) = Some(*pos);
+                }
+            }
+        });
+        ctx.data_mut(|data| data.insert_temp(Self::id(), click));
+    }
+
+    /// Whether this was clicked, and the click really was on it.
+    fn on(ui: &Ui, response: &Response) -> bool {
+        let click: Self = ui.data(|data| data.get_temp(Self::id())).unwrap_or_default();
+        // egui also accepts clicks a little next to a button.
+        let area = response.rect.expand(6.0);
+        response.clicked()
+            && [click.pressed, click.released].iter().all(|pos| pos.is_some_and(|pos| area.contains(pos)))
+    }
+}
+
+fn clicked(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> bool {
+    let response = add(ui);
+    Click::on(ui, &response)
+}
+
 /// What to point and draw with.
 fn tools(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
     for (tool, icon, tip) in [
@@ -285,13 +367,13 @@ fn tools(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
         (Tool::Draw(Shape::Circle), icons::CIRCLE, "Circle"),
     ] {
         let look = if pen.tool == tool { Look::Chosen } else { Look::Plain };
-        if button(ui, icon, look, tip).clicked() {
+        if clicked(ui, |ui| button(ui, icon, look, tip)) {
             pen.tool = tool;
         }
     }
     separator(ui);
     for color in MarkColor::ALL {
-        if color_button(ui, color, pen.color == color).clicked() {
+        if clicked(ui, |ui| color_button(ui, color, pen.color == color)) {
             pen.color = color;
         }
     }
@@ -301,11 +383,11 @@ fn tools(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
     } else {
         (Look::Off, "Drawings stay until you clear them")
     };
-    if button(ui, icons::FADE, look, tip).clicked() {
+    if clicked(ui, |ui| button(ui, icons::FADE, look, tip)) {
         pen.fades = !pen.fades;
     }
-    let undo = button(ui, icons::UNDO, Look::Plain, "Undo the last one").clicked();
-    let clear = button(ui, icons::CLEAR, Look::Plain, "Clear everything").clicked();
+    let undo = clicked(ui, |ui| button(ui, icons::UNDO, Look::Plain, "Undo the last one"));
+    let clear = clicked(ui, |ui| button(ui, icons::CLEAR, Look::Plain, "Clear everything"));
     undo.then_some(Mark::Undo).or(clear.then_some(Mark::Clear)).map(Action::Mark)
 }
 
@@ -332,20 +414,22 @@ fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32) {
     painter.rect_filled(line, corners, color);
 }
 
-fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action> {
+fn contents(ui: &mut Ui, status: &Status, options: &mut Options, compact: bool) -> Option<Action> {
     let mut action = None;
-    ui.add_space(8.0);
-    ui.scope(|ui| {
-        ui.set_max_width(170.0);
-        let name = egui::RichText::new(status.name).strong().color(Color32::WHITE);
-        let name = ui.add(egui::Label::new(name).truncate().selectable(false));
-        if status.active {
-            name.on_hover_text(format!("{} pictures per second", status.fps));
-        }
-    });
-    ui.add_space(8.0);
+    if !compact {
+        ui.add_space(8.0);
+        ui.scope(|ui| {
+            ui.set_max_width(170.0);
+            let name = egui::RichText::new(status.name).strong().color(Color32::WHITE);
+            let name = ui.add(egui::Label::new(name).truncate().selectable(false));
+            if status.active {
+                name.on_hover_text(format!("{} pictures per second", status.fps));
+            }
+        });
+        ui.add_space(8.0);
+    }
     if status.active {
-        if let Some(mode) = mode_switch(ui, status.mode) {
+        if let Some(mode) = mode_switch(ui, status.mode, compact) {
             action = Some(Action::SetMode(mode));
         }
         separator(ui);
@@ -354,7 +438,7 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Actio
         {
             action = Some(Action::SelectScreen(screen));
         }
-        if files_button(ui, status).clicked() {
+        if clicked(ui, |ui| files_button(ui, status)) {
             action = Some(Action::ToggleFiles);
         }
         toggles(ui, status.mode == Mode::Controlling, options);
@@ -362,7 +446,7 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Actio
     }
     let tip = if options.pinned { "The bar stays open" } else { "Keep the bar open" };
     let look = if options.pinned { Look::On } else { Look::Dimmed };
-    if button(ui, icons::PIN, look, tip).clicked() {
+    if clicked(ui, |ui| button(ui, icons::PIN, look, tip)) {
         options.pinned = !options.pinned;
     }
     let (icon, tip) = if status.fullscreen {
@@ -370,10 +454,10 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Actio
     } else {
         (icons::FULL_SCREEN, "Full screen")
     };
-    if button(ui, icon, Look::Plain, tip).clicked() {
+    if clicked(ui, |ui| button(ui, icon, Look::Plain, tip)) {
         action = Some(Action::ToggleFullScreen);
     }
-    if button(ui, icons::LEAVE, Look::Leave, "Disconnect").clicked() {
+    if clicked(ui, |ui| button(ui, icons::LEAVE, Look::Leave, "Disconnect")) {
         action = Some(Action::Leave);
     }
     action
@@ -392,7 +476,7 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
     } else {
         "Clipboard: not shared".to_owned()
     };
-    if button(ui, icons::CLIPBOARD, look(options.share_clipboard), &tip).clicked() {
+    if clicked(ui, |ui| button(ui, icons::CLIPBOARD, look(options.share_clipboard), &tip)) {
         options.share_clipboard = !options.share_clipboard;
     }
     if !options.can_send_shortcuts {
@@ -411,7 +495,7 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
         let dot = keys.rect.right_top() + vec2(-8.0, 8.0);
         ui.painter().circle(dot, 4.0, PAUSED, Stroke::new(2.0, ON));
     }
-    if keys.clicked() {
+    if Click::on(ui, &keys) {
         options.send_shortcuts = !options.send_shortcuts;
     }
 }
@@ -454,15 +538,17 @@ fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {
 }
 
 /// Returns the mode that the user has chosen, if it is another one.
-fn mode_switch(ui: &mut Ui, current: Mode) -> Option<Mode> {
+fn mode_switch(ui: &mut Ui, current: Mode, compact: bool) -> Option<Mode> {
     let frame = egui::Frame::new().fill(Color32::from_rgb(16, 18, 21)).corner_radius(8.0).inner_margin(2.0);
     frame
-        .show(ui, |ui| Mode::ALL.into_iter().filter(|mode| mode_button(ui, *mode, *mode == current)).last())
+        .show(ui, |ui| {
+            Mode::ALL.into_iter().filter(|mode| mode_button(ui, *mode, *mode == current, compact)).last()
+        })
         .inner
 }
 
 /// One part of the switch, which has a label only while it is on. Returns whether it was turned on.
-fn mode_button(ui: &mut Ui, mode: Mode, on: bool) -> bool {
+fn mode_button(ui: &mut Ui, mode: Mode, on: bool, compact: bool) -> bool {
     let (icon, name, tip, tip_on) = match mode {
         Mode::Viewing => {
             (icons::EYE, "Viewing", "Only view", "Your mouse and keyboard do nothing on the other computer")
@@ -481,7 +567,7 @@ fn mode_button(ui: &mut Ui, mode: Mode, on: bool) -> bool {
         ),
     };
     let font = egui::FontId::proportional(14.0);
-    let label = on.then(|| ui.painter().layout_no_wrap(name.to_owned(), font, Color32::WHITE));
+    let label = (on && !compact).then(|| ui.painter().layout_no_wrap(name.to_owned(), font, Color32::WHITE));
     let width = ICON + 16.0 + label.as_ref().map_or(0.0, |label| label.size().x + 9.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT - 4.0), Sense::click());
     let fill = match (on, response.hovered()) {
@@ -498,7 +584,7 @@ fn mode_button(ui: &mut Ui, mode: Mode, on: bool) -> bool {
         ui.painter().galley(at, label, Color32::WHITE);
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
-    let clicked = response.clicked() && !on;
+    let clicked = Click::on(ui, &response) && !on;
     response.on_hover_text(if on { tip_on } else { tip });
     clicked
 }
@@ -580,7 +666,7 @@ mod tests {
         assert_eq!(within(window, 160.0, 500.0), 250.0);
         assert_eq!(within(window, 960.0, 500.0), 450.0);
         assert_eq!(within(window, 300.0, 500.0), 300.0);
-        assert_eq!(within(window, 100.0, 900.0), 350.0);
+        assert_eq!(within(window, 100.0, 900.0), 250.0);
     }
 
     #[test]
@@ -599,6 +685,15 @@ mod tests {
     }
 
     #[test]
+    fn does_not_open_while_moving_along_the_edge() {
+        let mut test = Test::new(false);
+        for x in (300..700).step_by(40) {
+            assert!(!test.at(pos2(x as f32, 0.0), 100));
+        }
+        assert!(test.at(pos2(670.0, 0.0), 260));
+    }
+
+    #[test]
     fn stays_away_while_dragging() {
         let mut test = Test::new(false);
         test.around.dragging = true;
@@ -614,6 +709,13 @@ mod tests {
         assert!(test.at(None, 260));
         assert!(!test.at(pos2(500.0, 200.0), 460));
         assert!(!test.at(None, 5000), "left somewhere else");
+        // On its way to another window.
+        let mut test = Test::new(true);
+        assert!(!test.at(pos2(500.0, 5.0), 20));
+        assert!(test.at(None, 1400));
+        assert!(test.at(None, 200));
+        assert!(!test.at(None, 460));
+        assert!(!test.at(None, 60_000));
         // In full screen it has gone to another screen.
         let mut test = Test::new(false);
         assert!(!test.at(pos2(500.0, 2.0), 10));

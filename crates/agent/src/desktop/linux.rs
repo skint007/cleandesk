@@ -5,7 +5,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -262,6 +262,17 @@ async fn run(
     }
 }
 
+/// What compositors use for one notch of a mouse wheel.
+const NOTCH: f64 = 15.0;
+
+fn is_kde() -> bool {
+    static KDE: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|desktops| desktops.split(':').any(|name| name == "KDE"))
+    });
+    *KDE
+}
+
 async fn inject(
     remote: &RemoteDesktop,
     session: &Session<RemoteDesktop>,
@@ -286,6 +297,12 @@ async fn inject(
             };
             remote.notify_pointer_button(session, code, state(pressed), Default::default()).await?;
         }
+        InputEvent::Scroll { dx, dy } if is_kde() => {
+            // KDE takes a notch for a single pixel, and turns the vertical direction of the other request
+            // around (`requestPointerAxis` in xdg-desktop-portal-kde, as of 6.8).
+            let (dx, dy) = (f64::from(dx) * NOTCH, f64::from(dy) * -NOTCH);
+            remote.notify_pointer_axis(session, dx, dy, Default::default()).await?;
+        }
         InputEvent::Scroll { dx, dy } if dx.fract() == 0.0 && dy.fract() == 0.0 => {
             for (axis, notches) in [(Axis::Horizontal, dx), (Axis::Vertical, dy)] {
                 if notches != 0.0 {
@@ -296,8 +313,7 @@ async fn inject(
             }
         }
         InputEvent::Scroll { dx, dy } => {
-            // Compositors use 15 units for one wheel notch.
-            let (dx, dy) = (f64::from(dx) * 15.0, f64::from(dy) * 15.0);
+            let (dx, dy) = (f64::from(dx) * NOTCH, f64::from(dy) * NOTCH);
             remote.notify_pointer_axis(session, dx, dy, Default::default()).await?;
         }
         InputEvent::Key { code, pressed } => {

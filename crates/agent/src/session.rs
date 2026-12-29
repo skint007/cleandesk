@@ -163,8 +163,7 @@ async fn session(
                     desktop.screens.selected.send_replace(screen as usize);
                     desktop.screens.all.mark_changed();
                 }
-                // Only fails if drawing is stuck, and the session must not wait for that.
-                Some(ViewerToAgent::Mark(mark)) => _ = desktop.marks.try_send(mark),
+                Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                 None => break Ok("the viewer left"),
             },
