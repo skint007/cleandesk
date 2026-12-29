@@ -74,7 +74,7 @@ mod wayland {
 
     use cleandesk_proto::CLIPBOARD_LIMIT;
     use rustix::event::{PollFd, PollFlags, poll};
-    use tracing::warn;
+    use tracing::{info, warn};
     use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
 
     const TIMEOUT: Duration = Duration::from_secs(2);
@@ -85,8 +85,7 @@ mod wayland {
         let deadline = Instant::now() + TIMEOUT;
         let mut bytes = Vec::new();
         let mut part = [0; 64 * 1024];
-        // One byte more than allowed, for the caller to notice.
-        while bytes.len() <= CLIPBOARD_LIMIT {
+        loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let ready = poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&left.try_into().ok()?)).ok()?;
             if ready == 0 {
@@ -96,6 +95,10 @@ mod wayland {
             match pipe.read(&mut part).ok()? {
                 0 => break,
                 count => bytes.extend_from_slice(&part[..count]),
+            }
+            if bytes.len() > CLIPBOARD_LIMIT {
+                info!("not sharing the copied text, which is over the limit");
+                return None;
             }
         }
         String::from_utf8(bytes).ok()
@@ -173,6 +176,13 @@ mod tests {
         clipboard.forget();
         assert_eq!(clipboard.read_new().as_deref(), Some("one"));
         wl_copy(&["--sensitive", "password"]);
+        assert_eq!(clipboard.read_new(), None);
+        // Too long, but not any more once the line endings are changed.
+        let long = "a\r\n".repeat(CLIPBOARD_LIMIT / 3 + 100_000);
+        let mut child = Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), long.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(clipboard.read_new(), None);
         // A program that hangs must not take the reader with it.
         wl_copy(&["frozen"]);

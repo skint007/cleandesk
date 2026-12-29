@@ -278,13 +278,18 @@ mod clipboard {
                     let Some(text) = text else { return Ok(()) };
                     last = text;
                     let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
-                    portal.set_selection(session, types).await?;
+                    if let Err(e) = portal.set_selection(session, types).await {
+                        warn!("could not set the clipboard: {e}");
+                    }
                 }
                 // Another program pastes what we set.
                 Some((_, _, serial)) = requests.next() => {
                     let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &last));
                     let done = matches!(write.await, Ok(Ok(())));
-                    portal.selection_write_done(session, serial, done).await?;
+                    // Fails if the program has given up, which is no reason to stop sharing.
+                    if let Err(e) = portal.selection_write_done(session, serial, done).await {
+                        info!("a program did not take the copied text: {e}");
+                    }
                 }
                 Some(signal) = changes.next() => {
                     let mut change = parse(&signal)?;
