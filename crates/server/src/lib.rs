@@ -138,18 +138,23 @@ impl Server {
         spawn_writer(writer, rx, ServerToAgent::Ping);
         let connection = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (kick, kicked) = oneshot::channel();
-        lock(&self.agents).insert(id.clone(), OnlineAgent { connection, address, tx, _kick: kick });
-        self.tell_access(&id)?;
+        lock(&self.agents)
+            .insert(id.clone(), OnlineAgent { connection, address, tx: tx.clone(), _kick: kick });
+        let confirm = tx;
         self.changed.send_replace(());
         info!(id, "computer online");
 
         let read_loop = async {
+            self.tell_access(&id)?;
             loop {
                 match read_live(&mut reader, CONTROL_LIMIT).await? {
                     AgentToServer::Ping => {}
                     AgentToServer::SetAccess(access) => {
                         info!(id, ?access, "chosen at the computer");
                         self.db.choose_access(&id, access)?;
+                        // The computer waits for this. An admin can have changed it again already, which it
+                        // hears of right after.
+                        let _ = confirm.try_send(ServerToAgent::Access(access));
                         self.tell_access(&id)?;
                         self.changed.send_replace(());
                     }

@@ -386,6 +386,8 @@ async fn the_person_at_the_computer_decides() {
     until("a frame", || session.frames() > 0).await;
     let (number, name) = status().connected.unwrap();
     assert_eq!(name, "Anna");
+    // From a menu that was opened before she came.
+    choose(Choice::Access(Access::Unattended));
     // From a menu that was opened during another session.
     choose(Choice::Disconnect(number + 1));
     choose(Choice::Disconnect(number));
@@ -423,4 +425,14 @@ async fn the_person_at_the_computer_decides() {
     directory.send(ViewerToServer::SetAccess { device: id, access: Access::Ask });
     device_where(&mut directory, |d| !d.locked && d.access == Access::Ask).await;
     until("the change", || status().access == Some(Access::Ask)).await;
+
+    // It also counts if the computer was enrolled again, and the agent does not know yet.
+    let path = world.config.path().join("agent.json");
+    let mut enrolled: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    enrolled["id"] = "new".into();
+    std::fs::write(&path, enrolled.to_string()).unwrap();
+    choose(Choice::Access(Access::Ask));
+    let saved = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+    until("the choice in the file", || saved()["ask_first"] == true).await;
+    assert_eq!(saved()["id"], "new");
 }

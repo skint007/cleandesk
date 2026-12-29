@@ -82,6 +82,12 @@ impl Agent {
                     let _ = server.try_send(AgentToServer::SetAccess(Access::Ask));
                 }
             }
+            // From a menu that was opened before. A new one does not offer this.
+            (Choice::Access(Access::Unattended), _) if self.status.borrow().connected.is_some() => {
+                warn!(
+                    "not letting people in without asking: someone is connected, who could have chosen that"
+                );
+            }
             (Choice::Access(Access::Unattended), Some(server)) => {
                 info!("someone here wants to let people in without asking");
                 // Counts only once the server has confirmed it. Otherwise nobody would keep what was chosen before.
@@ -107,9 +113,13 @@ impl Agent {
     fn set_ask_first(&self, ask_first: bool) {
         let mut config = lock(&self.config);
         config.ask_first = ask_first;
-        // The computer can have been enrolled again since we started. That must not be undone.
+        // The computer can have been enrolled again since we started. That must not be undone, but being asked
+        // has to count there too. The opposite does not, because the new server entry knows nothing of it.
         let saved = match Config::load(&self.config_path) {
-            Ok(other) if other.id != config.id => Err(anyhow::anyhow!("this computer was enrolled again")),
+            Ok(other) if other.id != config.id => {
+                let ask_first = other.ask_first || ask_first;
+                Config { ask_first, ..other }.save(&self.config_path)
+            }
             _ => config.save(&self.config_path),
         };
         if let Err(e) = saved {

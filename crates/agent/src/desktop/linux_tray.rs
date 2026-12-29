@@ -82,7 +82,8 @@ impl ksni::Tray for TrayIcon {
         let mut group: Vec<(RadioItem, Option<Choice>)> = Vec::new();
         let mut selected = usize::MAX;
         for entry in self.status.menu() {
-            match entry {
+            // A single underscore would mark the letter after it.
+            match entry.map_label(|label| label.replace('_', "__")) {
                 Entry::Separator => menu.push(MenuItem::Separator),
                 Entry::Text(label) => {
                     menu.push(StandardItem { label, enabled: false, ..StandardItem::default() }.into());

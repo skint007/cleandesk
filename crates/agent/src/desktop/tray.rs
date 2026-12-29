@@ -46,6 +46,18 @@ pub(crate) enum Entry {
     },
 }
 
+impl Entry {
+    /// Changes what is written there, for example because some letters mean something to a system.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn map_label(self, change: impl Fn(String) -> String) -> Self {
+        match self {
+            Self::Separator => Self::Separator,
+            Self::Text(label) => Self::Text(change(label)),
+            Self::Action { label, chosen, choice } => Self::Action { label: change(label), chosen, choice },
+        }
+    }
+}
+
 impl Status {
     pub(crate) fn title(&self) -> String {
         match &self.connected {
@@ -69,8 +81,8 @@ impl Status {
             chosen: Some(self.access == Some(Access::Ask) && !self.releasing),
             choice: Some(Choice::Access(Access::Ask)),
         });
-        // For this, the server has to know. And not while someone is connected, who could be the one that
-        // is clicking here, to be let in without asking from then on.
+        // For this, the server has to know. And not while someone is connected, who could be the one that is
+        // clicking here, to be let in without asking from then on.
         let possible = self.online && self.connected.is_none() && !self.releasing;
         let let_in = "Let them in without asking";
         menu.push(Entry::Action {
