@@ -1,0 +1,480 @@
+//! Small windows for the person at the computer: the question whether to let someone in, and the note that
+//! someone is connected. Windows' own message box is always light, so these are drawn here.
+
+use std::io;
+use std::ptr::{null, null_mut};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use super::native::{check, wide};
+use crate::service::UserToken;
+
+const ASK_TIME: Duration = Duration::from_secs(30);
+const TIMER: usize = 1;
+
+/// Takes a window away when dropped.
+pub(super) struct Shown {
+    /// Gets the id of the thread once the window is there.
+    ready: oneshot::Receiver<u32>,
+    /// Windows gives the id to another thread only after this is gone. Without it, the message that closes our
+    /// window could end some other program.
+    _thread: JoinHandle<()>,
+}
+
+impl Shown {
+    /// Runs `show` on a thread of its own, because the message that closes one window must not be there when
+    /// the thread shows another.
+    pub fn new(show: impl FnOnce(oneshot::Sender<u32>) + Send + 'static) -> Self {
+        let (ready_tx, ready) = oneshot::channel();
+        Self { ready, _thread: std::thread::spawn(move || show(ready_tx)) }
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        // If the window is not there yet, the thread now notices that nobody wants it any more.
+        self.ready.close();
+        if let Ok(thread) = self.ready.try_recv() {
+            unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+        }
+    }
+}
+
+/// Returns whether the answer was yes. No answer in time means no, and so does taking the window away.
+pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u32>) -> io::Result<bool> {
+    let mut notice = Notice::new(question, origin.unwrap_or_default(), Some(Instant::now() + ASK_TIME));
+    let (width, padding, gap) = (notice.scale(440), notice.scale(22), notice.scale(8));
+    let (button_width, button_height) = (notice.scale(104), notice.scale(34));
+    let text = notice.measure(width - 2 * padding);
+    let height = padding + text + notice.scale(20) + button_height + padding;
+    unsafe {
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let window =
+            notice.create(style, WS_EX_TOPMOST | WS_EX_APPWINDOW, (width, height), |frame, area| {
+                // In the middle, a little above the center.
+                let left = area.left + (area.right - area.left - frame.0) / 2;
+                (left, area.top + (area.bottom - area.top - frame.1) * 2 / 5)
+            })?;
+        let top = height - padding - button_height;
+        for (index, (id, label)) in [(IDNO, "No"), (IDYES, "Yes")].into_iter().enumerate() {
+            let left = width - padding - button_width - index as i32 * (button_width + gap);
+            let button = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                left,
+                top,
+                button_width,
+                button_height,
+                window.0,
+                id as usize as HMENU,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if button.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        SetTimer(window.0, TIMER, 500, None);
+        // Does not take the keyboard away. Someone who is typing would answer without having seen it.
+        ShowWindow(window.0, SW_SHOWNOACTIVATE);
+        MessageBeep(MB_ICONQUESTION);
+        run(&window, ready);
+    }
+    Ok(notice.answer == Some(true))
+}
+
+/// Shows a line above the taskbar until it is taken away.
+pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()> {
+    let mut notice = Notice::new(text, "", None);
+    let (size, margin) = ((notice.scale(340), notice.scale(34)), notice.scale(12));
+    unsafe {
+        let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = notice.create(WS_POPUP | WS_BORDER, extended, size, |frame, area| {
+            (area.right - frame.0 - margin, area.bottom - frame.1 - margin)
+        })?;
+        ShowWindow(window.0, SW_SHOWNOACTIVATE);
+        run(&window, ready);
+    }
+    Ok(())
+}
+
+/// Handles messages until something is answered or the window is taken away.
+unsafe fn run(window: &Window, ready: oneshot::Sender<u32>) {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        // Creates the message queue, so that a quit message cannot arrive too early.
+        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+        if ready.send(GetCurrentThreadId()).is_err() {
+            return;
+        }
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(window.0, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+struct Window(HWND);
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct Colors {
+    background: COLORREF,
+    text: COLORREF,
+    faint: COLORREF,
+    button: COLORREF,
+    outline: COLORREF,
+    accent: COLORREF,
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+const LIGHT: Colors = Colors {
+    background: rgb(249, 249, 249),
+    text: rgb(26, 26, 26),
+    faint: rgb(96, 96, 96),
+    button: rgb(255, 255, 255),
+    outline: rgb(190, 190, 190),
+    accent: rgb(0, 95, 184),
+};
+const DARK: Colors = Colors {
+    background: rgb(32, 32, 32),
+    text: rgb(255, 255, 255),
+    faint: rgb(178, 178, 178),
+    button: rgb(55, 55, 55),
+    outline: rgb(86, 86, 86),
+    accent: rgb(96, 205, 255),
+};
+
+/// What is in a window. Outlives it.
+struct Notice {
+    dark: bool,
+    dpi: i32,
+    text: Vec<u16>,
+    origin: String,
+    /// `None` if this is not a question.
+    deadline: Option<Instant>,
+    answer: Option<bool>,
+    font: HFONT,
+    small_font: HFONT,
+}
+
+impl Notice {
+    fn new(text: &str, origin: &str, deadline: Option<Instant>) -> Self {
+        dpi_aware();
+        let dpi = main_screen_dpi();
+        let font = |percent: i32, weight: i32| unsafe {
+            let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
+            metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
+            let size = metrics.cbSize;
+            SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, size, (&raw mut metrics).cast(), 0, dpi);
+            let mut font = metrics.lfMessageFont;
+            font.lfHeight = font.lfHeight * percent / 100;
+            font.lfWeight = weight;
+            CreateFontIndirectW(&font)
+        };
+        let (percent, weight) = if deadline.is_some() { (125, 600) } else { (100, 400) };
+        Self {
+            dark: prefers_dark(),
+            dpi: dpi as i32,
+            text: wide(text),
+            origin: origin.to_owned(),
+            deadline,
+            answer: None,
+            font: font(percent, weight),
+            small_font: font(100, 400),
+        }
+    }
+
+    fn scale(&self, value: i32) -> i32 {
+        value * self.dpi / 96
+    }
+
+    fn colors(&self) -> &'static Colors {
+        if self.dark { &DARK } else { &LIGHT }
+    }
+
+    fn time_left(&self) -> Duration {
+        self.deadline.map_or(Duration::ZERO, |deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// The small print.
+    fn details(&self) -> Vec<u16> {
+        let seconds = self.time_left().as_secs_f32().round();
+        let time = format!("Without an answer, nobody is let in. {seconds} seconds left.");
+        wide(&if self.origin.is_empty() { time } else { format!("{}\n{time}", self.origin) })
+    }
+
+    /// The height of the text at this width.
+    fn measure(&self, width: i32) -> i32 {
+        unsafe {
+            let screen = GetDC(null_mut());
+            let height =
+                self.draw_text(screen, RECT { left: 0, top: 0, right: width, bottom: 0 }, DT_CALCRECT);
+            ReleaseDC(null_mut(), screen);
+            height
+        }
+    }
+
+    /// Draws the question and the small print. Returns their height.
+    unsafe fn draw_text(&self, dc: HDC, area: RECT, extra: DRAW_TEXT_FORMAT) -> i32 {
+        unsafe {
+            let format = DT_WORDBREAK | DT_NOPREFIX | extra;
+            let before = SelectObject(dc, self.font);
+            SetTextColor(dc, self.colors().text);
+            let mut place = area;
+            let question = DrawTextW(dc, self.text.as_ptr(), -1, &mut place, format);
+            SelectObject(dc, self.small_font);
+            SetTextColor(dc, self.colors().faint);
+            let gap = self.scale(10);
+            let mut place = RECT { top: area.top + question + gap, ..area };
+            let details = DrawTextW(dc, self.details().as_ptr(), -1, &mut place, format);
+            SelectObject(dc, before);
+            question + gap + details
+        }
+    }
+
+    /// Creates a window with room for `size`. `place` says where, given its outer size and the part of the
+    /// main screen that is not covered by the taskbar.
+    unsafe fn create(
+        &mut self,
+        style: WINDOW_STYLE,
+        extended: WINDOW_EX_STYLE,
+        (width, height): (i32, i32),
+        place: impl FnOnce((i32, i32), RECT) -> (i32, i32),
+    ) -> io::Result<Window> {
+        unsafe {
+            let class = wide("CleanDeskNotice");
+            let mut description: WNDCLASSW = std::mem::zeroed();
+            description.lpfnWndProc = Some(handle);
+            description.hInstance = GetModuleHandleW(null());
+            description.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            description.lpszClassName = class.as_ptr();
+            // Fails if it is there already, which is fine. Otherwise creating the window fails.
+            RegisterClassW(&description);
+
+            let mut area: RECT = std::mem::zeroed();
+            check(SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0))?;
+            let mut frame = RECT { left: 0, top: 0, right: width, bottom: height };
+            check(AdjustWindowRectExForDpi(&mut frame, style, FALSE, extended, self.dpi as u32))?;
+            let outer = (frame.right - frame.left, frame.bottom - frame.top);
+            let (left, top) = place(outer, area);
+            let window = CreateWindowExW(
+                extended,
+                class.as_ptr(),
+                wide("CleanDesk").as_ptr(),
+                style,
+                left,
+                top,
+                outer.0,
+                outer.1,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if window.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let window = Window(window);
+            let dark = i32::from(self.dark);
+            // For the title bar. Older versions of Windows do not know this, and keep a light one.
+            let attribute = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
+            DwmSetWindowAttribute(window.0, attribute, (&raw const dark).cast(), size_of::<i32>() as u32);
+            SetWindowLongPtrW(window.0, GWLP_USERDATA, (&raw mut *self) as isize);
+            Ok(window)
+        }
+    }
+
+    unsafe fn paint(&self, window: HWND) {
+        unsafe {
+            let mut paint: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(window, &mut paint);
+            fill(dc, &paint.rcPaint, self.colors().background);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let mut area: RECT = std::mem::zeroed();
+            GetClientRect(window, &mut area);
+            if self.deadline.is_some() {
+                let padding = self.scale(22);
+                area = RECT {
+                    left: padding,
+                    top: padding,
+                    right: area.right - padding,
+                    bottom: area.bottom - padding,
+                };
+                self.draw_text(dc, area, 0);
+            } else {
+                let before = SelectObject(dc, self.font);
+                SetTextColor(dc, self.colors().text);
+                let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+                DrawTextW(dc, self.text.as_ptr(), -1, &mut area, format);
+                SelectObject(dc, before);
+            }
+            EndPaint(window, &paint);
+        }
+    }
+
+    unsafe fn paint_button(&self, item: &DRAWITEMSTRUCT) {
+        unsafe {
+            let colors = self.colors();
+            let (dc, mut area) = (item.hDC, item.rcItem);
+            let state = item.itemState;
+            fill(dc, &area, colors.background);
+            let focused = state & ODS_FOCUS != 0;
+            let pen = CreatePen(
+                PS_SOLID,
+                self.scale(if focused { 2 } else { 1 }),
+                if focused { colors.accent } else { colors.outline },
+            );
+            let pressed = state & ODS_SELECTED != 0;
+            let brush = CreateSolidBrush(if pressed { colors.outline } else { colors.button });
+            let before = (SelectObject(dc, pen), SelectObject(dc, brush), SelectObject(dc, self.small_font));
+            let corner = self.scale(8);
+            RoundRect(dc, area.left, area.top, area.right, area.bottom, corner, corner);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, colors.text);
+            let label = wide(if item.CtlID == IDYES as u32 { "Yes" } else { "No" });
+            DrawTextW(dc, label.as_ptr(), -1, &mut area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            for object in [before.0, before.1, before.2] {
+                SelectObject(dc, object);
+            }
+            DeleteObject(pen);
+            DeleteObject(brush);
+        }
+    }
+
+    fn settle(&mut self, answer: bool) {
+        // Only the first one counts. A yes can come too late, if the computer was too busy to take the question
+        // away in time.
+        let answer = answer && !self.time_left().is_zero();
+        self.answer.get_or_insert(answer);
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.font);
+            DeleteObject(self.small_font);
+        }
+    }
+}
+
+unsafe fn fill(dc: HDC, area: &RECT, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, area, brush);
+        DeleteObject(brush);
+    }
+}
+
+unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        // SAFETY: set by `create` to a notice that outlives the window and is only used on this thread.
+        // Messages can arrive while another one is being handled, so no reference is kept across a call
+        // that sends any.
+        let notice = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Notice;
+        if notice.is_null() {
+            return DefWindowProcW(window, msg, wparam, lparam);
+        }
+        match msg {
+            WM_PAINT => (*notice).paint(window),
+            WM_ERASEBKGND => return 1,
+            WM_DRAWITEM => (*notice).paint_button(&*(lparam as *const DRAWITEMSTRUCT)),
+            // Declining is what happens if someone presses a key without looking.
+            WM_SETFOCUS => _ = SetFocus(GetDlgItem(window, IDNO)),
+            WM_TIMER => {
+                if (*notice).time_left().is_zero() {
+                    (*notice).settle(false);
+                }
+                InvalidateRect(window, null(), FALSE);
+            }
+            WM_CLOSE => (*notice).settle(false),
+            WM_COMMAND => match (wparam & 0xffff) as i32 {
+                IDYES => (*notice).settle(true),
+                IDNO | IDCANCEL => (*notice).settle(false),
+                // The Enter key, which is for the button that has the focus.
+                IDOK => (*notice).settle(GetFocus() == GetDlgItem(window, IDYES)),
+                _ => {}
+            },
+            _ => return DefWindowProcW(window, msg, wparam, lparam),
+        }
+        0
+    }
+}
+
+/// Without this, Windows reports scaled-down sizes on high-DPI screens and blurs our windows. Fails if it is
+/// already set.
+pub(super) fn dpi_aware() {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Not the one for the whole system, which stays the same until the user signs out.
+fn main_screen_dpi() -> u32 {
+    let (mut dpi, mut same) = (96, 96);
+    unsafe {
+        let screen = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+    }
+    dpi
+}
+
+/// Whether the signed-in user has chosen dark mode for programs.
+fn prefers_dark() -> bool {
+    match UserToken::signed_in() {
+        // The settings of SYSTEM, which we run as, say nothing.
+        UserToken::Token(token) => token.act_as(|| unsafe {
+            let mut settings = null_mut();
+            if RegOpenCurrentUser(KEY_READ, &mut settings) != ERROR_SUCCESS {
+                return false;
+            }
+            let dark = is_dark(settings);
+            RegCloseKey(settings);
+            dark
+        }),
+        UserToken::NotAllowed => is_dark(HKEY_CURRENT_USER),
+        UserToken::Nobody => false,
+    }
+}
+
+fn is_dark(settings: HKEY) -> bool {
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let mut light = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            settings,
+            key.as_ptr(),
+            wide("AppsUseLightTheme").as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut light).cast(),
+            &mut size,
+        )
+    };
+    result == ERROR_SUCCESS && light == 0
+}

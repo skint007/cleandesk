@@ -1,0 +1,176 @@
+//! Shows marks on a Mac, in a window that covers the screen and that clicks pass through.
+
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::*;
+use objc2_core_foundation::*;
+use objc2_core_graphics::*;
+use tiny_skia::Pixmap;
+
+use super::marks::{Area, Place, Surface};
+use crate::lock;
+
+thread_local! {
+    /// Only used on the main thread.
+    static WINDOW: RefCell<Option<(Retained<NSPanel>, Retained<NSImageView>)>> = const { RefCell::new(None) };
+}
+
+pub(super) struct Overlay<F> {
+    /// Where the selected screen is, with the main one at the origin and going down.
+    selected: F,
+    /// That, and the height of the main screen, on which positions depend.
+    shown: Option<(CGRect, f64)>,
+    /// Counts the windows.
+    windows: u32,
+    /// The newest picture that the main thread has not shown yet.
+    next: Arc<Mutex<Option<Picture>>>,
+}
+
+/// Red, green, blue and alpha of each pixel.
+struct Picture {
+    data: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+impl<F: FnMut() -> Option<CGRect>> Overlay<F> {
+    pub fn new(selected: F) -> Self {
+        Self { selected, shown: None, windows: 0, next: Arc::default() }
+    }
+}
+
+impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
+    fn prepare(&mut self) -> Option<Place> {
+        let Some(area) = (self.selected)() else {
+            self.hide();
+            return None;
+        };
+        let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+        if self.shown != Some((area, main_height)) {
+            self.shown = Some((area, main_height));
+            self.windows += 1;
+            // What is still on its way was meant for the window before.
+            self.next = Arc::default();
+            DispatchQueue::main().exec_async(move || {
+                let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
+                close();
+                WINDOW.set(Some(open(main, area, main_height)));
+            });
+        }
+        Some(Place {
+            screen: (area.origin.x as i32, area.origin.y as i32),
+            window: self.windows,
+            // Not the finest resolution of a Retina display. That would be four times the work for each
+            // picture, and makes little difference for thick lines.
+            width: area.size.width as u32,
+            height: area.size.height as u32,
+            scale: 1.0,
+        })
+    }
+
+    fn present(&mut self, canvas: &Pixmap, _changed: Area) {
+        let picture = Picture {
+            data: canvas.data().to_vec(),
+            width: canvas.width() as usize,
+            height: canvas.height() as usize,
+        };
+        // If the last one was not shown yet, this one takes its place.
+        if lock(&self.next).replace(picture).is_none() {
+            let next = self.next.clone();
+            DispatchQueue::main().exec_async(move || {
+                let picture = lock(&next).take();
+                if let Some(image) = picture.and_then(Picture::into_image) {
+                    WINDOW.with_borrow(|window| {
+                        if let Some((_, view)) = window {
+                            view.setImage(Some(&image));
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    fn poll(&mut self, _canvas: &Pixmap) {}
+
+    fn hide(&mut self) {
+        self.shown = None;
+        lock(&self.next).take();
+        DispatchQueue::main().exec_async(close);
+    }
+}
+
+fn close() {
+    if let Some((panel, _)) = WINDOW.take() {
+        panel.close();
+    }
+}
+
+fn open(
+    main: MainThreadMarker,
+    area: CGRect,
+    main_height: f64,
+) -> (Retained<NSPanel>, Retained<NSImageView>) {
+    // Windows are placed by their bottom left corner, going up from that of the main screen.
+    let origin = CGPoint::new(area.origin.x, main_height - area.origin.y - area.size.height);
+    let frame = CGRect::new(origin, area.size);
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(main),
+        frame,
+        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    // SAFETY: we keep a reference of our own, so closing must not release it as well.
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(false);
+    panel.setIgnoresMouseEvents(true);
+    panel.setHidesOnDeactivate(false);
+    // Over the menu bar and the Dock too.
+    panel.setLevel(NSScreenSaverWindowLevel);
+    // Again, because at the level before that, macOS moves windows out from under the menu bar.
+    panel.setFrame_display(frame, false);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    let view = NSImageView::new(main);
+    view.setFrame(CGRect::new(CGPoint::ZERO, area.size));
+    view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+    panel.setContentView(Some(&view));
+    panel.orderFrontRegardless();
+    (panel, view)
+}
+
+impl Picture {
+    fn into_image(self) -> Option<Retained<NSImage>> {
+        let data = CFData::from_bytes(&self.data);
+        let provider = CGDataProvider::with_cf_data(Some(&data))?;
+        let colors = CGColorSpace::new_device_rgb()?;
+        // SAFETY: the data has this many rows and columns, and there is no decoding table.
+        let image = unsafe {
+            CGImage::new(
+                self.width,
+                self.height,
+                8,
+                32,
+                self.width * 4,
+                Some(&colors),
+                CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }?;
+        let size = CGSize::new(self.width as f64, self.height as f64);
+        Some(NSImage::initWithCGImage_size(NSImage::alloc(), &image, size))
+    }
+}

@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+use crate::desktop::Caller;
 use crate::flow::Flow;
 use crate::{Agent, Offer, lock, video};
 
@@ -54,8 +55,8 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     .await
     .context("no ticket within the time limit")??;
 
-    let ticket = match first {
-        ViewerToAgent::Open { ticket } => ticket,
+    let (ticket, name) = match first {
+        ViewerToAgent::Open { ticket, name } => (ticket, name),
         ViewerToAgent::Files { key, request } => {
             drop(handshake);
             agent.files.serve(&key, request, reader, writer).await;
@@ -68,6 +69,7 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     };
 
     drop(handshake);
+    let caller = Caller::new(&name, &offer.viewer);
 
     let (tx, queue) = mpsc::channel(2);
     spawn_writer(writer, queue, AgentToViewer::Ping);
@@ -88,7 +90,7 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
         Err(other) => format!("{other} is already connected to this computer"),
         Ok(_active) => {
             info!(viewer = offer.viewer, "session requested");
-            let result = session(agent, &offer, &tx, &mut incoming).await;
+            let result = session(agent, &offer, &caller, &tx, &mut incoming).await;
             info!(viewer = offer.viewer, "session over: {result:?}");
             match result {
                 Ok(reason) => reason.to_owned(),
@@ -104,17 +106,18 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
 async fn session(
     agent: &Agent,
     offer: &Offer,
+    caller: &Caller,
     tx: &mpsc::Sender<AgentToViewer>,
     incoming: &mut mpsc::Receiver<ViewerToAgent>,
 ) -> Result<&'static str> {
     let prepare = async {
         if offer.access == Access::Ask {
             tx.send(AgentToViewer::AwaitingApproval).await?;
-            if !agent.backend.ask(&offer.viewer).await? {
+            if !agent.backend.ask(caller).await? {
                 bail!("the request was declined or nobody answered");
             }
         }
-        tokio::time::timeout(OPEN_TIMEOUT, agent.backend.open())
+        tokio::time::timeout(OPEN_TIMEOUT, agent.backend.open(caller))
             .await
             .context("nobody approved screen sharing at the computer")?
     };
@@ -122,7 +125,7 @@ async fn session(
         desktop = prepare => desktop?,
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
-    let _notice = agent.backend.announce(&offer.viewer).await;
+    let _notice = agent.backend.announce(caller).await;
     let (files, _allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
 
@@ -160,6 +163,7 @@ async fn session(
                     desktop.screens.selected.send_replace(screen as usize);
                     desktop.screens.all.mark_changed();
                 }
+                Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                 None => break Ok("the viewer left"),
             },
@@ -173,6 +177,8 @@ async fn session(
                 let selected = *desktop.screens.selected.borrow();
                 let selected = if selected < all.len() { selected as u32 } else { 0 };
                 let _ = tx.send(AgentToViewer::Screens { all, selected }).await;
+                // The viewer forgets where the pointer was, because that was on the screen before.
+                desktop.screens.pointer.mark_changed();
             }
             moved = pointer_moved(&mut desktop.screens.pointer, next_pointer) => {
                 next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;

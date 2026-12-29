@@ -10,8 +10,10 @@ use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
+use crate::bar::{Action, Bar, Mode, Options, Status};
 use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
+use crate::drawing::{Pen, Tool};
 use crate::files::Files;
 use crate::files_panel;
 use crate::keyboard::{Grab, Target};
@@ -21,7 +23,8 @@ use crate::{Settings, Wake};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
-const FULL_SCREEN_INTRODUCTION: Duration = Duration::from_secs(4);
+/// How long the bar is there at first.
+const INTRODUCTION: Duration = Duration::from_secs(4);
 
 pub struct App {
     wake: Wake,
@@ -56,6 +59,7 @@ enum Link {
 struct Form {
     server: String,
     token: String,
+    name: String,
 }
 
 enum Dialog {
@@ -63,32 +67,26 @@ enum Dialog {
     Remove(Device),
 }
 
-/// What the session's bar shows and changes.
-struct Options {
-    share_clipboard: bool,
-    send_shortcuts: bool,
-    can_send_shortcuts: bool,
-    shortcuts_released: bool,
-}
-
 struct Remote {
     name: String,
     session: Session,
     texture: Option<TextureHandle>,
-    /// Watching without touching anything. Every session starts like this, so that connecting does not
-    /// interrupt someone who is using the computer.
-    view_only: bool,
-    /// When the user last clicked or pressed a key while only viewing.
+    /// Every session starts with viewing, so that connecting does not interrupt someone who is using the
+    /// computer.
+    mode: Mode,
+    pen: Pen,
+    /// When the user last tried to do something that needs control.
     refused: Option<Instant>,
     /// The screen that the user just chose, and when. Until it is visible, clicks do not count: they
     /// would be meant for the old picture, but land on the new screen.
     awaited_screen: Option<(usize, Instant)>,
     last_pointer: Option<(u16, u16)>,
+    /// Where the pointer was at the end of the last frame.
+    pointer: Option<egui::Pos2>,
     /// Buttons that are down because of a press on the picture.
     held_buttons: Vec<egui::PointerButton>,
     fullscreen: bool,
-    fullscreen_since: Instant,
-    show_bar: bool,
+    bar: Bar,
     fps: Fps,
     /// What the computer was last told about sharing the clipboard.
     sharing: Option<bool>,
@@ -111,6 +109,8 @@ impl App {
             style.spacing.button_padding = vec2(12.0, 6.0);
             style.spacing.item_spacing = vec2(8.0, 8.0);
             style.spacing.interact_size.y = 30.0;
+            // The icons of a session's bar are explained this way.
+            style.interaction.tooltip_delay = 0.15;
         });
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load(&settings_path);
@@ -125,6 +125,7 @@ impl App {
             form: Form {
                 server: settings.as_ref().map(|s| s.server.clone()).unwrap_or_default(),
                 token: String::new(),
+                name: settings.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
             },
             editing: settings.is_none(),
             settings,
@@ -177,7 +178,8 @@ impl App {
                 Event::Message(ServerToViewer::Rejected(reason)) => self.notice = Some(reason),
                 Event::Message(ServerToViewer::ConnectReady { device, address, ticket }) => {
                     if let Some(requested) = self.requested.take_if(|r| r.id == device) {
-                        let session = Session::open(address, ticket, self.wake.clone());
+                        let name = self.settings.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+                        let session = Session::open(address, ticket, name, self.wake.clone());
                         self.remote = Some(Remote::new(requested.name, session, self.wake.clone()));
                     }
                 }
@@ -206,6 +208,10 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.form.token).password(true).hint_text(hint))
                     .labelled_by(label.id);
                 ui.weak("Create one on the server with: cleandesk-server add-viewer NAME --admin");
+                let label = ui.label("Your name");
+                ui.add(egui::TextEdit::singleline(&mut self.form.name).hint_text("Optional").char_limit(40))
+                    .labelled_by(label.id);
+                ui.weak("Shown to people when you ask to connect to their computer");
                 ui.add_space(8.0);
 
                 let token = match self.form.token.trim() {
@@ -216,10 +222,14 @@ impl App {
                 let submit = ui.add_enabled(ready, primary_button("Connect")).clicked()
                     || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if submit && let Some(token) = token {
-                    let share_clipboard = self.settings.as_ref().is_none_or(|s| s.share_clipboard);
                     let server = self.form.server.trim().to_owned();
-                    let send_shortcuts = self.settings.as_ref().is_none_or(|s| s.send_shortcuts);
-                    let settings = Settings { server, token, share_clipboard, send_shortcuts };
+                    let saved = self.settings.take();
+                    let settings = Settings {
+                        name: self.form.name.trim().to_owned(),
+                        server: server.clone(),
+                        token: token.clone(),
+                        ..saved.unwrap_or_else(|| Settings::new(server, token))
+                    };
                     self.notice = settings
                         .save(&self.settings_path)
                         .err()
@@ -241,7 +251,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("Computers");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Server settings").clicked() {
+                if ui.button("Settings").clicked() {
                     self.editing = true;
                     self.notice = None;
                 }
@@ -442,12 +452,13 @@ impl eframe::App for App {
                 send_shortcuts: saved.is_some_and(|s| s.send_shortcuts),
                 can_send_shortcuts: self.shortcuts.as_ref().is_some_and(Shortcuts::supported),
                 shortcuts_released: self.grab.released(),
+                pinned: saved.is_some_and(|s| s.pin_bar),
             };
             let leave = remote.show(ui, &phase, &mut options, frame);
             if self.grab.take_refused() {
                 remote.refused = Some(Instant::now());
             }
-            let controlling = phase == Phase::Active && !remote.view_only;
+            let controlling = phase == Phase::Active && remote.mode == Mode::Controlling;
             // Dialog keys must keep working until there is something to see.
             self.grab.set(match phase {
                 Phase::Active if controlling => Target::Remote(remote.session.input().clone()),
@@ -459,11 +470,12 @@ impl eframe::App for App {
             }
             self.capture_shortcuts(controlling && options.send_shortcuts && !options.shortcuts_released);
             if let Some(settings) = &mut self.settings
-                && (settings.share_clipboard, settings.send_shortcuts)
-                    != (options.share_clipboard, options.send_shortcuts)
+                && (settings.share_clipboard, settings.send_shortcuts, settings.pin_bar)
+                    != (options.share_clipboard, options.send_shortcuts, options.pinned)
             {
                 settings.share_clipboard = options.share_clipboard;
                 settings.send_shortcuts = options.send_shortcuts;
+                settings.pin_bar = options.pinned;
                 if let Err(e) = settings.save(&self.settings_path) {
                     tracing::warn!("settings were not saved: {e:#}");
                 }
@@ -498,14 +510,15 @@ impl Remote {
             name,
             session,
             texture: None,
-            view_only: true,
+            mode: Mode::Viewing,
+            pen: Pen::default(),
             refused: None,
             awaited_screen: None,
             last_pointer: None,
+            pointer: None,
             held_buttons: Vec::new(),
             fullscreen: false,
-            fullscreen_since: Instant::now(),
-            show_bar: true,
+            bar: Bar::new(),
             fps,
             sharing: None,
             focused: false,
@@ -528,87 +541,49 @@ impl Remote {
         }
         self.fps.update(self.session.frames());
 
-        let was_viewing = self.view_only;
-        let mut leave = false;
-        if self.bar_visible(&ctx) {
-            egui::Panel::top("session").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        leave = ui.button("Disconnect").clicked();
-                        let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
-                        if ui.button(label).clicked() {
-                            self.fullscreen = !self.fullscreen;
-                            self.fullscreen_since = Instant::now();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                        }
-                        self.show_files_button(ui, phase);
-                        // Not before there is something to see, so that nobody takes control by accident.
-                        if *phase == Phase::Active {
-                            ui.checkbox(&mut self.view_only, "View only")
-                                .on_hover_text("Untick this to use the other computer's mouse and keyboard");
-                        }
-                        self.show_screen_picker(ui, phase);
-                        // The rest does nothing while viewing.
-                        if !self.view_only {
-                            ui.checkbox(&mut options.share_clipboard, "Share clipboard")
-                                .on_hover_text("Text copied on one computer can be pasted on the other");
-                        }
-                        if !self.view_only && options.can_send_shortcuts {
-                            // The way back has to be readable in a narrow window too.
-                            let label = if options.send_shortcuts && options.shortcuts_released {
-                                "Shortcuts paused (Right Ctrl)"
-                            } else {
-                                "Send shortcuts (Right Ctrl)"
-                            };
-                            ui.checkbox(&mut options.send_shortcuts, label).on_hover_text(
-                                "Alt+Tab and the like work on the other computer. \
-                                 Tap Right Ctrl to pause this and use them here.",
-                            );
-                        }
-                        // Whatever room is left.
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&self.name).strong()).truncate());
-                            if *phase == Phase::Active && ui.available_width() > 60.0 {
-                                ui.weak(format!("{} fps", self.fps.value));
-                            }
-                        });
-                    });
-                });
-            });
-        }
         if self.show_files
             && let Some(files) = &self.files
         {
             let panel = egui::Panel::right("files").default_size(360.0).min_size(300.0);
             self.show_files = !panel.show(ui, |ui| files_panel::show(ui, files, frame)).inner;
         }
+        let mut place = Rect::NOTHING;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
+            place = ui.max_rect();
             match (&self.texture, phase) {
                 (Some(texture), Phase::Active) => {
                     let area = ui.available_rect_before_wrap();
-                    // Claims its clicks. egui also gives a button those that land just next to it, and the
-                    // bar is right above.
+                    // Knows when something else is in front, such as the bar.
                     let picture =
                         ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
                     // Not while a list of the bar is open: a click next to it is meant to close it.
-                    let free = picture.contains_pointer()
-                        && !self.is_switching_screen()
-                        && !egui::Popup::is_any_open(&ctx);
+                    let usable = !self.is_switching_screen() && !egui::Popup::is_any_open(&ctx);
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);
+                    // For each event, because the pointer can already be somewhere else by the end of a frame. The
+                    // layer says whether something is in front there. egui itself lets the outermost points of
+                    // the bar count for what is behind.
+                    let free =
+                        |pos| usable && rect.contains(pos) && ctx.layer_id_at(pos) == Some(picture.layer_id);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-                    // Pointer events since the last frame are from before the user took control.
-                    if self.view_only
+                    if self.mode != Mode::Controlling
                         && let Some(pointer) = self.session.pointer()
                     {
                         paint_pointer(ui, rect, pointer);
                     }
-                    if self.view_only || was_viewing {
-                        self.explain_view_only(ui, rect, free);
+                    if self.mode == Mode::Controlling {
+                        self.send_pointer(ui, rect, &free);
                     } else {
-                        self.send_pointer(ui, rect, free);
+                        // The first movement after taking control always counts, and buttons were let go.
+                        self.last_pointer = None;
+                        self.pointer = ctx.pointer_latest_pos();
+                        self.held_buttons.clear();
+                        if self.mode == Mode::Pointing {
+                            self.point(ui, rect, &free);
+                        }
+                        self.explain_mode(ui, rect, &free);
                     }
                 }
                 _ => {
@@ -623,21 +598,56 @@ impl Remote {
                 }
             }
         });
-        leave
+        self.show_bar(&ctx, place, phase, options)
     }
 
-    fn show_files_button(&mut self, ui: &mut Ui, phase: &Phase) {
-        if *phase != Phase::Active {
-            return;
+    /// Returns whether the user wants to disconnect.
+    fn show_bar(&mut self, ctx: &egui::Context, place: Rect, phase: &Phase, options: &mut Options) -> bool {
+        let active = *phase == Phase::Active;
+        if !active {
+            // Counts from when there is a picture.
+            self.bar.introduce(INTRODUCTION);
         }
-        let running = self.files.as_ref().map_or(0, |files| {
-            files.view().transfers.iter().filter(|transfer| !transfer.status.is_over()).count()
-        });
-        let label = if running == 0 { "Files".to_owned() } else { format!("Files ({running})") };
-        let button = egui::Button::new(label).selected(self.show_files);
-        if !ui.add(button).on_hover_text("Copy files between this and the other computer").clicked() {
-            return;
+        let screens = self.session.screens();
+        let status = Status {
+            name: &self.name,
+            fps: self.fps.value,
+            active,
+            mode: self.mode,
+            fullscreen: self.fullscreen,
+            screens: &screens,
+            show_files: self.show_files,
+            copying: self.files.as_ref().and_then(Files::copying),
+        };
+        match self.bar.show(ctx, place, &status, options, &mut self.pen) {
+            None => {}
+            Some(Action::Leave) => return true,
+            Some(Action::ToggleFullScreen) => {
+                self.fullscreen = !self.fullscreen;
+                // So that the user knows how to get out again.
+                self.bar.introduce(INTRODUCTION);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            Some(Action::ToggleFiles) => self.toggle_files(),
+            Some(Action::SetMode(mode)) => {
+                if self.mode == Mode::Pointing {
+                    self.pen.put_away(&mut |mark| self.session.mark(mark));
+                }
+                self.mode = mode;
+                self.refused = None;
+            }
+            Some(Action::Mark(mark)) => self.session.mark(mark),
+            Some(Action::SelectScreen(screen)) => {
+                self.session.select_screen(screen);
+                self.awaited_screen = Some((screen, Instant::now()));
+                // Where it was on the old screen says nothing about the new one.
+                self.last_pointer = None;
+            }
         }
+        false
+    }
+
+    fn toggle_files(&mut self) {
         self.show_files = !self.show_files;
         if self.files.is_none() {
             let downloads = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
@@ -651,27 +661,6 @@ impl Remote {
     /// Gives up waiting after a while, in case that screen cannot be shown.
     fn is_switching_screen(&self) -> bool {
         self.awaited_screen.is_some_and(|(_, since)| since.elapsed() < Duration::from_secs(3))
-    }
-
-    fn show_screen_picker(&mut self, ui: &mut Ui, phase: &Phase) {
-        let screens = self.session.screens();
-        if screens.all.len() < 2 || *phase != Phase::Active {
-            return;
-        }
-        let name = |index: usize| format!("Screen {}", index + 1);
-        let mut selected = screens.selected;
-        egui::ComboBox::from_id_salt("screen").selected_text(name(selected)).width(90.0).show_ui(ui, |ui| {
-            for (index, screen) in screens.all.iter().enumerate() {
-                let text = format!("{} ({}x{})", name(index), screen.width, screen.height);
-                ui.selectable_value(&mut selected, index, text);
-            }
-        });
-        if selected != screens.selected {
-            self.session.select_screen(selected);
-            self.awaited_screen = Some((selected, Instant::now()));
-            // Where it was on the old screen says nothing about the new one.
-            self.last_pointer = None;
-        }
     }
 
     fn sync_clipboard(&mut self, ctx: &egui::Context, local: &mut LocalClipboard, share: bool) {
@@ -695,103 +684,131 @@ impl Remote {
         }
     }
 
-    /// In full screen the bar appears when the pointer touches the top edge.
-    fn bar_visible(&mut self, ctx: &egui::Context) -> bool {
-        let y = ctx.input(|i| i.pointer.latest_pos()).map_or(f32::MAX, |pos| pos.y);
-        // Also for a moment at first, so that the user knows it is there and how to get out.
-        let introduction = FULL_SCREEN_INTRODUCTION.saturating_sub(self.fullscreen_since.elapsed());
-        if self.fullscreen && !introduction.is_zero() {
-            ctx.request_repaint_after(introduction);
+    /// Shows on the other computer what the user points at and draws. `free` is the same as in
+    /// [`Self::send_pointer`].
+    fn point(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
+        let session = &self.session;
+        let send = &mut |mark| session.mark(mark);
+        // Taken out first, because `free` needs access to the same state.
+        let (events, pointer) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        for event in &events {
+            match event {
+                egui::Event::PointerMoved(pos) => self.pen.move_to(normalize(*pos, rect)),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    if !pressed {
+                        self.pen.release(send);
+                    } else if free(*pos) {
+                        self.pen.press(normalize(*pos, rect), send);
+                    }
+                }
+                // The button can be let go somewhere else then, without us hearing of it.
+                egui::Event::WindowFocused(false) => self.pen.release(send),
+                _ => {}
+            }
         }
-        self.show_bar = !self.fullscreen
-            || egui::Popup::is_any_open(ctx)
-            || !introduction.is_zero()
-            || y <= if self.show_bar { 48.0 } else { 2.0 };
-        self.show_bar
+        let on_picture = pointer.filter(|pos| free(*pos));
+        let shown = if self.pen.is_drawing() { pointer } else { on_picture };
+        self.pen.update(shown.map(|pos| normalize(pos, rect)), send);
+        if on_picture.is_some() && self.pen.tool != Tool::Ping {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
     }
 
-    /// Tells a user who clicks on the picture or types why nothing happens.
-    fn explain_view_only(&mut self, ui: &Ui, rect: Rect, free: bool) {
-        // The first movement after taking control always counts, and buttons were let go.
-        self.last_pointer = None;
-        self.held_buttons.clear();
-        let clicked = free
-            && self.view_only
-            && ui.input(|i| {
-                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
-            });
-        if clicked {
+    /// Tells a user who types, or clicks while viewing, why nothing happens.
+    fn explain_mode(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
+        let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+        if self.mode == Mode::Viewing && pressed.is_some_and(free) {
             self.refused = Some(Instant::now());
         }
         let Some(left) = self.refused.and_then(|at| HINT_TIME.checked_sub(at.elapsed())) else {
             return;
         };
         ui.ctx().request_repaint_after(left);
-        let text = "You are only viewing. Untick \"View only\" at the top to take control.";
+        self.bar.introduce(left);
+        let doing = if self.mode == Mode::Pointing { "pointing" } else { "viewing" };
+        let text = format!("You are only {doing}. Click the arrow in the bar above to take control.");
         let font = egui::FontId::proportional(16.0);
-        let text = ui.painter().layout(text.to_owned(), font, Color32::WHITE, rect.width() - 48.0);
-        let area = Rect::from_center_size(rect.center_top() + vec2(0.0, 40.0), text.size());
+        let text = ui.painter().layout(text, font, Color32::WHITE, rect.width() - 48.0);
+        let area = Rect::from_center_size(
+            rect.center_top() + vec2(0.0, if self.mode == Mode::Pointing { 130.0 } else { 84.0 }),
+            text.size(),
+        );
         ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
         ui.painter().galley(area.min, text, Color32::WHITE);
     }
 
-    /// `free` says whether the pointer is on the picture with nothing on top.
-    fn send_pointer(&mut self, ui: &Ui, rect: Rect, free: bool) {
+    /// `free` says whether a position is on the picture with nothing on top.
+    fn send_pointer(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
         let send = |event| _ = self.session.input().send(event);
-        let hovering = free && ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| rect.contains(pos));
+        // Taken out first, because `free` needs access to the same state.
+        let (events, latest) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        // Where it is at each event.
+        let mut pointer = self.pointer;
         let mut last_pointer = self.last_pointer;
         let mut held_buttons = std::mem::take(&mut self.held_buttons);
+        // Something in front was clicked. Until that has had its effect, which can be that the user gives up
+        // control, only what is held can still be let go.
+        let mut over = false;
         let mut move_to = |pos| {
             let target = normalize(pos, rect);
             if last_pointer.replace(target) != Some(target) {
                 send(InputEvent::PointerMove { x: target.0, y: target.1 });
             }
         };
-        ui.input(|i| {
-            for event in &i.events {
-                match event {
-                    egui::Event::PointerMoved(pos)
-                        if (free && rect.contains(*pos)) || !held_buttons.is_empty() =>
-                    {
-                        move_to(*pos);
-                    }
-                    egui::Event::PointerButton { pos, button, pressed, .. } => {
-                        // A release belongs to its press, wherever it happens. One from a click on the
-                        // bar must not move the remote pointer.
-                        let held = held_buttons.iter().position(|held| held == button);
-                        if let Some(index) = held {
-                            held_buttons.remove(index);
-                        }
-                        if *pressed && free && rect.contains(*pos) {
-                            held_buttons.push(*button);
-                        }
-                        let counts = if *pressed { free && rect.contains(*pos) } else { held.is_some() };
-                        if counts {
-                            move_to(*pos);
-                            let button = match button {
-                                egui::PointerButton::Primary => MouseButton::Left,
-                                egui::PointerButton::Secondary => MouseButton::Right,
-                                egui::PointerButton::Middle => MouseButton::Middle,
-                                egui::PointerButton::Extra1 => MouseButton::Back,
-                                egui::PointerButton::Extra2 => MouseButton::Forward,
-                            };
-                            send(InputEvent::PointerButton { button, pressed: *pressed });
-                        }
-                    }
-                    egui::Event::MouseWheel { unit, delta, .. } if hovering => {
-                        let notches = match unit {
-                            egui::MouseWheelUnit::Line => *delta,
-                            egui::MouseWheelUnit::Point => *delta / 40.0,
-                            egui::MouseWheelUnit::Page => *delta * 10.0,
-                        };
-                        if notches != egui::Vec2::ZERO {
-                            send(InputEvent::Scroll { dx: -notches.x, dy: -notches.y });
-                        }
-                    }
-                    _ => {}
+        for event in &events {
+            match event {
+                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+                    pointer = Some(*pos)
                 }
+                egui::Event::PointerGone => pointer = None,
+                _ => {}
             }
-        });
+            match event {
+                egui::Event::PointerMoved(pos) if !over && (free(*pos) || !held_buttons.is_empty()) => {
+                    move_to(*pos);
+                }
+                egui::Event::PointerButton { pos, button, pressed, .. } => {
+                    // A release belongs to its press, wherever it happens. One from a click on the
+                    // bar must not move the remote pointer.
+                    let held = held_buttons.iter().position(|held| held == button);
+                    if let Some(index) = held {
+                        held_buttons.remove(index);
+                    }
+                    let counts = if *pressed { !over && free(*pos) } else { held.is_some() };
+                    if *pressed && counts {
+                        held_buttons.push(*button);
+                    }
+                    over |= !*pressed && held.is_none();
+                    if counts {
+                        move_to(*pos);
+                        let button = match button {
+                            egui::PointerButton::Primary => MouseButton::Left,
+                            egui::PointerButton::Secondary => MouseButton::Right,
+                            egui::PointerButton::Middle => MouseButton::Middle,
+                            egui::PointerButton::Extra1 => MouseButton::Back,
+                            egui::PointerButton::Extra2 => MouseButton::Forward,
+                        };
+                        send(InputEvent::PointerButton { button, pressed: *pressed });
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } if !over && pointer.is_some_and(free) => {
+                    let notches = match unit {
+                        egui::MouseWheelUnit::Line => *delta,
+                        egui::MouseWheelUnit::Point => *delta / 40.0,
+                        egui::MouseWheelUnit::Page => *delta * 10.0,
+                    };
+                    if notches != egui::Vec2::ZERO {
+                        // The remote pointer can be somewhere else, for example on the screen before.
+                        if let Some(pos) = pointer {
+                            move_to(pos);
+                        }
+                        send(InputEvent::Scroll { dx: -notches.x, dy: -notches.y });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.pointer = latest;
         self.last_pointer = last_pointer;
         self.held_buttons = held_buttons;
     }

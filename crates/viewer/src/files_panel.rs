@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::path::PathBuf;
 
-use cleandesk_files::Progress;
 use cleandesk_proto::{Entry, Listing};
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 
@@ -147,7 +146,7 @@ fn show_transfer(ui: &mut Ui, files: &Files, transfer: &Transfer) {
     match &transfer.status {
         Status::Waiting => _ = ui.weak("Waiting"),
         Status::Running(progress) => {
-            ui.add(egui::ProgressBar::new(fraction(*progress)).desired_height(8.0));
+            ui.add(egui::ProgressBar::new(progress.fraction()).desired_height(8.0));
             ui.weak(format!("{} of {}", size(progress.done), size(progress.total.max(progress.done))));
         }
         Status::Done(None) => {}
@@ -155,10 +154,6 @@ fn show_transfer(ui: &mut Ui, files: &Files, transfer: &Transfer) {
             ui.colored_label(ui.visuals().warn_fg_color, note);
         }
     }
-}
-
-fn fraction(progress: Progress) -> f32 {
-    (progress.done as f64 / progress.total.max(1) as f64).min(1.0) as f32
 }
 
 fn size(bytes: u64) -> String {
@@ -178,6 +173,8 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use cleandesk_files::Progress;
+
     use super::*;
 
     #[test]
@@ -196,7 +193,7 @@ mod tests {
 
     #[test]
     fn progress_of_a_file_that_grew() {
-        assert_eq!(fraction(Progress { done: 5, total: 0 }), 1.0);
-        assert_eq!(fraction(Progress { done: 5, total: 10 }), 0.5);
+        assert_eq!(Progress { done: 5, total: 0 }.fraction(), 1.0);
+        assert_eq!(Progress { done: 5, total: 10 }.fraction(), 0.5);
     }
 }

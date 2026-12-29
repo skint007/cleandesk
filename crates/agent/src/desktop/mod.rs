@@ -4,6 +4,11 @@
 
 #[cfg(windows)]
 pub mod clipboard_helper;
+#[cfg(target_os = "linux")]
+mod linux_overlay;
+#[cfg(target_os = "macos")]
+mod macos_overlay;
+mod marks;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
@@ -12,16 +17,56 @@ pub mod native;
 #[cfg(any(windows, target_os = "macos"))]
 mod polled_clipboard;
 mod test_pattern;
+#[cfg(windows)]
+mod windows_notice;
+#[cfg(windows)]
+mod windows_overlay;
 
 use std::any::Any;
 use std::sync::Arc;
 
 use anyhow::Result;
 use cleandesk_proto::{InputEvent, Screen};
+use marks::Marks;
 use tokio::sync::{mpsc, watch};
 
 /// Holds the newest frame. Closes when capture ends.
 pub type Frames = watch::Receiver<Option<Arc<Frame>>>;
+
+/// Who wants to connect.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    /// What they call themselves. Anyone can say anything here.
+    name: Option<String>,
+    /// The name of their viewer, which the server vouches for.
+    viewer: String,
+}
+
+impl Caller {
+    pub fn new(name: &str, viewer: &str) -> Self {
+        // Nothing that could make the question look like something else.
+        let name: String = name.chars().filter(|c| c.is_alphanumeric() || " .,'-_()".contains(*c)).collect();
+        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+        Self { name: (!name.is_empty()).then_some(name), viewer: viewer.to_owned() }
+    }
+
+    pub fn who(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.viewer)
+    }
+
+    pub fn question(&self) -> String {
+        format!("{} wants to view and control this computer, including its files.", self.who())
+    }
+
+    /// The small print, if the question does not already say it.
+    pub fn origin(&self) -> Option<String> {
+        self.name.as_ref().map(|_| format!("Connecting from {}", self.viewer))
+    }
+
+    pub fn announcement(&self) -> String {
+        format!("{} is connected to this computer", self.who())
+    }
+}
 
 /// An open session with the screen and input devices. Dropping `input` ends it.
 pub struct Desktop {
@@ -29,6 +74,8 @@ pub struct Desktop {
     pub input: mpsc::Sender<InputEvent>,
     pub clipboard: Clipboard,
     pub screens: Screens,
+    /// Shows something on top of the selected screen.
+    pub marks: Marks,
 }
 
 /// The computer's screens, one of which is captured and gets the pointer.
@@ -188,25 +235,25 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub async fn open(&self) -> Result<Desktop> {
+    pub async fn open(&self, caller: &Caller) -> Result<Desktop> {
         match self {
-            Self::Native => native::open().await,
-            Self::TestPattern { input, .. } => Ok(test_pattern::open(input.clone())),
+            Self::Native => native::open(caller).await,
+            Self::TestPattern { input, .. } => Ok(test_pattern::open(input.clone(), caller)),
         }
     }
 
-    /// Asks whoever is at the computer to let `viewer` in. No answer means no.
-    pub async fn ask(&self, viewer: &str) -> Result<bool> {
+    /// Asks whoever is at the computer to let `caller` in. No answer means no.
+    pub async fn ask(&self, caller: &Caller) -> Result<bool> {
         match self {
-            Self::Native => native::ask(viewer).await,
+            Self::Native => native::ask(caller).await,
             Self::TestPattern { approve, .. } => Ok(*approve),
         }
     }
 
-    /// Shows that `viewer` is connected until the returned value is dropped.
-    pub async fn announce(&self, viewer: &str) -> Box<dyn Any + Send> {
+    /// Shows that `caller` is connected until the returned value is dropped.
+    pub async fn announce(&self, caller: &Caller) -> Box<dyn Any + Send> {
         match self {
-            Self::Native => native::announce(viewer).await,
+            Self::Native => native::announce(caller).await,
             Self::TestPattern { .. } => Box::new(()),
         }
     }
@@ -215,6 +262,17 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callers() {
+        let named = Caller::new("  Anna\n Lee ", "laptop");
+        assert!(named.question().starts_with("Anna Lee wants to view and control"));
+        assert_eq!(named.origin().unwrap(), "Connecting from laptop");
+        let unnamed = Caller::new(" \u{202e}<\n>", "laptop");
+        assert_eq!(unnamed.announcement(), "laptop is connected to this computer");
+        assert_eq!(unnamed.origin(), None);
+        assert_eq!(Caller::new(&"x".repeat(100), "").who().len(), 40);
+    }
 
     #[test]
     fn from_rows_removes_padding_and_odd_edges() {

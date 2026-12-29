@@ -31,7 +31,8 @@ use objc2_screen_capture_kit::*;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use super::{Clipboard, Desktop, Frame, Screens, ScreensBackend, polled_clipboard};
+use super::macos_overlay::Overlay;
+use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, marks, polled_clipboard};
 use crate::video::frame_channel;
 
 const FPS: i32 = 30;
@@ -43,7 +44,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
 /// macOS sends the first picture right away, even if nothing on the screen moves.
 const FIRST_FRAME: Duration = Duration::from_secs(5);
 
-pub async fn open() -> Result<Desktop> {
+pub async fn open(caller: &Caller) -> Result<Desktop> {
     if !CGPreflightScreenCaptureAccess() {
         // A running program does not notice being allowed. Let launchd start a new one.
         std::thread::spawn(|| {
@@ -69,6 +70,10 @@ pub async fn open() -> Result<Desktop> {
     let main = CGMainDisplayID();
     screens.selected.send_replace(displays().iter().position(|display| *display == main).unwrap_or(0));
     let screen_for_input = backend.clone();
+    let marks = marks::start(caller.who().to_owned(), {
+        let screens = backend.clone();
+        move || Ok(Overlay::new(move || screens.pick(&displays()).map(|display| CGDisplayBounds(*display))))
+    });
     std::thread::Builder::new().name("capture".into()).spawn(move || {
         let _awake = awake;
         let _capturing = capturing;
@@ -94,7 +99,7 @@ pub async fn open() -> Result<Desktop> {
     })?;
     let (clipboard, backend) = Clipboard::new();
     polled_clipboard::start(backend);
-    Ok(Desktop { frames, input, clipboard, screens })
+    Ok(Desktop { frames, input, clipboard, screens, marks })
 }
 
 /// Makes macOS show its permission dialogs, if it has not asked before.
@@ -136,8 +141,11 @@ pub fn run_main_loop() {
     app.run();
 }
 
-pub async fn ask(viewer: &str) -> Result<bool> {
-    let message = format!("{viewer} wants to view and control this computer, including its files.");
+pub async fn ask(caller: &Caller) -> Result<bool> {
+    let message = match caller.origin() {
+        Some(origin) => format!("{}\n\n{origin}", caller.question()),
+        None => caller.question(),
+    };
     let (answer_tx, answer) = oneshot::channel();
     std::thread::spawn(move || {
         let answer = show_question(&message, || answer_tx.is_closed());
@@ -187,8 +195,8 @@ thread_local! {
     static BANNER: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
 }
 
-pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
-    let text = format!("{viewer} is connected to this computer");
+pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
+    let text = caller.announcement();
     DispatchQueue::main().exec_async(move || {
         let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
         BANNER.set(show_banner(main, &text));

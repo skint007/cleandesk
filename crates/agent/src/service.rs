@@ -325,6 +325,31 @@ impl Drop for Owned {
 
 pub(crate) struct Token(Owned);
 
+impl Token {
+    /// Runs `action` with this user's rights and settings.
+    pub fn act_as<T: Default>(&self, action: impl FnOnce() -> T) -> T {
+        unsafe {
+            if ImpersonateLoggedOnUser(self.0.0) == 0 {
+                return T::default();
+            }
+            let _acting = Acting;
+            action()
+        }
+    }
+}
+
+/// Makes the thread itself again when dropped, also after a panic.
+struct Acting;
+
+impl Drop for Acting {
+    fn drop(&mut self) {
+        if unsafe { RevertToSelf() } == 0 {
+            // The thread would go on as someone else.
+            std::process::abort();
+        }
+    }
+}
+
 /// The answer to who is signed in at this computer's screen.
 pub(crate) enum UserToken {
     Token(Token),

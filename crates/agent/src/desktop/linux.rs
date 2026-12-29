@@ -5,7 +5,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +17,9 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use super::{Clipboard, Desktop, Frame, Screens, ScreensBackend};
+use super::linux_overlay::Overlay;
+use super::marks;
+use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -26,7 +28,7 @@ const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A session does not wait longer than this for its notification to show.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn open() -> Result<Desktop> {
+pub async fn open(caller: &Caller) -> Result<Desktop> {
     let remote = RemoteDesktop::new().await.context("the desktop has no RemoteDesktop portal")?;
     let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
     let guard = PortalSession(Arc::new(remote.create_session(Default::default()).await?));
@@ -83,6 +85,12 @@ pub async fn open() -> Result<Desktop> {
     let (screens, screens_backend) = Screens::new(main);
     screens_backend.report(targets.iter().map(Target::screen).collect());
     let (frame_tx, frames) = frame_channel();
+    let marks = marks::start(caller.who().to_owned(), {
+        let screens = screens_backend.clone();
+        let count = targets.len();
+        let all: Vec<_> = targets.iter().map(|target| target.position).collect();
+        move || Overlay::open(&all, move || screens.index(count))
+    });
     let capture =
         Capture { screencast, session: session.clone(), frames: frame_tx, screens: screens_backend };
     let shown = capture.start(&targets).await?;
@@ -99,7 +107,7 @@ pub async fn open() -> Result<Desktop> {
         run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });
-    Ok(Desktop { frames, input, clipboard, screens })
+    Ok(Desktop { frames, input, clipboard, screens, marks })
 }
 
 /// Closes the session when dropped. That also removes the portal's dialog if the viewer gives up
@@ -229,9 +237,12 @@ async fn run(
         loop {
             tokio::select! {
                 Ok(()) = selected.changed() => {}
-                () = shown.ended() => {
-                    gone.insert(capture.screens.index(targets.len()));
-                    let Some(other) = (0..targets.len()).find(|index| !gone.contains(index)) else { return };
+                ended = shown.ended() => {
+                    gone.insert(ended);
+                    // The user may have chosen another one in the meantime.
+                    let chosen = capture.screens.index(targets.len());
+                    let mut others = std::iter::once(chosen).chain(0..targets.len());
+                    let Some(other) = others.find(|index| !gone.contains(index)) else { return };
                     info!("the screen is gone, showing another one");
                     capture.screens.fall_back_to(other);
                     selected.mark_unchanged();
@@ -249,6 +260,17 @@ async fn run(
         () = inject_all => {}
         () = show_selected => {}
     }
+}
+
+/// What compositors use for one notch of a mouse wheel.
+const NOTCH: f64 = 15.0;
+
+fn is_kde() -> bool {
+    static KDE: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|desktops| desktops.split(':').any(|name| name == "KDE"))
+    });
+    *KDE
 }
 
 async fn inject(
@@ -275,6 +297,12 @@ async fn inject(
             };
             remote.notify_pointer_button(session, code, state(pressed), Default::default()).await?;
         }
+        InputEvent::Scroll { dx, dy } if is_kde() => {
+            // KDE takes a notch for a single pixel, and turns the vertical direction of the other request
+            // around (`requestPointerAxis` in xdg-desktop-portal-kde, as of 6.8).
+            let (dx, dy) = (f64::from(dx) * NOTCH, f64::from(dy) * -NOTCH);
+            remote.notify_pointer_axis(session, dx, dy, Default::default()).await?;
+        }
         InputEvent::Scroll { dx, dy } if dx.fract() == 0.0 && dy.fract() == 0.0 => {
             for (axis, notches) in [(Axis::Horizontal, dx), (Axis::Vertical, dy)] {
                 if notches != 0.0 {
@@ -285,8 +313,7 @@ async fn inject(
             }
         }
         InputEvent::Scroll { dx, dy } => {
-            // Compositors use 15 units for one wheel notch.
-            let (dx, dy) = (f64::from(dx) * 15.0, f64::from(dy) * 15.0);
+            let (dx, dy) = (f64::from(dx) * NOTCH, f64::from(dy) * NOTCH);
             remote.notify_pointer_axis(session, dx, dy, Default::default()).await?;
         }
         InputEvent::Key { code, pressed } => {
@@ -457,14 +484,18 @@ mod capture {
 
     /// Stops capturing when dropped.
     pub struct Running {
+        /// Position of the screen.
+        index: usize,
         stop: pw::channel::Sender<()>,
         ended: oneshot::Receiver<()>,
     }
 
     impl Running {
         /// Waits until capture ends by itself, for example because the screen was unplugged.
-        pub async fn ended(&mut self) {
+        /// Returns the position of the screen.
+        pub async fn ended(&mut self) -> usize {
             let _ = (&mut self.ended).await;
+            self.index
         }
     }
 
@@ -491,7 +522,7 @@ mod capture {
             }
             let _ = ended_tx.send(());
         })?;
-        Ok(Running { stop, ended })
+        Ok(Running { index, stop, ended })
     }
 
     fn run(fd: OwnedFd, node: u32, state: State, stopped: pw::channel::Receiver<()>) -> Result<()> {
@@ -503,6 +534,20 @@ mod capture {
             let mainloop = mainloop.clone();
             move |()| mainloop.quit()
         });
+        // Switching off a screen removes its node. The stream itself then only pauses, as if there was nothing
+        // new to see.
+        let registry = core.get_registry_rc()?;
+        let _removed = registry
+            .add_listener_local()
+            .global_remove({
+                let mainloop = mainloop.clone();
+                move |id| {
+                    if id == node {
+                        mainloop.quit();
+                    }
+                }
+            })
+            .register();
 
         let stream = pw::stream::StreamBox::new(
             &core,
@@ -693,12 +738,15 @@ async fn notify(proxy: &NotificationsProxy<'_>, body: &str, actions: &[&str]) ->
         .await
 }
 
-pub async fn ask(viewer: &str) -> Result<bool> {
+pub async fn ask(caller: &Caller) -> Result<bool> {
     let connection = zbus::Connection::session().await?;
     let proxy = NotificationsProxy::new(&connection).await?;
     let mut actions = proxy.receive_action_invoked().await?;
     let mut closures = proxy.receive_notification_closed().await?;
-    let body = format!("{} wants to view and control this computer, including its files.", escape(viewer));
+    let mut body = escape(&caller.question());
+    if let Some(origin) = caller.origin() {
+        body = format!("{body}\n{}", escape(&origin));
+    }
     let id = notify(&proxy, &body, &["allow", "Allow", "deny", "Decline"])
         .await
         .context("could not ask for permission at the computer")?;
@@ -725,11 +773,11 @@ pub async fn ask(viewer: &str) -> Result<bool> {
     Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(false))
 }
 
-pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
+pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
     let show = async {
         let connection = zbus::Connection::session().await?;
         let proxy = NotificationsProxy::new(&connection).await?;
-        let id = notify(&proxy, &format!("{} is connected to this computer.", escape(viewer)), &[]).await?;
+        let id = notify(&proxy, &escape(&caller.announcement()), &[]).await?;
         zbus::Result::Ok(Notice { connection: connection.clone(), id })
     };
     match tokio::time::timeout(NOTIFY_TIMEOUT, show).await {

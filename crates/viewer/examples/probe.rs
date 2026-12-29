@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
                 }
             }
             Event::Message(ServerToViewer::ConnectReady { address, ticket, .. }) => {
-                break Session::open(address, ticket, Arc::new(|| {}));
+                break Session::open(address, ticket, String::new(), Arc::new(|| {}));
             }
             Event::Message(ServerToViewer::ConnectFailed { reason, .. }) => bail!(reason),
             Event::Refused(reason) | Event::Disconnected(reason) => bail!(reason),

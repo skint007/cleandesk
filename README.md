@@ -80,7 +80,8 @@ Then start `cleandesk-viewer` and enter the server and the access token.
 
 ## Access
 
-- **Ask first** (the default): someone at the computer has to allow each connection within 30 seconds.
+- **Ask first** (the default): someone at the computer has to allow each connection within 30 seconds. They
+  see your name if you have entered one in the viewer's settings, and which viewer you are connecting from.
 - **Unattended**: connections start right away. A notification stays up while someone is connected.
 
 Admin viewers can switch between the two in the directory, and rename or remove computers. This means
@@ -89,17 +90,26 @@ to the directory and to new connections; it does not cut off a session that is a
 
 ## Viewing and controlling
 
-Every session starts in "View only": you see the screen, but nothing you do reaches the other computer, so
-you do not get in the way of someone who is using it. Untick it in the session's bar to take control, and
-tick it again to only watch. While viewing, you also see the other computer's pointer.
+Every session starts with only viewing: you see the screen, but nothing you do reaches the other computer, so
+you do not get in the way of someone who is using it. Click the arrow in the session's bar to take control,
+and the eye to only watch again. While viewing, you also see the other computer's pointer.
+
+Between the two is pointing: the other person sees your pointer with your name on it and keeps their own mouse.
+A click makes a ripple there, to say "here", and with the other tools you can draw on their screen. Drawings
+fade after 4 seconds unless you turn that off, and are gone when you leave this mode. Clicks go through them.
+On Linux this needs a desktop with the layer shell protocol, such as KDE. It does not show on a lock screen.
+
+The bar hides after a moment. Rest the pointer in the middle of the top edge to get it back, or keep it
+open with the pin. The line that stays there is blue while viewing, purple while pointing and
+orange while controlling. Hover over an icon to see what it does.
 
 If the computer has more than one screen, the bar has a list to choose from.
 
 ## Files
 
-"Files" in the session's bar opens a panel with the other computer's files, starting in the folder of the
+The folder in the session's bar opens a panel with the other computer's files, starting in the folder of the
 user who is signed in there. Downloads go to your own Downloads folder, and "Send files here" copies to the
-folder that the panel shows. Whole folders work too. This also works in "View only".
+folder that the panel shows. Whole folders work too. This also works while only viewing.
 
 Nothing is overwritten: if a name is taken, the copy is called "photo (1).jpg". Transfers go on when you
 close the panel, but stop when you disconnect. Files that were not complete by then are deleted.
@@ -112,14 +122,14 @@ folders.
 
 While you control a computer, shortcuts such as Alt+Tab go there instead of to your own desktop. Tap Right
 Ctrl on its own to pause that, for example to switch to another window. Tap it again, or come back to the
-window, to send them again. "Send shortcuts" in the session's bar turns this off for good. It needs a viewer on Wayland. A few
-shortcuts never reach any program, such as Ctrl+Alt+F1.
+window, to send them again. The keyboard in the session's bar turns this off for good. It needs a viewer on
+Wayland. A few shortcuts never reach any program, such as Ctrl+Alt+F1.
 
 ## Clipboard
 
 While you control a computer, text you copy on one of the two can be pasted on the other. The viewer sends
 its own text when you take control and when you come back to its window, which replaces what was copied on
-the remote computer. Turn this off with "Share clipboard" in the session's bar.
+the remote computer. Turn this off with the clipboard in the session's bar.
 
 Text that a password manager marked as secret is not shared. This does not work for a viewer on X11, where
 there is no such mark. Neither is anything over 1 MB.

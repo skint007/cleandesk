@@ -106,6 +106,19 @@ impl Files {
         }
     }
 
+    /// How many transfers are not over, and what part of them is done.
+    pub fn copying(&self) -> Option<(usize, f32)> {
+        let state = self.0.lock();
+        let running: Vec<_> = state.transfers.iter().filter(|transfer| !transfer.status.is_over()).collect();
+        let total = running.iter().fold(Progress::default(), |sum, transfer| match transfer.status {
+            Status::Running(progress) => {
+                Progress { done: sum.done + progress.done, total: sum.total + progress.total }
+            }
+            _ => sum,
+        });
+        (!running.is_empty()).then(|| (running.len(), total.fraction()))
+    }
+
     /// Shows a folder, or the user's own one.
     pub fn open(&self, folder: Option<String>) {
         self.0.open(folder);

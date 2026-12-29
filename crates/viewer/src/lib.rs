@@ -1,10 +1,13 @@
 //! The viewer: a directory of computers and a window onto one of them.
 
 pub mod app;
+mod bar;
 mod clipboard;
 pub mod directory;
+mod drawing;
 pub mod files;
 mod files_panel;
+mod icons;
 pub mod keyboard;
 pub mod session;
 mod settings;

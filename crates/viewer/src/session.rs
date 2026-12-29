@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{connect, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, SESSION_VERSION, Screen, Secret,
+    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, Mark, SESSION_VERSION, Screen, Secret,
     VIDEO_LIMIT, ViewerToAgent, read_msg, write_msg,
 };
 use openh264::decoder::Decoder;
@@ -66,7 +66,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn open(address: String, ticket: Secret, wake: Wake) -> Self {
+    /// `name` is what the person at the computer sees. May be empty.
+    pub fn open(address: String, ticket: Secret, name: String, wake: Wake) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             phase: Phase::Connecting,
             picture: None,
@@ -83,10 +84,12 @@ impl Session {
             let (shared, address) = (shared.clone(), address.clone());
             async move {
                 let channels = Channels { input: input_rx, messages: messages_rx };
-                let reason = match run(&address, ticket, channels, &shared, &wake).await {
-                    Ok(reason) => reason,
-                    Err(e) => format!("{e:#}"),
-                };
+                let reason =
+                    match run(&address, ViewerToAgent::Open { ticket, name }, channels, &shared, &wake).await
+                    {
+                        Ok(reason) => reason,
+                        Err(e) => format!("{e:#}"),
+                    };
                 lock(&shared).phase = Phase::Ended(reason);
                 wake();
             }
@@ -135,6 +138,11 @@ impl Session {
         let _ = self.messages.send(ViewerToAgent::SelectScreen(screen as u32));
     }
 
+    /// Shows something on top of the computer's screen.
+    pub fn mark(&self, mark: Mark) {
+        let _ = self.messages.send(ViewerToAgent::Mark(mark));
+    }
+
     /// Where the pointer is on the shown screen, as in [`InputEvent::PointerMove`]. `None` if it is not
     /// there.
     pub fn pointer(&self) -> Option<(u16, u16)> {
@@ -168,7 +176,7 @@ struct Channels {
 /// Returns the reason the agent gave for ending the session.
 async fn run(
     address: &str,
-    ticket: Secret,
+    open: ViewerToAgent,
     mut channels: Channels,
     shared: &Arc<Mutex<Shared>>,
     wake: &Wake,
@@ -180,7 +188,7 @@ async fn run(
         if let Some(reason) = hello.mismatch(SESSION_VERSION) {
             bail!(reason);
         }
-        write_msg(&mut writer, &ViewerToAgent::Open { ticket }).await
+        write_msg(&mut writer, &open).await
     };
     tokio::time::timeout(Duration::from_secs(10), exchange)
         .await
@@ -216,7 +224,11 @@ async fn run(
                     continue;
                 }
                 AgentToViewer::Screens { all, selected } => {
-                    lock(shared).screens = Screens { all, selected: selected as usize };
+                    let mut shared = lock(shared);
+                    shared.screens = Screens { all, selected: selected as usize };
+                    // That was on the screen before. A new position follows.
+                    shared.pointer = None;
+                    drop(shared);
                     wake();
                     continue;
                 }
