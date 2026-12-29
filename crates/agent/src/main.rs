@@ -67,6 +67,10 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     Clipboard,
+    /// Used by the agent, to reach files as the signed-in user
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Files,
 }
 
 fn main() -> Result<()> {
@@ -82,9 +86,9 @@ fn main() -> Result<()> {
         Command::Uninstall => return cleandesk_agent::service::uninstall(),
         #[cfg(windows)]
         Command::Service => return cleandesk_agent::service::run(),
-        // Its output goes to the agent, so nothing may be logged there.
+        // Their output goes to the agent, so nothing may be logged there.
         #[cfg(windows)]
-        Command::Clipboard => {}
+        Command::Clipboard | Command::Files => {}
         Command::Run { log_file: Some(path), .. } => {
             let log = open_log(path).with_context(|| format!("opening {}", path.display()))?;
             tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(log)).init();
@@ -163,6 +167,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         #[cfg(windows)]
         Command::Clipboard => cleandesk_agent::desktop::clipboard_helper::run().await?,
+        #[cfg(windows)]
+        Command::Files => cleandesk_agent::files::helper::run().await?,
         #[cfg(windows)]
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
     }

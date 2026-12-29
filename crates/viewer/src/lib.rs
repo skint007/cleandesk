@@ -3,6 +3,8 @@
 pub mod app;
 mod clipboard;
 pub mod directory;
+pub mod files;
+mod files_panel;
 pub mod keyboard;
 pub mod session;
 mod settings;

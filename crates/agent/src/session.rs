@@ -43,20 +43,26 @@ pub(crate) async fn accept(agent: Arc<Agent>, listener: TcpListener) -> Result<(
 async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
-    let ticket = tokio::time::timeout(Duration::from_secs(10), async {
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
         write_msg(&mut writer, &Hello { version: SESSION_VERSION }).await?;
         let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
         if let Some(reason) = hello.mismatch(SESSION_VERSION) {
             bail!(reason);
         }
-        match read_msg(&mut reader, CONTROL_LIMIT).await? {
-            ViewerToAgent::Open { ticket } => Ok(ticket),
-            _ => bail!("expected a ticket"),
-        }
+        read_msg(&mut reader, CONTROL_LIMIT).await
     })
     .await
     .context("no ticket within the time limit")??;
 
+    let ticket = match first {
+        ViewerToAgent::Open { ticket } => ticket,
+        ViewerToAgent::Files { key, request } => {
+            drop(handshake);
+            agent.files.serve(&key, request, reader, writer).await;
+            return Ok(());
+        }
+        _ => bail!("expected a ticket"),
+    };
     let Some(offer) = agent.redeem(&ticket) else {
         return write_msg(&mut writer, &AgentToViewer::Ended("this ticket is not valid".into())).await;
     };
@@ -117,7 +123,8 @@ async fn session(
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
     let _notice = agent.backend.announce(&offer.viewer).await;
-    tx.send(AgentToViewer::Started).await?;
+    let (files, _allowed) = agent.files.allow();
+    tx.send(AgentToViewer::Started { files }).await?;
 
     let mut next_pointer = tokio::time::Instant::now();
     desktop.screens.all.mark_changed();
@@ -153,7 +160,7 @@ async fn session(
                     desktop.screens.selected.send_replace(screen as usize);
                     desktop.screens.all.mark_changed();
                 }
-                Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. }) => {}
+                Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                 None => break Ok("the viewer left"),
             },
             Some(text) = desktop.clipboard.copied.recv() => {

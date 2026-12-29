@@ -12,6 +12,8 @@ use eframe::egui::{
 
 use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
+use crate::files::Files;
+use crate::files_panel;
 use crate::keyboard::{Grab, Target};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
@@ -91,6 +93,10 @@ struct Remote {
     /// What the computer was last told about sharing the clipboard.
     sharing: Option<bool>,
     focused: bool,
+    wake: Wake,
+    /// Once the user has asked for them. Stays when the panel is closed, so that transfers go on.
+    files: Option<Files>,
+    show_files: bool,
 }
 
 struct Fps {
@@ -172,7 +178,7 @@ impl App {
                 Event::Message(ServerToViewer::ConnectReady { device, address, ticket }) => {
                     if let Some(requested) = self.requested.take_if(|r| r.id == device) {
                         let session = Session::open(address, ticket, self.wake.clone());
-                        self.remote = Some(Remote::new(requested.name, session));
+                        self.remote = Some(Remote::new(requested.name, session, self.wake.clone()));
                     }
                 }
                 Event::Message(ServerToViewer::ConnectFailed { device, reason }) => {
@@ -425,7 +431,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.receive();
         let ctx = ui.ctx().clone();
         if let Some(remote) = &mut self.remote {
@@ -437,7 +443,7 @@ impl eframe::App for App {
                 can_send_shortcuts: self.shortcuts.as_ref().is_some_and(Shortcuts::supported),
                 shortcuts_released: self.grab.released(),
             };
-            let leave = remote.show(ui, &phase, &mut options);
+            let leave = remote.show(ui, &phase, &mut options, frame);
             if self.grab.take_refused() {
                 remote.refused = Some(Instant::now());
             }
@@ -486,7 +492,7 @@ impl eframe::App for App {
 }
 
 impl Remote {
-    fn new(name: String, session: Session) -> Self {
+    fn new(name: String, session: Session, wake: Wake) -> Self {
         let fps = Fps { since: Instant::now(), frames: 0, value: 0 };
         Self {
             name,
@@ -503,11 +509,14 @@ impl Remote {
             fps,
             sharing: None,
             focused: false,
+            wake,
+            files: None,
+            show_files: false,
         }
     }
 
     /// Returns whether the user wants to disconnect.
-    fn show(&mut self, ui: &mut Ui, phase: &Phase, options: &mut Options) -> bool {
+    fn show(&mut self, ui: &mut Ui, phase: &Phase, options: &mut Options, frame: &eframe::Frame) -> bool {
         let ctx = ui.ctx().clone();
         if let Some(picture) = self.session.take_picture() {
             self.awaited_screen = self.awaited_screen.filter(|(screen, _)| *screen != picture.screen);
@@ -532,6 +541,7 @@ impl Remote {
                             self.fullscreen_since = Instant::now();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                         }
+                        self.show_files_button(ui, phase);
                         // Not before there is something to see, so that nobody takes control by accident.
                         if *phase == Phase::Active {
                             ui.checkbox(&mut self.view_only, "View only")
@@ -565,6 +575,12 @@ impl Remote {
                     });
                 });
             });
+        }
+        if self.show_files
+            && let Some(files) = &self.files
+        {
+            let panel = egui::Panel::right("files").default_size(360.0).min_size(300.0);
+            self.show_files = !panel.show(ui, |ui| files_panel::show(ui, files, frame)).inner;
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
             match (&self.texture, phase) {
@@ -608,6 +624,28 @@ impl Remote {
             }
         });
         leave
+    }
+
+    fn show_files_button(&mut self, ui: &mut Ui, phase: &Phase) {
+        if *phase != Phase::Active {
+            return;
+        }
+        let running = self.files.as_ref().map_or(0, |files| {
+            files.view().transfers.iter().filter(|transfer| !transfer.status.is_over()).count()
+        });
+        let label = if running == 0 { "Files".to_owned() } else { format!("Files ({running})") };
+        let button = egui::Button::new(label).selected(self.show_files);
+        if !ui.add(button).on_hover_text("Copy files between this and the other computer").clicked() {
+            return;
+        }
+        self.show_files = !self.show_files;
+        if self.files.is_none() {
+            let downloads = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+            self.files = self.session.files(self.wake.clone(), downloads);
+            if let Some(files) = &self.files {
+                files.open(None);
+            }
+        }
     }
 
     /// Gives up waiting after a while, in case that screen cannot be shown.

@@ -19,8 +19,8 @@ encryption, so the server and agent listen only on the Tailscale address unless 
 | Windows 11 | yes, including the login screen | not tested |
 | macOS 27 | yes, while someone is signed in | not tested |
 
-Not there yet: seeing several monitors at once, copying anything but text, file transfer, sound, the
-Linux login screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
+Not there yet: seeing several monitors at once, copying anything but text, sound, the Linux login
+screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
 
 ## Set up
 
@@ -94,6 +94,19 @@ you do not get in the way of someone who is using it. Untick it in the session's
 tick it again to only watch. While viewing, you also see the other computer's pointer.
 
 If the computer has more than one screen, the bar has a list to choose from.
+
+## Files
+
+"Files" in the session's bar opens a panel with the other computer's files, starting in the folder of the
+user who is signed in there. Downloads go to your own Downloads folder, and "Send files here" copies to the
+folder that the panel shows. Whole folders work too. This also works in "View only".
+
+Nothing is overwritten: if a name is taken, the copy is called "photo (1).jpg". Transfers go on when you
+close the panel, but stop when you disconnect. Files that were not complete by then are deleted.
+
+The viewer can reach whatever the user who is signed in can reach. On Windows, nobody being signed in means
+no files. A Mac may ask at first whether CleanDesk Agent may use the Desktop, Documents and Downloads
+folders.
 
 ## Shortcuts
 

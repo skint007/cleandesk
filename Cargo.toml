@@ -9,6 +9,7 @@ edition = "2024"
 [workspace.dependencies]
 cleandesk-proto = { path = "crates/proto" }
 cleandesk-clipboard = { path = "crates/clipboard" }
+cleandesk-files = { path = "crates/files" }
 
 [profile.dev]
 opt-level = 1

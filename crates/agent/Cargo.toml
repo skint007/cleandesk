@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+cleandesk-files.workspace = true
 cleandesk-proto.workspace = true
 gethostname = "1.1.0"
 openh264 = "0.9.10"
