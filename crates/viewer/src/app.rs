@@ -1,0 +1,605 @@
+//! The window. Everything here runs on the UI thread; [`crate::directory`] and [`crate::session`]
+//! do the waiting.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use cleandesk_proto::{Access, Device, InputEvent, MouseButton, Secret, ServerToViewer, ViewerToServer};
+use eframe::egui::{
+    self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
+};
+
+use crate::directory::{Directory, Event};
+use crate::keyboard::Grab;
+use crate::session::{Phase, Session};
+use crate::{Settings, Wake};
+
+pub struct App {
+    wake: Wake,
+    grab: Grab,
+    settings_path: PathBuf,
+    settings: Option<Settings>,
+    form: Form,
+    /// Showing the settings form rather than the directory.
+    editing: bool,
+    directory: Option<Directory>,
+    link: Link,
+    admin: bool,
+    devices: Vec<Device>,
+    filter: String,
+    /// The computer we asked the server to connect us to.
+    requested: Option<Device>,
+    notice: Option<String>,
+    dialog: Option<Dialog>,
+    remote: Option<Remote>,
+}
+
+enum Link {
+    Connecting,
+    Up,
+    Down(String),
+}
+
+#[derive(Default)]
+struct Form {
+    server: String,
+    token: String,
+}
+
+enum Dialog {
+    Rename(Device, String),
+    Remove(Device),
+}
+
+struct Remote {
+    name: String,
+    session: Session,
+    texture: Option<TextureHandle>,
+    last_pointer: Option<(u16, u16)>,
+    fullscreen: bool,
+    show_bar: bool,
+    fps: Fps,
+}
+
+struct Fps {
+    since: Instant,
+    frames: u64,
+    value: u64,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings_path: PathBuf, grab: Grab) -> Self {
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.button_padding = vec2(12.0, 6.0);
+            style.spacing.item_spacing = vec2(8.0, 8.0);
+            style.spacing.interact_size.y = 30.0;
+        });
+        let ctx = cc.egui_ctx.clone();
+        let settings = Settings::load(&settings_path);
+        let mut app = Self {
+            wake: Arc::new(move || ctx.request_repaint()),
+            grab,
+            settings_path,
+            form: Form {
+                server: settings.as_ref().map(|s| s.server.clone()).unwrap_or_default(),
+                token: String::new(),
+            },
+            editing: settings.is_none(),
+            settings,
+            directory: None,
+            link: Link::Connecting,
+            admin: false,
+            devices: Vec::new(),
+            filter: String::new(),
+            requested: None,
+            notice: None,
+            dialog: None,
+            remote: None,
+        };
+        app.connect();
+        app
+    }
+
+    fn connect(&mut self) {
+        self.link = Link::Connecting;
+        self.devices.clear();
+        self.directory =
+            self.settings.clone().map(|settings| Directory::connect(settings, self.wake.clone()));
+    }
+
+    fn send(&self, request: ViewerToServer) {
+        if let Some(directory) = &self.directory {
+            directory.send(request);
+        }
+    }
+
+    fn receive(&mut self) {
+        while let Some(event) = self.directory.as_mut().and_then(|d| d.events.try_recv().ok()) {
+            match event {
+                Event::Connected { admin } => {
+                    self.link = Link::Up;
+                    self.admin = admin;
+                }
+                Event::Disconnected(reason) => {
+                    self.link = Link::Down(reason);
+                    self.requested = None;
+                }
+                Event::Refused(reason) => {
+                    self.directory = None;
+                    self.link = Link::Down(reason.clone());
+                    self.notice = Some(reason);
+                    self.editing = true;
+                }
+                Event::Message(ServerToViewer::Ping) => {}
+                Event::Message(ServerToViewer::Directory(devices)) => self.devices = devices,
+                Event::Message(ServerToViewer::Rejected(reason)) => self.notice = Some(reason),
+                Event::Message(ServerToViewer::ConnectReady { device, address, ticket }) => {
+                    if let Some(requested) = self.requested.take_if(|r| r.id == device) {
+                        let session = Session::open(address, ticket, self.wake.clone());
+                        self.remote = Some(Remote::new(requested.name, session));
+                    }
+                }
+                Event::Message(ServerToViewer::ConnectFailed { device, reason }) => {
+                    if let Some(requested) = self.requested.take_if(|r| r.id == device) {
+                        self.notice = Some(format!("Could not connect to {}: {reason}", requested.name));
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_settings(&mut self, ui: &mut Ui) {
+        ui.add_space(ui.available_height() * 0.15);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(360.0);
+            ui.heading("Connect to your server");
+            ui.add_space(12.0);
+            self.show_notice(ui);
+            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                let label = ui.label("Server");
+                ui.add(egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address"))
+                    .labelled_by(label.id);
+                let label = ui.label("Access token");
+                let hint = if self.settings.is_some() { "Leave empty to keep the current one" } else { "" };
+                ui.add(egui::TextEdit::singleline(&mut self.form.token).password(true).hint_text(hint))
+                    .labelled_by(label.id);
+                ui.weak("Create one on the server with: cleandesk-server add-viewer NAME --admin");
+                ui.add_space(8.0);
+
+                let token = match self.form.token.trim() {
+                    "" => self.settings.as_ref().map(|s| s.token.clone()),
+                    token => Some(Secret::from(token.to_owned())),
+                };
+                let ready = !self.form.server.trim().is_empty() && token.is_some();
+                let submit = ui.add_enabled(ready, primary_button("Connect")).clicked()
+                    || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if submit && let Some(token) = token {
+                    let settings = Settings { server: self.form.server.trim().to_owned(), token };
+                    self.notice = settings
+                        .save(&self.settings_path)
+                        .err()
+                        .map(|e| format!("Settings were not saved: {e:#}"));
+                    self.settings = Some(settings);
+                    self.form.token.clear();
+                    self.editing = false;
+                    self.connect();
+                }
+                if self.directory.is_some() && ui.button("Cancel").clicked() {
+                    self.editing = false;
+                    self.notice = None;
+                }
+            });
+        });
+    }
+
+    fn show_directory(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Computers");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Server settings").clicked() {
+                    self.editing = true;
+                    self.notice = None;
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter").desired_width(180.0));
+            });
+        });
+        self.show_notice(ui);
+        match &self.link {
+            Link::Up => {}
+            Link::Connecting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Connecting to the server");
+                });
+                return;
+            }
+            Link::Down(reason) => {
+                banner(ui, &format!("Server connection lost, retrying. {reason}"));
+            }
+        }
+        if self.devices.is_empty() {
+            if matches!(self.link, Link::Up) {
+                ui.add_space(24.0);
+                ui.label("No computers yet. To add one:");
+                ui.label(RichText::new("1. On the server:   cleandesk-server enroll-code").monospace());
+                ui.label(
+                    RichText::new("2. On the computer: cleandesk-agent enroll --server SERVER --code CODE")
+                        .monospace(),
+                );
+            }
+            return;
+        }
+
+        let filter = self.filter.trim().to_lowercase();
+        let shown: Vec<Device> = self
+            .devices
+            .iter()
+            .filter(|d| d.name.to_lowercase().contains(&filter) || d.os.to_lowercase().contains(&filter))
+            .cloned()
+            .collect();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if shown.is_empty() {
+                ui.label("No computer matches the filter.");
+            }
+            for (title, online) in [("Connectable", true), ("Offline", false)] {
+                let group: Vec<_> = shown.iter().filter(|d| d.online == online).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("{title} ({})", group.len())).strong());
+                for device in group {
+                    self.show_device(ui, device);
+                }
+            }
+        });
+    }
+
+    fn show_device(&mut self, ui: &mut Ui, device: &Device) {
+        let link_up = matches!(self.link, Link::Up);
+        egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
+                if device.online {
+                    ui.painter().circle_filled(dot.center(), 5.0, online_color(ui));
+                } else {
+                    let stroke = egui::Stroke::new(1.5, ui.visuals().weak_text_color());
+                    ui.painter().circle_stroke(dot.center(), 4.5, stroke);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(&device.name).strong().size(15.0));
+                    let status =
+                        if device.online { "Online".to_owned() } else { last_seen(device.last_seen, now()) };
+                    ui.weak(format!("{status} · {}", device.os));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.requested.as_ref().is_some_and(|r| r.id == device.id) {
+                        ui.spinner();
+                    }
+                    let can_connect = device.online && link_up && self.requested.is_none();
+                    if ui.add_enabled(can_connect, primary_button("Connect")).clicked() {
+                        self.notice = None;
+                        self.requested = Some(device.clone());
+                        self.send(ViewerToServer::Connect { device: device.id.clone() });
+                    }
+                    if self.admin {
+                        self.show_device_controls(ui, device, link_up);
+                    } else {
+                        ui.weak(access_label(device.access));
+                    }
+                });
+            });
+        });
+    }
+
+    fn show_device_controls(&mut self, ui: &mut Ui, device: &Device, enabled: bool) {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.menu_button("Edit", |ui| {
+                if ui.button("Rename").clicked() {
+                    self.dialog = Some(Dialog::Rename(device.clone(), device.name.clone()));
+                    ui.close();
+                }
+                if ui.button("Remove from directory").clicked() {
+                    self.dialog = Some(Dialog::Remove(device.clone()));
+                    ui.close();
+                }
+            });
+            let mut access = device.access;
+            egui::ComboBox::from_id_salt(&device.id)
+                .selected_text(access_label(access))
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for option in [Access::Ask, Access::Unattended] {
+                        ui.selectable_value(&mut access, option, access_label(option));
+                    }
+                });
+            if access != device.access {
+                self.send(ViewerToServer::SetAccess { device: device.id.clone(), access });
+            }
+        });
+    }
+
+    fn show_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else { return };
+        let mut request = None;
+        let mut done = false;
+        let modal = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            match &mut dialog {
+                Dialog::Rename(device, name) => {
+                    ui.heading(format!("Rename {}", device.name));
+                    let field = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if !enter {
+                        field.request_focus();
+                    }
+                    ui.horizontal(|ui| {
+                        let ready = !name.trim().is_empty();
+                        if ui.add_enabled(ready, primary_button("Rename")).clicked() || (ready && enter) {
+                            request = Some(ViewerToServer::Rename {
+                                device: device.id.clone(),
+                                name: name.trim().to_owned(),
+                            });
+                        }
+                        done = ui.button("Cancel").clicked();
+                    });
+                }
+                Dialog::Remove(device) => {
+                    ui.heading(format!("Remove {}?", device.name));
+                    ui.label("It can no longer be reached. To add it back, enrol it again with a new code.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Remove").clicked() {
+                            request = Some(ViewerToServer::Remove { device: device.id.clone() });
+                        }
+                        done = ui.button("Cancel").clicked();
+                    });
+                }
+            }
+        });
+        if let Some(request) = request {
+            self.send(request);
+        } else if !done && !modal.should_close() {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    fn show_notice(&mut self, ui: &mut Ui) {
+        if let Some(notice) = &self.notice {
+            banner(ui, notice);
+        }
+    }
+
+    fn leave_session(&mut self, ctx: &egui::Context) {
+        self.grab.set(None);
+        if self.remote.take().is_some_and(|remote| remote.fullscreen) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.receive();
+        let ctx = ui.ctx().clone();
+        if let Some(remote) = &mut self.remote {
+            let phase = remote.session.phase();
+            // Dialog keys must keep working until there is something to control.
+            self.grab.set((phase == Phase::Active).then(|| remote.session.input().clone()));
+            let leave = remote.show(ui, &phase);
+            if let Phase::Ended(reason) = phase {
+                self.notice = Some(format!("Disconnected from {}: {reason}", remote.name));
+                self.leave_session(&ctx);
+            } else if leave {
+                self.leave_session(&ctx);
+            }
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(20.0))
+            .show(ui, |ui| if self.editing { self.show_settings(ui) } else { self.show_directory(ui) });
+        self.show_dialog(&ctx);
+        // Keeps "last seen" current.
+        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+    }
+}
+
+impl Remote {
+    fn new(name: String, session: Session) -> Self {
+        let fps = Fps { since: Instant::now(), frames: 0, value: 0 };
+        Self { name, session, texture: None, last_pointer: None, fullscreen: false, show_bar: true, fps }
+    }
+
+    /// Returns whether the user wants to disconnect.
+    fn show(&mut self, ui: &mut Ui, phase: &Phase) -> bool {
+        let ctx = ui.ctx().clone();
+        if let Some(picture) = self.session.take_picture() {
+            let image = egui::ColorImage::from_rgba_premultiplied(picture.size, &picture.rgba);
+            match &mut self.texture {
+                Some(texture) => texture.set(image, TextureOptions::LINEAR),
+                None => self.texture = Some(ctx.load_texture("remote", image, TextureOptions::LINEAR)),
+            }
+        }
+        self.fps.update(self.session.frames());
+
+        let mut leave = false;
+        if self.bar_visible(&ctx) {
+            egui::Panel::top("session").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.name).strong());
+                    if *phase == Phase::Active {
+                        ui.weak(format!("{} fps", self.fps.value));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        leave = ui.button("Disconnect").clicked();
+                        let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
+                        if ui.button(label).clicked() {
+                            self.fullscreen = !self.fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        }
+                    });
+                });
+            });
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
+            match (&self.texture, phase) {
+                (Some(texture), Phase::Active) => {
+                    let area = ui.available_rect_before_wrap();
+                    let size = texture.resolution_vec2();
+                    let scale = (area.width() / size.x).min(area.height() / size.y);
+                    let rect = Rect::from_center_size(area.center(), size * scale);
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+                    self.send_pointer(ui, rect);
+                }
+                _ => {
+                    ui.centered_and_justified(|ui| {
+                        let text = match phase {
+                            Phase::AwaitingApproval => "Waiting for someone at the computer to allow this",
+                            Phase::Connecting => "Connecting",
+                            _ => "Waiting for the picture",
+                        };
+                        ui.label(RichText::new(text).size(16.0).color(Color32::LIGHT_GRAY));
+                    });
+                }
+            }
+        });
+        leave
+    }
+
+    /// In full screen the bar appears when the pointer touches the top edge.
+    fn bar_visible(&mut self, ctx: &egui::Context) -> bool {
+        let y = ctx.input(|i| i.pointer.latest_pos()).map_or(f32::MAX, |pos| pos.y);
+        self.show_bar = !self.fullscreen || y <= if self.show_bar { 48.0 } else { 2.0 };
+        self.show_bar
+    }
+
+    fn send_pointer(&mut self, ui: &Ui, rect: Rect) {
+        let send = |event| _ = self.session.input().send(event);
+        let hovering = ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| rect.contains(pos));
+        let mut last_pointer = self.last_pointer;
+        let mut move_to = |pos| {
+            let target = normalize(pos, rect);
+            if last_pointer.replace(target) != Some(target) {
+                send(InputEvent::PointerMove { x: target.0, y: target.1 });
+            }
+        };
+        ui.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::PointerMoved(pos) if rect.contains(*pos) || i.pointer.any_down() => {
+                        move_to(*pos);
+                    }
+                    egui::Event::PointerButton { pos, button, pressed, .. } => {
+                        // Releases always count, so dragging out of the picture cannot get stuck.
+                        if rect.contains(*pos) || !pressed {
+                            move_to(*pos);
+                            let button = match button {
+                                egui::PointerButton::Primary => MouseButton::Left,
+                                egui::PointerButton::Secondary => MouseButton::Right,
+                                egui::PointerButton::Middle => MouseButton::Middle,
+                                egui::PointerButton::Extra1 => MouseButton::Back,
+                                egui::PointerButton::Extra2 => MouseButton::Forward,
+                            };
+                            send(InputEvent::PointerButton { button, pressed: *pressed });
+                        }
+                    }
+                    egui::Event::MouseWheel { unit, delta, .. } if hovering => {
+                        let notches = match unit {
+                            egui::MouseWheelUnit::Line => *delta,
+                            egui::MouseWheelUnit::Point => *delta / 40.0,
+                            egui::MouseWheelUnit::Page => *delta * 10.0,
+                        };
+                        if notches != egui::Vec2::ZERO {
+                            send(InputEvent::Scroll { dx: -notches.x, dy: -notches.y });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        self.last_pointer = last_pointer;
+    }
+}
+
+impl Fps {
+    fn update(&mut self, total: u64) {
+        let elapsed = self.since.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            self.value = ((total - self.frames) as f64 / elapsed).round() as u64;
+            self.frames = total;
+            self.since = Instant::now();
+        }
+    }
+}
+
+/// Position within `rect`, scaled so that the edges are 0 and `u16::MAX`.
+fn normalize(pos: egui::Pos2, rect: Rect) -> (u16, u16) {
+    let relative = (pos - rect.min) / rect.size();
+    let scale = |v: f32| (v.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
+    (scale(relative.x), scale(relative.y))
+}
+
+fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(29, 98, 184))
+}
+
+fn online_color(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(76, 195, 114) } else { Color32::from_rgb(24, 135, 62) }
+}
+
+fn banner(ui: &mut Ui, text: &str) {
+    egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.0, ui.visuals().warn_fg_color)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(text);
+        },
+    );
+}
+
+fn access_label(access: Access) -> &'static str {
+    match access {
+        Access::Ask => "Ask first",
+        Access::Unattended => "Unattended",
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn last_seen(seen: Option<i64>, now: i64) -> String {
+    let Some(seen) = seen else { return "Never connected".into() };
+    let minutes = (now - seen).max(0) / 60;
+    let (count, unit) = match minutes {
+        0 => return "Last seen just now".into(),
+        1..60 => (minutes, "minute"),
+        60..1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    format!("Last seen {count} {unit}{} ago", if count == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_seen_text() {
+        assert_eq!(last_seen(None, 0), "Never connected");
+        assert_eq!(last_seen(Some(100), 90), "Last seen just now");
+        assert_eq!(last_seen(Some(0), 60), "Last seen 1 minute ago");
+        assert_eq!(last_seen(Some(0), 7200), "Last seen 2 hours ago");
+        assert_eq!(last_seen(Some(0), 86400 * 3), "Last seen 3 days ago");
+    }
+
+    #[test]
+    fn pointer_positions_are_clamped() {
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 50.0));
+        assert_eq!(normalize(pos2(10.0, 10.0), rect), (0, 0));
+        assert_eq!(normalize(pos2(110.0, 60.0), rect), (u16::MAX, u16::MAX));
+        assert_eq!(normalize(pos2(-5.0, 500.0), rect), (0, u16::MAX));
+    }
+}

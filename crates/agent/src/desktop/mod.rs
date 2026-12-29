@@ -1,0 +1,127 @@
+//! Screen capture, input injection and user prompts for each platform.
+//!
+//! To support a platform, add a module with `open`, `ask` and `announce`, and select it as `native`.
+
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(not(any(target_os = "linux", windows)), path = "unsupported.rs")]
+pub(crate) mod native;
+mod test_pattern;
+
+use std::any::Any;
+use std::sync::Arc;
+
+use anyhow::Result;
+use cleandesk_proto::InputEvent;
+use tokio::sync::{mpsc, watch};
+
+/// Holds the newest frame. Closes when capture ends.
+pub type Frames = watch::Receiver<Option<Arc<Frame>>>;
+
+/// An open session with the screen and input devices. Dropping `input` ends it.
+pub struct Desktop {
+    pub frames: Frames,
+    pub input: mpsc::Sender<InputEvent>,
+}
+
+/// A picture with even dimensions and 4 bytes per pixel, rows packed without padding.
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub bgra: Vec<u8>,
+}
+
+impl Frame {
+    /// Copies from a buffer whose rows are `stride` bytes apart. An odd last row or column is cut
+    /// off, because video needs even dimensions. `None` if the buffer is too small.
+    pub fn from_rows(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Self> {
+        let (width, height) = (width & !1, height & !1);
+        let row = width * 4;
+        if width == 0 || height == 0 || stride < row || data.len() < stride * (height - 1) + row {
+            return None;
+        }
+        let mut bgra = Vec::with_capacity(row * height);
+        for line in data.chunks(stride).take(height) {
+            bgra.extend_from_slice(&line[..row]);
+        }
+        Some(Self { width, height, bgra })
+    }
+
+    /// Averages each 2x2 block.
+    pub(crate) fn half_size(&self) -> Self {
+        let (width, height) = ((self.width / 2) & !1, (self.height / 2) & !1);
+        let stride = self.width * 4;
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            let top = &self.bgra[2 * y * stride..][..stride];
+            let bottom = &self.bgra[(2 * y + 1) * stride..][..stride];
+            let (top, bottom) = (top.as_chunks::<8>().0, bottom.as_chunks::<8>().0);
+            for (a, b) in top.iter().zip(bottom).take(width) {
+                for c in 0..4 {
+                    let sum = u16::from(a[c]) + u16::from(a[c + 4]) + u16::from(b[c]) + u16::from(b[c + 4]);
+                    bgra.push((sum / 4) as u8);
+                }
+            }
+        }
+        Self { width, height, bgra }
+    }
+}
+
+#[derive(Clone)]
+pub enum Backend {
+    Native,
+    /// A generated picture that ignores the real desktop, for trying things out and for tests.
+    TestPattern {
+        approve: bool,
+        input: mpsc::UnboundedSender<InputEvent>,
+    },
+}
+
+impl Backend {
+    pub async fn open(&self) -> Result<Desktop> {
+        match self {
+            Self::Native => native::open().await,
+            Self::TestPattern { input, .. } => Ok(test_pattern::open(input.clone())),
+        }
+    }
+
+    /// Asks whoever is at the computer to let `viewer` in. No answer means no.
+    pub async fn ask(&self, viewer: &str) -> Result<bool> {
+        match self {
+            Self::Native => native::ask(viewer).await,
+            Self::TestPattern { approve, .. } => Ok(*approve),
+        }
+    }
+
+    /// Shows that `viewer` is connected until the returned value is dropped.
+    pub async fn announce(&self, viewer: &str) -> Box<dyn Any + Send> {
+        match self {
+            Self::Native => native::announce(viewer).await,
+            Self::TestPattern { .. } => Box::new(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_rows_removes_padding_and_odd_edges() {
+        // 3x3 pixels with 4 bytes of padding per row. Each byte holds its row number.
+        let data: Vec<u8> = (0..3u8).flat_map(|y| [y; 16]).collect();
+        let frame = Frame::from_rows(&data, 3, 3, 16).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_eq!(frame.bgra, [[0u8; 8], [1u8; 8]].concat());
+        assert!(Frame::from_rows(&data[..20], 3, 3, 16).is_none());
+    }
+
+    #[test]
+    fn half_size_averages() {
+        let row = |v: u8| [[v; 4], [v + 4; 4]].concat().repeat(2);
+        let bgra = [row(0), row(8), row(0), row(8)].concat();
+        let half = Frame { width: 4, height: 4, bgra }.half_size();
+        assert_eq!((half.width, half.height), (2, 2));
+        assert_eq!(half.bgra, [6u8; 16]);
+    }
+}

@@ -1,0 +1,193 @@
+use serde::{Deserialize, Serialize};
+
+use crate::Secret;
+
+pub type DeviceId = String;
+
+/// First message on every connection. Kept separate from the rest so that a version mismatch can
+/// always be decoded and reported.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    pub version: u16,
+}
+
+impl Hello {
+    pub fn current() -> Self {
+        Self { version: crate::PROTOCOL_VERSION }
+    }
+
+    /// The reason to give the peer if its version is not ours.
+    pub fn mismatch(&self) -> Option<String> {
+        (self.version != crate::PROTOCOL_VERSION).then(|| {
+            format!(
+                "version mismatch: this side speaks protocol {}, the other side speaks {}",
+                crate::PROTOCOL_VERSION,
+                self.version
+            )
+        })
+    }
+}
+
+/// Whether someone at the computer has to approve each session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Access {
+    Ask,
+    Unattended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: DeviceId,
+    pub name: String,
+    pub os: String,
+    pub access: Access,
+    pub online: bool,
+    /// Unix seconds. `None` if the computer has never connected.
+    pub last_seen: Option<i64>,
+}
+
+// ---- Any client -> server ----
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Login {
+    /// Exchange a one-time code for a permanent device identity.
+    Enroll {
+        code: Secret,
+        name: String,
+        os: String,
+        access: Access,
+    },
+    /// `address` is where this agent accepts sessions, as `ip:port`.
+    Agent {
+        id: DeviceId,
+        key: Secret,
+        os: String,
+        address: String,
+    },
+    Viewer {
+        token: Secret,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum LoginReply {
+    Enrolled { id: DeviceId, key: Secret },
+    Agent,
+    Viewer { name: String, admin: bool },
+    Refused(String),
+}
+
+// ---- Agent <-> server ----
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ServerToAgent {
+    Ping,
+    /// A viewer is about to connect with this ticket.
+    Offer {
+        offer: u64,
+        ticket: Secret,
+        viewer: String,
+        access: Access,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum AgentToServer {
+    Ping,
+    /// The ticket is registered, so the viewer can be told to connect.
+    OfferReady {
+        offer: u64,
+    },
+}
+
+// ---- Viewer <-> server ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ViewerToServer {
+    Ping,
+    Connect { device: DeviceId },
+    // The rest need an admin viewer.
+    SetAccess { device: DeviceId, access: Access },
+    Rename { device: DeviceId, name: String },
+    Remove { device: DeviceId },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ServerToViewer {
+    Ping,
+    /// The complete directory. Sent at login and after every change.
+    Directory(Vec<Device>),
+    ConnectReady {
+        device: DeviceId,
+        address: String,
+        ticket: Secret,
+    },
+    ConnectFailed {
+        device: DeviceId,
+        reason: String,
+    },
+    /// An admin request was not carried out.
+    Rejected(String),
+}
+
+// ---- Viewer <-> agent (a session) ----
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ViewerToAgent {
+    Ping,
+    /// Must be the first message after [`Hello`].
+    Open {
+        ticket: Secret,
+    },
+    Input(InputEvent),
+    /// One frame was decoded. The agent limits how many frames are unacknowledged, which keeps
+    /// latency bounded on slow links.
+    Ack,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum AgentToViewer {
+    Ping,
+    /// Someone at the computer is being asked to approve.
+    AwaitingApproval,
+    Started,
+    /// One H.264 access unit. Its resolution is in the bitstream and can change at any time.
+    Frame(Vec<u8>),
+    /// The session is over; the connection closes after this.
+    Ended(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum InputEvent {
+    /// Position in the shared screen, where 0 and `u16::MAX` are opposite edges.
+    PointerMove {
+        x: u16,
+        y: u16,
+    },
+    PointerButton {
+        button: MouseButton,
+        pressed: bool,
+    },
+    /// Wheel notches. Positive is down and right.
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
+    /// A physical key as a Linux evdev code (see [`crate::keys`]). The remote computer applies its
+    /// own keyboard layout.
+    Key {
+        code: u16,
+        pressed: bool,
+    },
+    /// Let go of everything, for example because the viewer lost focus.
+    ReleaseAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}

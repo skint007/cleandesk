@@ -1,0 +1,17 @@
+# Install as /etc/systemd/system/cleandesk-server.service on the server.
+[Unit]
+Description=CleanDesk directory server
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+ExecStart=/usr/local/bin/cleandesk-server serve
+Environment=CLEANDESK_DB=/var/lib/cleandesk/server.db
+DynamicUser=yes
+StateDirectory=cleandesk
+# Also covers Tailscale not being ready yet at boot.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

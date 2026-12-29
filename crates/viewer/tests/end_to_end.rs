@@ -1,0 +1,212 @@
+//! A real server, agent and viewer client talking over loopback. Only the desktop is simulated.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cleandesk_agent::desktop::Backend;
+use cleandesk_proto::{Access, Device, InputEvent, Secret, ServerToViewer, ViewerToServer, keys};
+use cleandesk_server::Db;
+use cleandesk_viewer::directory::{Directory, Event};
+use cleandesk_viewer::session::{Phase, Session};
+use cleandesk_viewer::{Settings, Wake};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+
+struct World {
+    server: String,
+    admin: Secret,
+    guest: Secret,
+    agent: AbortHandle,
+    input: mpsc::UnboundedReceiver<InputEvent>,
+}
+
+async fn world(access: Access, approve: bool) -> World {
+    let db = Db::in_memory().unwrap();
+    let code = db.create_enroll_code().unwrap();
+    let admin = db.add_viewer("admin", true).unwrap();
+    let guest = db.add_viewer("guest", false).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap().to_string();
+    tokio::spawn(cleandesk_server::serve(listener, db));
+
+    let config = cleandesk_agent::enroll(&server, code, "test pc".into(), access).await.unwrap();
+    let (input_tx, input) = mpsc::unbounded_channel();
+    let backend = Backend::TestPattern { approve, input: input_tx };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent = tokio::spawn(cleandesk_agent::run(config, listener, backend)).abort_handle();
+    World { server, admin, guest, agent, input }
+}
+
+fn wake() -> Wake {
+    Arc::new(|| {})
+}
+
+fn viewer(world: &World, token: &Secret) -> Directory {
+    Directory::connect(Settings { server: world.server.clone(), token: token.clone() }, wake())
+}
+
+/// Waits for the event that `pick` accepts.
+async fn next<T>(directory: &mut Directory, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+    let wait = async {
+        loop {
+            let event = directory.events.recv().await.expect("directory stopped");
+            if let Some(found) = pick(event) {
+                return found;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait).await.expect("event did not arrive")
+}
+
+async fn device_where(directory: &mut Directory, accept: impl Fn(&Device) -> bool) -> Device {
+    next(directory, |event| match event {
+        Event::Message(ServerToViewer::Directory(devices)) => devices.into_iter().find(&accept),
+        _ => None,
+    })
+    .await
+}
+
+async fn ticket(directory: &mut Directory, device: &Device) -> (String, Secret) {
+    directory.send(ViewerToServer::Connect { device: device.id.clone() });
+    next(directory, |event| match event {
+        Event::Message(ServerToViewer::ConnectReady { address, ticket, .. }) => Some((address, ticket)),
+        Event::Message(ServerToViewer::ConnectFailed { reason, .. }) => panic!("{reason}"),
+        _ => None,
+    })
+    .await
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap_or_else(|_| panic!("timed out: {what}"));
+}
+
+async fn ended(session: &Session) -> String {
+    until("session end", || matches!(session.phase(), Phase::Ended(_))).await;
+    let Phase::Ended(reason) = session.phase() else { unreachable!() };
+    reason
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_an_unattended_computer() {
+    let mut world = world(Access::Unattended, false).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, wake());
+
+    // More than the in-flight limit, so acknowledgements must be working.
+    until("20 frames", || session.frames() >= 20).await;
+    let picture = session.take_picture().unwrap();
+    assert_eq!(picture.size, [1280, 720]);
+    // The middle of the first bar is mostly red, allowing for compression.
+    let pixel = &picture.rgba[(100 * 1280 + 160) * 4..][..3];
+    assert!(pixel[0] > 150 && pixel[1] < 60 && pixel[2] < 60, "{pixel:?}");
+
+    let sent = [
+        InputEvent::PointerMove { x: 100, y: 200 },
+        InputEvent::Key { code: keys::LEFT_CTRL, pressed: true },
+    ];
+    for event in sent {
+        session.input().send(event).unwrap();
+    }
+    for event in sent {
+        assert_eq!(world.input.recv().await, Some(event));
+    }
+    // Disconnecting must not leave Ctrl held down.
+    drop(session);
+    let released = tokio::time::timeout(Duration::from_secs(5), world.input.recv()).await.unwrap();
+    assert_eq!(released, Some(InputEvent::Key { code: keys::LEFT_CTRL, pressed: false }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_first() {
+    for approve in [true, false] {
+        let world = world(Access::Ask, approve).await;
+        let mut directory = viewer(&world, &world.guest);
+        let device = device_where(&mut directory, |d| d.online).await;
+        let (address, ticket) = ticket(&mut directory, &device).await;
+        let session = Session::open(address, ticket, wake());
+        if approve {
+            until("a frame", || session.frames() > 0).await;
+        } else {
+            assert!(ended(&session).await.contains("declined"));
+            assert_eq!(session.frames(), 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tickets_and_sessions_are_exclusive() {
+    let world = world(Access::Unattended, false).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, used) = ticket(&mut directory, &device).await;
+    let first = Session::open(address.clone(), used.clone(), wake());
+    until("a frame", || first.frames() > 0).await;
+
+    let reused = Session::open(address.clone(), used, wake());
+    assert!(ended(&reused).await.contains("not valid"));
+    let guessed = Session::open(address, Secret::generate(), wake());
+    assert!(ended(&guessed).await.contains("not valid"));
+
+    let (address, fresh) = ticket(&mut directory, &device).await;
+    let second = Session::open(address, fresh, wake());
+    assert!(ended(&second).await.contains("guest is already connected"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_follows_the_computer() {
+    let world = world(Access::Ask, false).await;
+    let mut directory = viewer(&world, &world.admin);
+    let device = device_where(&mut directory, |d| d.online).await;
+    assert_eq!((device.name.as_str(), device.access), ("test pc", Access::Ask));
+
+    let id = device.id.clone();
+    directory.send(ViewerToServer::Rename { device: id.clone(), name: "den".into() });
+    directory.send(ViewerToServer::SetAccess { device: id.clone(), access: Access::Unattended });
+    device_where(&mut directory, |d| d.name == "den" && d.access == Access::Unattended).await;
+
+    world.agent.abort();
+    let offline = device_where(&mut directory, |d| !d.online).await;
+    assert!(offline.last_seen.is_some());
+    directory.send(ViewerToServer::Connect { device: id.clone() });
+    let reason = next(&mut directory, |event| match event {
+        Event::Message(ServerToViewer::ConnectFailed { reason, .. }) => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert!(reason.contains("offline"), "{reason}");
+
+    directory.send(ViewerToServer::Remove { device: id });
+    next(&mut directory, |event| match event {
+        Event::Message(ServerToViewer::Directory(devices)) => devices.is_empty().then_some(()),
+        _ => None,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_cannot_change_the_directory() {
+    let world = world(Access::Ask, false).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    directory.send(ViewerToServer::SetAccess { device: device.id, access: Access::Unattended });
+    next(&mut directory, |event| match event {
+        Event::Message(ServerToViewer::Rejected(_)) => Some(()),
+        Event::Message(ServerToViewer::Directory(devices)) => {
+            assert_eq!(devices[0].access, Access::Ask);
+            None
+        }
+        _ => None,
+    })
+    .await;
+
+    let mut stranger = viewer(&world, &Secret::generate());
+    next(&mut stranger, |event| matches!(event, Event::Refused(_)).then_some(())).await;
+}

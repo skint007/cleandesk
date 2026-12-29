@@ -1,0 +1,287 @@
+//! The directory server. It tracks which computers exist and which are online, and introduces
+//! viewers to agents. Screen and input traffic never passes through it.
+
+mod db;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use cleandesk_proto::net::{read_live, spawn_writer};
+use cleandesk_proto::{
+    AgentToServer, CONTROL_LIMIT, Device, DeviceId, Hello, Login, LoginReply, Secret, ServerToAgent,
+    ServerToViewer, ViewerToServer, read_msg, write_msg,
+};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{info, warn};
+
+pub use db::{Db, Viewer};
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+const OFFER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_NAME_CHARS: usize = 64;
+
+struct Server {
+    db: Db,
+    agents: Mutex<HashMap<DeviceId, OnlineAgent>>,
+    /// Offers waiting for the agent to confirm.
+    offers: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    next_id: AtomicU64,
+    /// Ticks whenever the directory changes.
+    changed: watch::Sender<()>,
+}
+
+struct OnlineAgent {
+    connection: u64,
+    address: String,
+    tx: mpsc::Sender<ServerToAgent>,
+    /// Dropped with this entry, which ends the connection if the device was removed or replaced.
+    _kick: oneshot::Sender<()>,
+}
+
+pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
+    let server = Arc::new(Server {
+        db,
+        agents: Mutex::default(),
+        offers: Mutex::default(),
+        next_id: AtomicU64::new(1),
+        changed: watch::Sender::new(()),
+    });
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Usually too many open files. Give connections a chance to close.
+                warn!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let server = server.clone();
+        tokio::spawn(async move {
+            if let Err(e) = server.handle(stream).await {
+                info!(%peer, "connection ended: {e:#}");
+            }
+        });
+    }
+}
+
+impl Server {
+    async fn handle(self: Arc<Self>, stream: TcpStream) -> Result<()> {
+        stream.set_nodelay(true)?;
+        let (mut reader, mut writer) = stream.into_split();
+        let login = tokio::time::timeout(LOGIN_TIMEOUT, async {
+            write_msg(&mut writer, &Hello::current()).await?;
+            let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
+            if let Some(reason) = hello.mismatch() {
+                anyhow::bail!(reason);
+            }
+            read_msg::<Login>(&mut reader, CONTROL_LIMIT).await
+        })
+        .await
+        .context("no login within the time limit")??;
+
+        match login {
+            Login::Enroll { code, name, os, access } => {
+                let reply = match clean_name(&name) {
+                    None => LoginReply::Refused("the computer needs a name".into()),
+                    Some(name) => match self.db.enroll(&code, &name, &os, access)? {
+                        Some((id, key)) => {
+                            info!(name, id, "computer enrolled");
+                            self.changed.send_replace(());
+                            LoginReply::Enrolled { id, key }
+                        }
+                        None => LoginReply::Refused("this enrolment code is wrong, used or expired".into()),
+                    },
+                };
+                write_msg(&mut writer, &reply).await
+            }
+            Login::Agent { id, key, os, address } => {
+                if !self.db.login_device(&id, &key, &os)? {
+                    let reason = "this computer is not in the directory; enrol it again".into();
+                    return write_msg(&mut writer, &LoginReply::Refused(reason)).await;
+                }
+                write_msg(&mut writer, &LoginReply::Agent).await?;
+                self.run_agent(id, address, reader, writer).await
+            }
+            Login::Viewer { token } => match self.db.viewer(&token)? {
+                None => {
+                    let reason = "the server does not recognise this access token".into();
+                    write_msg(&mut writer, &LoginReply::Refused(reason)).await
+                }
+                Some(viewer) => {
+                    let reply = LoginReply::Viewer { name: viewer.name.clone(), admin: viewer.admin };
+                    write_msg(&mut writer, &reply).await?;
+                    info!(viewer = viewer.name, "viewer connected");
+                    self.run_viewer(token, reader, writer).await
+                }
+            },
+        }
+    }
+
+    async fn run_agent(
+        &self,
+        id: DeviceId,
+        address: String,
+        mut reader: OwnedReadHalf,
+        writer: OwnedWriteHalf,
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::channel(16);
+        spawn_writer(writer, rx, ServerToAgent::Ping);
+        let connection = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (kick, kicked) = oneshot::channel();
+        lock(&self.agents).insert(id.clone(), OnlineAgent { connection, address, tx, _kick: kick });
+        self.changed.send_replace(());
+        info!(id, "computer online");
+
+        let read_loop = async {
+            loop {
+                match read_live(&mut reader, CONTROL_LIMIT).await? {
+                    AgentToServer::Ping => {}
+                    AgentToServer::OfferReady { offer } => {
+                        if let Some(ready) = lock(&self.offers).remove(&offer) {
+                            let _ = ready.send(());
+                        }
+                    }
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = read_loop => result,
+            _ = kicked => Err(anyhow::anyhow!("computer was removed or connected again")),
+        };
+
+        {
+            let mut agents = lock(&self.agents);
+            if agents.get(&id).is_some_and(|agent| agent.connection == connection) {
+                agents.remove(&id);
+            }
+        }
+        self.db.touch_device(&id)?;
+        self.changed.send_replace(());
+        info!(id, "computer offline");
+        result
+    }
+
+    async fn run_viewer(
+        self: &Arc<Self>,
+        token: Secret,
+        mut reader: OwnedReadHalf,
+        writer: OwnedWriteHalf,
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::channel(16);
+        spawn_writer(writer, rx, ServerToViewer::Ping);
+
+        let read_loop = async {
+            loop {
+                let msg = read_live::<ViewerToServer>(&mut reader, CONTROL_LIMIT).await?;
+                // Checked every time, so removing a viewer takes effect while it is connected.
+                let viewer = self.db.viewer(&token)?.context("viewer was removed")?;
+                self.viewer_message(msg, viewer, &tx).await?;
+            }
+        };
+        let push_directory = async {
+            let mut changed = self.changed.subscribe();
+            loop {
+                changed.borrow_and_update();
+                tx.send(ServerToViewer::Directory(self.directory()?)).await?;
+                changed.changed().await?;
+            }
+        };
+        tokio::select! {
+            result = read_loop => result,
+            result = push_directory => result,
+        }
+    }
+
+    async fn viewer_message(
+        self: &Arc<Self>,
+        msg: ViewerToServer,
+        viewer: Viewer,
+        tx: &mpsc::Sender<ServerToViewer>,
+    ) -> Result<()> {
+        let change = match msg {
+            ViewerToServer::Ping => return Ok(()),
+            ViewerToServer::Connect { device } => {
+                let (server, tx) = (self.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let reply = match server.introduce(&device, viewer.name).await {
+                        Ok((address, ticket)) => ServerToViewer::ConnectReady { device, address, ticket },
+                        Err(e) => ServerToViewer::ConnectFailed { device, reason: e.to_string() },
+                    };
+                    let _ = tx.send(reply).await;
+                });
+                return Ok(());
+            }
+            change if !viewer.admin => {
+                info!(viewer = viewer.name, ?change, "refused: not an admin");
+                let reason = "only an admin viewer can change the directory".into();
+                tx.send(ServerToViewer::Rejected(reason)).await?;
+                return Ok(());
+            }
+            change => change,
+        };
+
+        info!(viewer = viewer.name, ?change, "directory change");
+        match change {
+            ViewerToServer::Ping | ViewerToServer::Connect { .. } => unreachable!("handled above"),
+            ViewerToServer::SetAccess { device, access } => self.db.set_access(&device, access)?,
+            ViewerToServer::Rename { device, name } => match clean_name(&name) {
+                Some(name) => self.db.rename_device(&device, &name)?,
+                None => tx.send(ServerToViewer::Rejected("a computer needs a name".into())).await?,
+            },
+            ViewerToServer::Remove { device } => {
+                self.db.remove_device(&device)?;
+                lock(&self.agents).remove(&device);
+            }
+        }
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    /// Gives the agent a fresh ticket and returns where the viewer should present it.
+    async fn introduce(&self, device: &str, viewer: String) -> Result<(String, Secret)> {
+        let access = self.db.device_access(device)?.context("this computer is no longer in the directory")?;
+        let (address, agent) = lock(&self.agents)
+            .get(device)
+            .map(|agent| (agent.address.clone(), agent.tx.clone()))
+            .context("this computer is offline")?;
+
+        info!(viewer, device, "introducing viewer to computer");
+        let offer = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let ticket = Secret::generate();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        lock(&self.offers).insert(offer, ready_tx);
+        let delivered = tokio::time::timeout(OFFER_TIMEOUT, async {
+            agent.send(ServerToAgent::Offer { offer, ticket: ticket.clone(), viewer, access }).await.ok()?;
+            ready_rx.await.ok()
+        })
+        .await;
+        lock(&self.offers).remove(&offer);
+        delivered.ok().flatten().context("this computer is not responding")?;
+        Ok((address, ticket))
+    }
+
+    fn directory(&self) -> Result<Vec<Device>> {
+        let mut devices = self.db.devices()?;
+        let agents = lock(&self.agents);
+        for device in &mut devices {
+            device.online = agents.contains_key(&device.id);
+        }
+        Ok(devices)
+    }
+}
+
+fn clean_name(name: &str) -> Option<String> {
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// No code panics while holding these locks in a way that leaves the maps inconsistent.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}

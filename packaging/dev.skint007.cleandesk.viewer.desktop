@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=CleanDesk
+Comment=See and control your computers
+Exec=cleandesk-viewer
+Icon=preferences-desktop-remote-desktop
+Categories=Network;RemoteAccess;
+StartupWMClass=cleandesk

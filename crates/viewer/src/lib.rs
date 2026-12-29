@@ -1,0 +1,14 @@
+//! The viewer: a directory of computers and a window onto one of them.
+
+pub mod app;
+pub mod directory;
+pub mod keyboard;
+pub mod session;
+mod settings;
+
+use std::sync::Arc;
+
+pub use settings::Settings;
+
+/// Called from background tasks when there is something new to show.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;

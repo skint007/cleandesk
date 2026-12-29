@@ -1,0 +1,22 @@
+[package]
+name = "cleandesk-viewer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+cleandesk-proto.workspace = true
+dirs = "7.0.0"
+eframe = "0.38.1"
+openh264 = "0.9.10"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.1", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+winit = "0.30.13"
+
+[dev-dependencies]
+cleandesk-agent = { path = "../agent" }
+cleandesk-server = { path = "../server" }

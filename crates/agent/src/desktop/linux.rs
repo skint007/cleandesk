@@ -1,0 +1,454 @@
+//! Wayland desktops through the RemoteDesktop portal: PipeWire for the screen, and D-Bus calls for
+//! input. The user approves once and the portal gives us a token to skip the dialog after that.
+
+use std::any::Any;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::{PersistMode, Session};
+use cleandesk_proto::{InputEvent, MouseButton, write_private};
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use super::Desktop;
+
+const ASK_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub async fn open() -> Result<Desktop> {
+    let remote = RemoteDesktop::new().await.context("the desktop has no RemoteDesktop portal")?;
+    let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
+    let session = remote.create_session(Default::default()).await?;
+
+    let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
+    remote
+        .select_devices(
+            &session,
+            SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(token.as_deref()),
+        )
+        .await?;
+    screencast
+        .select_sources(
+            &session,
+            SelectSourcesOptions::default()
+                .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
+                // The viewer shows its own pointer, which responds without a round trip. KWin also
+                // does not reliably send a frame when only an embedded pointer moves.
+                .set_cursor_mode(CursorMode::HIDDEN)
+                .set_multiple(false),
+        )
+        .await?;
+    let granted = remote
+        .start(&session, None, Default::default())
+        .await?
+        .response()
+        .context("screen sharing was not approved at the computer")?;
+
+    // Each token works once, so the replacement has to be saved every time.
+    if let (Some(path), Some(token)) = (token_path(), granted.restore_token())
+        && let Err(e) = write_private(&path, token.as_bytes())
+    {
+        warn!("the desktop will ask for approval again next time: {e:#}");
+    }
+    let Some(stream) = granted.streams().first() else {
+        bail!("no screen was selected at the computer");
+    };
+    if !granted.devices().contains(DeviceType::KEYBOARD | DeviceType::POINTER) {
+        warn!("the desktop did not allow full keyboard and mouse control");
+    }
+
+    let fd = screencast.open_pipe_wire_remote(&session, Default::default()).await?;
+    let node = stream.pipe_wire_node_id();
+    info!(size = ?stream.size(), position = ?stream.position(), "portal granted a screen");
+    let (stop, frames) = capture::start(fd, node)?;
+    let target = Target {
+        node,
+        size: stream.size().map(|(w, h)| (f64::from(w), f64::from(h))),
+        frames: frames.clone(),
+    };
+    let (input, input_rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        run(&remote, &session, &target, input_rx).await;
+        // Also ends capture, whichever side finished first.
+        let _ = stop.send(());
+        let _ = session.close().await;
+    });
+    Ok(Desktop { frames, input })
+}
+
+/// The screen that pointer positions refer to.
+struct Target {
+    node: u32,
+    /// Size in the desktop's logical pixels, which is what the portal expects.
+    size: Option<(f64, f64)>,
+    frames: super::Frames,
+}
+
+impl Target {
+    fn locate(&self, x: u16, y: u16) -> Option<(f64, f64)> {
+        let (width, height) = self.size.or_else(|| {
+            let frame = self.frames.borrow();
+            frame.as_ref().map(|frame| (frame.width as f64, frame.height as f64))
+        })?;
+        let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
+        Some((scale(x, width), scale(y, height)))
+    }
+}
+
+/// Injects input until the session is dropped or the user stops sharing.
+async fn run(
+    remote: &RemoteDesktop,
+    session: &Session<RemoteDesktop>,
+    target: &Target,
+    mut input: mpsc::Receiver<InputEvent>,
+) {
+    let closed = async {
+        match session.receive_closed().await {
+            Ok(mut signals) => _ = signals.next().await,
+            // Without the signal we still notice when the stream ends.
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let inject_all = async {
+        let mut waiting = None;
+        loop {
+            let Some(mut event) = (match waiting.take() {
+                Some(event) => Some(event),
+                None => input.recv().await,
+            }) else {
+                return;
+            };
+            // Only the last of several queued movements matters.
+            while matches!(event, InputEvent::PointerMove { .. }) {
+                match input.try_recv() {
+                    Ok(next @ InputEvent::PointerMove { .. }) => event = next,
+                    Ok(next) => {
+                        waiting = Some(next);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Err(e) = inject(remote, session, target, event).await {
+                warn!("could not inject input: {e:#}");
+            }
+        }
+    };
+    tokio::select! {
+        () = closed => info!("screen sharing was stopped from the desktop"),
+        () = inject_all => {}
+    }
+}
+
+async fn inject(
+    remote: &RemoteDesktop,
+    session: &Session<RemoteDesktop>,
+    target: &Target,
+    event: InputEvent,
+) -> Result<()> {
+    let state = |pressed| if pressed { KeyState::Pressed } else { KeyState::Released };
+    match event {
+        InputEvent::PointerMove { x, y } => {
+            let Some((x, y)) = target.locate(x, y) else { return Ok(()) };
+            remote.notify_pointer_motion_absolute(session, target.node, x, y, Default::default()).await?;
+        }
+        InputEvent::PointerButton { button, pressed } => {
+            // BTN_* from input-event-codes.h
+            let code = match button {
+                MouseButton::Left => 0x110,
+                MouseButton::Right => 0x111,
+                MouseButton::Middle => 0x112,
+                MouseButton::Back => 0x113,
+                MouseButton::Forward => 0x114,
+            };
+            remote.notify_pointer_button(session, code, state(pressed), Default::default()).await?;
+        }
+        InputEvent::Scroll { dx, dy } if dx.fract() == 0.0 && dy.fract() == 0.0 => {
+            for (axis, notches) in [(Axis::Horizontal, dx), (Axis::Vertical, dy)] {
+                if notches != 0.0 {
+                    remote
+                        .notify_pointer_axis_discrete(session, axis, notches as i32, Default::default())
+                        .await?;
+                }
+            }
+        }
+        InputEvent::Scroll { dx, dy } => {
+            // Compositors use 15 units for one wheel notch.
+            let (dx, dy) = (f64::from(dx) * 15.0, f64::from(dy) * 15.0);
+            remote.notify_pointer_axis(session, dx, dy, Default::default()).await?;
+        }
+        InputEvent::Key { code, pressed } => {
+            remote.notify_keyboard_keycode(session, code.into(), state(pressed), Default::default()).await?;
+        }
+        InputEvent::ReleaseAll => {}
+    }
+    Ok(())
+}
+
+fn token_path() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("cleandesk/portal-token"))
+}
+
+mod capture {
+    use std::sync::Arc;
+
+    use pipewire as pw;
+    use pw::properties::properties;
+    use pw::spa;
+    use spa::param::ParamType;
+    use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
+    use spa::param::video::{VideoFormat, VideoInfoRaw};
+    use spa::pod::{Pod, Value, serialize::PodSerializer};
+    use spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::desktop::{Frame, Frames};
+    use crate::video::frame_channel;
+
+    struct State {
+        format: VideoInfoRaw,
+        frames: watch::Sender<Option<Arc<Frame>>>,
+    }
+
+    /// Streams on its own thread until told to stop or the stream ends.
+    pub fn start(fd: OwnedFd, node: u32) -> Result<(pw::channel::Sender<()>, Frames)> {
+        let (stop, stopped) = pw::channel::channel();
+        let (frame_tx, frames) = frame_channel();
+        std::thread::Builder::new().name("capture".into()).spawn(move || {
+            if let Err(e) = run(fd, node, frame_tx, stopped) {
+                warn!("screen capture failed: {e:#}");
+            }
+        })?;
+        Ok((stop, frames))
+    }
+
+    fn run(
+        fd: OwnedFd,
+        node: u32,
+        frames: watch::Sender<Option<Arc<Frame>>>,
+        stopped: pw::channel::Receiver<()>,
+    ) -> Result<()> {
+        pw::init();
+        let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+        let context = pw::context::ContextRc::new(&mainloop, None)?;
+        let core = context.connect_fd_rc(fd, None)?;
+        let _stopped = stopped.attach(mainloop.loop_(), {
+            let mainloop = mainloop.clone();
+            move |()| mainloop.quit()
+        });
+
+        let stream = pw::stream::StreamBox::new(
+            &core,
+            "cleandesk",
+            properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+            },
+        )?;
+        let _listener = stream
+            .add_local_listener_with_user_data(State { format: VideoInfoRaw::default(), frames })
+            .state_changed({
+                let mainloop = mainloop.clone();
+                move |_, _, _, new| match new {
+                    pw::stream::StreamState::Error(e) => {
+                        warn!("screen stream failed: {e}");
+                        mainloop.quit();
+                    }
+                    pw::stream::StreamState::Unconnected => mainloop.quit(),
+                    _ => {}
+                }
+            })
+            .param_changed(|_, state, id, param| {
+                if let Some(param) = param
+                    && id == ParamType::Format.as_raw()
+                {
+                    match state.format.parse(param) {
+                        Ok(_) => info!("capturing {:?}", state.format.size()),
+                        Err(e) => warn!("could not read the video format: {e}"),
+                    }
+                }
+            })
+            .process(|stream, state| {
+                // Skip to the newest buffer. The others go back to the compositor on drop.
+                let mut newest = None;
+                while let Some(buffer) = stream.dequeue_buffer() {
+                    newest = Some(buffer);
+                }
+                let Some(mut buffer) = newest else { return };
+                let Some(data) = buffer.datas_mut().first_mut() else { return };
+                let chunk = data.chunk();
+                // Zero-sized chunks carry only metadata, such as a cursor movement.
+                if chunk.size() == 0 || chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) {
+                    return;
+                }
+                let (offset, stride) = (chunk.offset() as usize, chunk.stride().max(0) as usize);
+                let size = state.format.size();
+                let frame = data.data().and_then(|bytes| bytes.get(offset..)).and_then(|bytes| {
+                    Frame::from_rows(bytes, size.width as usize, size.height as usize, stride)
+                });
+                if let Some(frame) = frame {
+                    state.frames.send_replace(Some(Arc::new(frame)));
+                }
+            })
+            .register()?;
+
+        // Leaving out a DRM modifier makes the compositor use shared memory, which we can read.
+        let format = spa::pod::object!(
+            SpaTypes::ObjectParamFormat,
+            ParamType::EnumFormat,
+            spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
+            spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+            spa::pod::property!(
+                FormatProperties::VideoFormat,
+                Choice,
+                Enum,
+                Id,
+                VideoFormat::BGRx,
+                VideoFormat::BGRx,
+                VideoFormat::BGRA
+            ),
+            spa::pod::property!(
+                FormatProperties::VideoSize,
+                Choice,
+                Range,
+                Rectangle,
+                Rectangle { width: 1920, height: 1080 },
+                Rectangle { width: 1, height: 1 },
+                Rectangle { width: 16384, height: 16384 }
+            ),
+            spa::pod::property!(
+                FormatProperties::VideoFramerate,
+                Choice,
+                Range,
+                Fraction,
+                Fraction { num: 60, denom: 1 },
+                Fraction { num: 0, denom: 1 },
+                Fraction { num: 60, denom: 1 }
+            ),
+        );
+        let bytes = PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(format))
+            .context("building the video format")?
+            .0
+            .into_inner();
+        let mut params = [Pod::from_bytes(&bytes).context("building the video format")?];
+        stream.connect(
+            Direction::Input,
+            Some(node),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )?;
+        mainloop.run();
+        Ok(())
+    }
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.Notifications",
+    default_service = "org.freedesktop.Notifications",
+    default_path = "/org/freedesktop/Notifications"
+)]
+trait Notifications {
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: &[&str],
+        hints: std::collections::HashMap<&str, zbus::Variant<'_>>,
+        expire_timeout: i32,
+    ) -> zbus::Result<u32>;
+    fn close_notification(&self, id: u32) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn action_invoked(&self, id: u32, action: String) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn notification_closed(&self, id: u32, reason: u32) -> zbus::Result<()>;
+}
+
+async fn notify(proxy: &NotificationsProxy<'_>, body: &str, actions: &[&str]) -> zbus::Result<u32> {
+    // Critical notifications stay on screen and get past "do not disturb".
+    let hints = [("urgency", zbus::Variant::from(2u8))].into();
+    proxy
+        .notify("CleanDesk", 0, "preferences-desktop-remote-desktop", "CleanDesk", body, actions, hints, 0)
+        .await
+}
+
+pub async fn ask(viewer: &str) -> Result<bool> {
+    let connection = zbus::Connection::session().await?;
+    let proxy = NotificationsProxy::new(&connection).await?;
+    let mut actions = proxy.receive_action_invoked().await?;
+    let mut closures = proxy.receive_notification_closed().await?;
+    let body = format!("{} wants to view and control this computer.", escape(viewer));
+    let id = notify(&proxy, &body, &["allow", "Allow", "deny", "Decline"])
+        .await
+        .context("could not ask for permission at the computer")?;
+
+    let answer = async {
+        loop {
+            tokio::select! {
+                Some(signal) = actions.next() => {
+                    if let Ok(args) = signal.args() && args.id == id {
+                        return args.action == "allow";
+                    }
+                }
+                Some(signal) = closures.next() => {
+                    if let Ok(args) = signal.args() && args.id == id {
+                        return false;
+                    }
+                }
+                else => return false,
+            }
+        }
+    };
+    let allowed = tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(false);
+    let _ = proxy.close_notification(id).await;
+    Ok(allowed)
+}
+
+pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
+    let show = async {
+        let connection = zbus::Connection::session().await?;
+        let proxy = NotificationsProxy::new(&connection).await?;
+        let id = notify(&proxy, &format!("{} is connected to this computer.", escape(viewer)), &[]).await?;
+        zbus::Result::Ok(Notice { connection: connection.clone(), id })
+    };
+    match show.await {
+        Ok(notice) => Box::new(notice),
+        Err(e) => {
+            warn!("could not show who is connected: {e}");
+            Box::new(())
+        }
+    }
+}
+
+struct Notice {
+    connection: zbus::Connection,
+    id: u32,
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        let (connection, id) = (self.connection.clone(), self.id);
+        tokio::spawn(async move {
+            if let Ok(proxy) = NotificationsProxy::new(&connection).await {
+                let _ = proxy.close_notification(id).await;
+            }
+        });
+    }
+}
+
+/// Notification text may contain markup.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}

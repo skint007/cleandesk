@@ -1,0 +1,14 @@
+# Install as ~/.config/systemd/user/app-dev.skint007.cleandesk.service on a Linux computer to be
+# controlled. Desktops take the app's identity from this file name, so keep it.
+[Unit]
+Description=CleanDesk agent
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/cleandesk-agent run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

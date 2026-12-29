@@ -1,0 +1,168 @@
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use cleandesk_agent::{Config, desktop::Backend};
+use cleandesk_proto::{AGENT_PORT, Access, Secret, net};
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+
+/// Lets this computer be controlled through CleanDesk.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Configuration file [default: cleandesk/agent.json in the user configuration directory]
+    #[arg(long, env = "CLEANDESK_AGENT_CONFIG", global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Add this computer to the directory
+    Enroll {
+        /// Server name or address, with an optional port
+        #[arg(long)]
+        server: String,
+        /// Code from `cleandesk-server enroll-code`
+        #[arg(long)]
+        code: String,
+        /// Name to show in the directory [default: host name]
+        #[arg(long)]
+        name: Option<String>,
+        /// Allow connections without someone here approving each one
+        #[arg(long)]
+        unattended: bool,
+    },
+    /// Approve screen sharing in the desktop's own dialog now, so it does not appear later
+    Authorize,
+    /// Run the agent
+    Run {
+        /// Address to accept sessions on [default: this computer's Tailscale address]
+        #[arg(long, env = "CLEANDESK_BIND")]
+        bind: Option<IpAddr>,
+        #[arg(long, default_value_t = AGENT_PORT)]
+        port: u16,
+        /// Share a generated picture instead of the real screen
+        #[arg(long)]
+        test_pattern: bool,
+        /// Write the log to a file instead of the terminal
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+    },
+    /// Run the agent as a service from now on. Needs an administrator
+    #[cfg(windows)]
+    Install,
+    /// Stop and remove the service. Needs an administrator
+    #[cfg(windows)]
+    Uninstall,
+    /// Used by the service manager
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Service,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match &cli.command {
+        #[cfg(windows)]
+        Command::Install => {
+            cleandesk_agent::service::install()?;
+            println!("The CleanDesk agent is running and will start with Windows.");
+            return Ok(());
+        }
+        #[cfg(windows)]
+        Command::Uninstall => return cleandesk_agent::service::uninstall(),
+        #[cfg(windows)]
+        Command::Service => return cleandesk_agent::service::run(),
+        Command::Run { log_file: Some(path), .. } => {
+            let log = open_log(path).with_context(|| format!("opening {}", path.display()))?;
+            tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(log)).init();
+        }
+        _ => tracing_subscriber::fmt().init(),
+    }
+    tokio::runtime::Runtime::new()?.block_on(run(cli))
+}
+
+/// Appends, but starts over once the file is large.
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let large = std::fs::metadata(path).is_ok_and(|file| file.len() > 5_000_000);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if large {
+        options.truncate(true)
+    } else {
+        options.append(true)
+    };
+    options.open(path)
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let path = match cli.config {
+        Some(path) => path,
+        None => Config::default_path()?,
+    };
+
+    match cli.command {
+        Command::Enroll { server, code, name, unattended } => {
+            let name = name.unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
+            let access = if unattended { Access::Unattended } else { Access::Ask };
+            let server = net::server_address(&server);
+            // Before using up the code, so that a failure here can be retried.
+            #[cfg(windows)]
+            cleandesk_agent::service::restrict(path.parent().context("no configuration directory")?)?;
+            let config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
+            config.save(&path)?;
+            println!("Added to the directory.");
+            if cfg!(windows) {
+                println!("Next: cleandesk-agent install");
+            } else {
+                println!("Next: cleandesk-agent authorize, then cleandesk-agent run");
+            }
+        }
+        Command::Authorize => {
+            Backend::Native.open().await?;
+            println!("Screen sharing is approved.");
+        }
+        Command::Run { bind, port, test_pattern, .. } => {
+            let config = Config::load(&path)?;
+            let listener = listen(bind, port).await;
+            let backend = if test_pattern { test_backend() } else { Backend::Native };
+            cleandesk_agent::run(config, listener, backend).await?;
+        }
+        #[cfg(windows)]
+        Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
+    }
+    Ok(())
+}
+
+/// Keeps trying, because at startup Tailscale is often not ready yet.
+async fn listen(bind: Option<IpAddr>, port: u16) -> TcpListener {
+    loop {
+        let attempt = async {
+            let address = net::listen_address(bind, port)?;
+            if !net::is_private(address.ip()) {
+                warn!("{} is outside the tailnet, so traffic will not be encrypted", address.ip());
+            }
+            TcpListener::bind(address).await.with_context(|| format!("could not listen on {address}"))
+        };
+        match attempt.await {
+            Ok(listener) => return listener,
+            Err(e) => warn!("{e:#}; retrying in 5s"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn test_backend() -> Backend {
+    let (input, mut events) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            info!("input: {event:?}");
+        }
+    });
+    Backend::TestPattern { approve: true, input }
+}

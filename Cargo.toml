@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+cleandesk-proto = { path = "crates/proto" }
+
+[profile.dev]
+opt-level = 1
+
+# Video encoding, decoding and colour conversion are unusably slow unoptimised.
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=CleanDesk agent
+Comment=Lets this computer be controlled through CleanDesk
+Exec=cleandesk-agent run
+Icon=preferences-desktop-remote-desktop
+NoDisplay=true

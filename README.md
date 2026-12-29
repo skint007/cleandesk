@@ -1,0 +1,79 @@
+# CleanDesk
+
+Remote desktop for computers on your own tailnet, with a directory that shows which ones are online.
+
+| Program | Runs on | Does |
+|---|---|---|
+| `cleandesk-server` | one always-on machine | Keeps the directory and introduces viewers to computers |
+| `cleandesk-agent` | each computer to control | Shares the screen and accepts input |
+| `cleandesk-viewer` | wherever you sit | Shows the directory and the remote screen |
+
+Screen and input traffic goes straight from viewer to agent. Everything relies on Tailscale for
+encryption, so the server and agent listen only on the Tailscale address unless you pass `--bind`.
+
+## Status
+
+| | Control it | View from it |
+|---|---|---|
+| Linux, Wayland (tested on KDE Plasma 6) | yes | yes |
+| Windows 11 | yes, including the login screen | not tested |
+| macOS | not yet | not tested |
+
+Not tested yet: Windows administrator prompts.
+
+Not there yet: choosing between several monitors, clipboard, file transfer, sound, the Linux
+login screen, and catching shortcuts such as Alt+Tab before the local desktop does.
+
+## Set up
+
+Build with `cargo build --release`. The programs end up in `target/release`. Linux needs the PipeWire
+and Clang development packages. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
+programs end up in `target/win/x86_64-pc-windows-gnu/release`.
+
+On the server:
+
+    cleandesk-server serve                    # or use packaging/cleandesk-server.service
+    cleandesk-server add-viewer NAME --admin  # prints an access token for the viewer
+    cleandesk-server enroll-code              # prints a code for one computer, valid for an hour
+
+The last two must use the same database as the running server. With the packaged service, that means
+running them as root with `--db /var/lib/cleandesk/server.db`.
+
+On each Linux computer to control:
+
+    cleandesk-agent enroll --server SERVER --code CODE   # add --unattended to skip approval
+    cleandesk-agent authorize                            # approve the desktop's own dialog once
+    cleandesk-agent run                                  # or use packaging/app-dev.skint007.cleandesk.service
+
+If nobody can answer that dialog on KDE, approve CleanDesk ahead of time instead. This works only when the
+agent runs from the packaged service, because KDE identifies it by the service name:
+
+    flatpak permission-set kde-authorized remote-desktop dev.skint007.cleandesk yes
+
+On each Windows computer, as an administrator:
+
+    cleandesk-agent.exe enroll --server SERVER --code CODE
+    cleandesk-agent.exe install
+
+This installs a service that runs as SYSTEM, which it needs to show the login screen. It accepts
+connections only from Tailscale addresses. Its key and log are in `C:\ProgramData\CleanDesk`.
+
+Then start `cleandesk-viewer` and enter the server and the access token.
+
+## Access
+
+- **Ask first** (the default): someone at the computer has to allow each connection within 30 seconds.
+- **Unattended**: connections start right away. A notification stays up while someone is connected.
+
+Admin viewers can switch between the two in the directory, and rename or remove computers. This means
+an admin can turn off approval for any computer. `cleandesk-server remove-viewer NAME` revokes access
+to the directory and to new connections; it does not cut off a session that is already open.
+
+## Development
+
+    cargo test --workspace
+    cargo clippy --workspace --all-targets
+    cargo run --bin cleandesk-agent -- run --test-pattern   # share a fake screen
+
+`crates/viewer/tests/end_to_end.rs` runs all three parts together with a fake desktop. To support
+another operating system, add a module in `crates/agent/src/desktop`.
