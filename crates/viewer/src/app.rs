@@ -551,7 +551,11 @@ impl Remote {
                     let picture =
                         ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
                     // Not while a list of the bar is open: a click next to it is meant to close it.
+                    // The layer has to be checked as well, because egui lets the outermost points of what is in
+                    // front, such as the bar, count for what is behind.
                     let free = picture.contains_pointer()
+                        && ctx.pointer_latest_pos().and_then(|pos| ctx.layer_id_at(pos))
+                            == Some(picture.layer_id)
                         && !self.is_switching_screen()
                         && !egui::Popup::is_any_open(&ctx);
                     let size = texture.resolution_vec2();

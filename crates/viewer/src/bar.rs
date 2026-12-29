@@ -89,6 +89,12 @@ impl Visibility {
     }
 }
 
+/// The middle closest to this one with which a bar of this width does not stick out.
+fn within(window: Rect, middle: f32, width: f32) -> f32 {
+    let room = ((window.width() - width) / 2.0).max(0.0);
+    middle.clamp(window.center().x - room, window.center().x + room)
+}
+
 /// A little next to it still counts.
 fn near(bar: Rect, pointer: Pos2) -> bool {
     bar.expand(12.0).contains(pointer)
@@ -167,10 +173,12 @@ impl Bar {
             |middle: f32| Rect::from_min_size(pos2(middle - self.size.x / 2.0, picture.top()), self.size);
         // Stays where it is while it is used. Opening the files makes the picture narrower, and moving the bar
         // then would put another button under the pointer: the one that disconnects.
-        let in_use = self.visibility.open && pointer.is_some_and(|pos| near(place(self.middle), pos));
+        let in_use = self.visibility.open
+            && (Popup::is_any_open(ctx) || pointer.is_some_and(|pos| near(place(self.middle), pos)));
         if !in_use {
             self.middle = picture.center().x;
         }
+        self.middle = within(ctx.content_rect(), self.middle, self.size.x);
         let around = Surroundings {
             pointer,
             dragging: ctx.input(|i| i.pointer.any_down()),
@@ -455,6 +463,15 @@ mod tests {
             self.visibility.update(self.now, &self.around);
             self.visibility.open
         }
+    }
+
+    #[test]
+    fn does_not_stick_out_of_the_window() {
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 400.0));
+        assert_eq!(within(window, 160.0, 500.0), 250.0);
+        assert_eq!(within(window, 960.0, 500.0), 450.0);
+        assert_eq!(within(window, 300.0, 500.0), 300.0);
+        assert_eq!(within(window, 100.0, 900.0), 350.0);
     }
 
     #[test]

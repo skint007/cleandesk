@@ -332,10 +332,20 @@ impl Token {
             if ImpersonateLoggedOnUser(self.0.0) == 0 {
                 return T::default();
             }
-            let result = action();
-            // This thread would go on as someone else.
-            assert!(RevertToSelf() != 0, "could not stop acting as the user");
-            result
+            let _acting = Acting;
+            action()
+        }
+    }
+}
+
+/// Makes the thread itself again when dropped, also after a panic.
+struct Acting;
+
+impl Drop for Acting {
+    fn drop(&mut self) {
+        if unsafe { RevertToSelf() } == 0 {
+            // The thread would go on as someone else.
+            std::process::abort();
         }
     }
 }

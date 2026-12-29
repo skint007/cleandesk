@@ -51,26 +51,21 @@ pub async fn open() -> Result<Desktop> {
 
 pub async fn ask(caller: &Caller) -> Result<bool> {
     let (question, origin) = (caller.question(), caller.origin());
-    let (thread_tx, thread) = oneshot::channel();
     let (answer_tx, answer) = oneshot::channel();
-    // Not one that is used again: a message to close this window could end up closing the next one.
-    std::thread::spawn(move || {
-        let _ = answer_tx.send(windows_notice::ask(&question, origin.as_deref(), thread_tx));
-    });
     // Takes the question away when the viewer gives up and drops us.
-    let _shown = Shown::wait(thread).await;
+    let _shown = Shown::new(move |ready| {
+        let _ = answer_tx.send(windows_notice::ask(&question, origin.as_deref(), ready));
+    });
     answer.await?.context("could not ask for permission at the computer")
 }
 
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
     let text = caller.announcement();
-    let (thread_tx, thread) = oneshot::channel();
-    std::thread::spawn(move || {
-        if let Err(e) = windows_notice::announce(&text, thread_tx) {
+    Box::new(Shown::new(move |ready| {
+        if let Err(e) = windows_notice::announce(&text, ready) {
             warn!("could not show who is connected: {e}");
         }
-    });
-    Box::new(Shown::wait(thread).await)
+    }))
 }
 
 /// Keeps the calling thread on whichever desktop has the display: the normal one, or the secure one

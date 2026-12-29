@@ -3,6 +3,7 @@
 
 use std::io;
 use std::ptr::{null, null_mut};
+use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::*;
@@ -23,19 +24,31 @@ use crate::service::UserToken;
 const ASK_SECONDS: u32 = 30;
 const TIMER: usize = 1;
 
-/// Takes a window away when dropped. Holds the id of the thread that shows it.
-pub(super) struct Shown(u32);
+/// Takes a window away when dropped.
+pub(super) struct Shown {
+    /// Gets the id of the thread once the window is there.
+    ready: oneshot::Receiver<u32>,
+    /// Windows gives the id to another thread only after this is gone. Without it, the message that closes our
+    /// window could end some other program.
+    _thread: JoinHandle<()>,
+}
 
 impl Shown {
-    /// Waits until the window is there. `None` if it could not be shown.
-    pub async fn wait(thread: oneshot::Receiver<u32>) -> Option<Self> {
-        thread.await.ok().map(Self)
+    /// Runs `show` on a thread of its own, because the message that closes one window must not be there when
+    /// the thread shows another.
+    pub fn new(show: impl FnOnce(oneshot::Sender<u32>) + Send + 'static) -> Self {
+        let (ready_tx, ready) = oneshot::channel();
+        Self { ready, _thread: std::thread::spawn(move || show(ready_tx)) }
     }
 }
 
 impl Drop for Shown {
     fn drop(&mut self) {
-        unsafe { PostThreadMessageW(self.0, WM_QUIT, 0, 0) };
+        // If the window is not there yet, the thread now notices that nobody wants it any more.
+        self.ready.close();
+        if let Ok(thread) = self.ready.try_recv() {
+            unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+        }
     }
 }
 
@@ -171,7 +184,7 @@ struct Notice {
 impl Notice {
     fn new(text: &str, origin: &str, seconds: Option<u32>) -> Self {
         dpi_aware();
-        let dpi = unsafe { GetDpiForSystem() };
+        let dpi = main_screen_dpi();
         let font = |percent: i32, weight: i32| unsafe {
             let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
             metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
@@ -413,6 +426,16 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
 /// already set.
 pub(super) fn dpi_aware() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Not the one for the whole system, which stays the same until the user signs out.
+fn main_screen_dpi() -> u32 {
+    let (mut dpi, mut same) = (96, 96);
+    unsafe {
+        let screen = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+    }
+    dpi
 }
 
 /// Whether the signed-in user has chosen dark mode for programs.
