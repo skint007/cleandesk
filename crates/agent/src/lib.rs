@@ -8,6 +8,10 @@ mod flow;
 #[cfg(windows)]
 pub mod service;
 mod session;
+#[cfg(target_os = "linux")]
+pub mod setup;
+#[cfg(target_os = "linux")]
+mod update;
 mod video;
 
 use std::path::PathBuf;
@@ -230,6 +234,10 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         // There is no icon.
         std::future::pending().await
     };
+    #[cfg(target_os = "linux")]
+    if matches!(agent.backend, Backend::Native) {
+        tokio::spawn(update::follow(agent.clone()));
+    }
     tokio::select! {
         result = session::accept(agent.clone(), listener) => result,
         () = stay_connected(&agent, &address) => unreachable!("reconnects forever"),
