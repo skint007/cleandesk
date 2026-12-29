@@ -31,6 +31,13 @@ pub struct Progress {
     pub total: u64,
 }
 
+impl Progress {
+    /// From 0 to 1.
+    pub fn fraction(self) -> f32 {
+        (self.done as f64 / self.total.max(1) as f64).min(1.0) as f32
+    }
+}
+
 /// Answers a request on the computer that has the files.
 pub async fn serve(
     request: FileRequest,

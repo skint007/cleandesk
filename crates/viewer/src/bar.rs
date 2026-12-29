@@ -1,0 +1,506 @@
+//! The bar that floats over the picture of a session. It hides until the pointer rests at the top edge.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Margin, Popup, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2,
+    vec2,
+};
+
+use crate::icons::{self, Icon};
+use crate::session::Screens;
+
+/// How long the pointer has to rest at the edge. The other computer has things up there too, and moving
+/// past must not cover them.
+const DWELL: Duration = Duration::from_millis(250);
+/// How long the bar stays after the pointer has left it.
+const LINGER: Duration = Duration::from_millis(450);
+/// How close to the edge counts. A window needs more, because the pointer does not stop at its edge.
+const EDGE: f32 = 3.0;
+const EDGE_IN_WINDOW: f32 = 12.0;
+
+const HEIGHT: f32 = 34.0;
+const ICON: f32 = 20.0;
+const BACKGROUND: Color32 = Color32::from_rgb(27, 30, 35);
+const OUTLINE: Color32 = Color32::from_rgb(58, 63, 72);
+const TEXT: Color32 = Color32::from_rgb(228, 231, 235);
+const DIMMED: Color32 = Color32::from_rgb(139, 146, 156);
+const HOVERED: Color32 = Color32::from_rgb(52, 57, 66);
+const ON: Color32 = Color32::from_rgb(39, 67, 100);
+const VIEWING: Color32 = Color32::from_rgb(29, 98, 184);
+const CONTROLLING: Color32 = Color32::from_rgb(184, 95, 23);
+const PAUSED: Color32 = Color32::from_rgb(242, 184, 75);
+const LEAVING: Color32 = Color32::from_rgb(168, 50, 45);
+
+/// Decides when the bar is there.
+#[derive(Default)]
+struct Visibility {
+    open: bool,
+    /// Since when the pointer has been at the edge.
+    resting: Option<Instant>,
+    /// Since when nothing has kept the bar open.
+    leaving: Option<Instant>,
+    /// Where the pointer was before it left the window.
+    last: Option<Pos2>,
+}
+
+struct Surroundings {
+    /// `None` if the pointer is outside the window.
+    pointer: Option<Pos2>,
+    /// A button is held down.
+    dragging: bool,
+    /// Where the bar is, or would be. Its top is the edge.
+    bar: Rect,
+    in_window: bool,
+    /// Something else keeps it open.
+    keep: bool,
+}
+
+impl Visibility {
+    /// Returns when to look again, if nothing happens until then.
+    fn update(&mut self, now: Instant, around: &Surroundings) -> Option<Duration> {
+        let edge = if around.in_window { EDGE_IN_WINDOW } else { EDGE };
+        let above = |pos: Pos2, distance: f32| {
+            around.bar.x_range().contains(pos.x) && pos.y - around.bar.top() <= distance
+        };
+        let at_edge = match around.pointer {
+            Some(pos) => above(pos, edge),
+            // It went over the edge of the window, probably on the way to the bar.
+            None => around.in_window && self.last.is_some_and(|last| above(last, 2.0 * HEIGHT)),
+        };
+        self.last = around.pointer.or(self.last);
+        let mut wait = None;
+        if at_edge && !around.dragging {
+            let resting = now - *self.resting.get_or_insert(now);
+            self.open |= resting >= DWELL;
+            wait = DWELL.checked_sub(resting);
+        } else {
+            self.resting = None;
+        }
+        self.open |= around.keep;
+        if around.keep || at_edge || around.pointer.is_some_and(|pos| near(around.bar, pos)) {
+            self.leaving = None;
+        } else if self.open {
+            let leaving = now - *self.leaving.get_or_insert(now);
+            self.open = leaving < LINGER;
+            wait = LINGER.checked_sub(leaving);
+        }
+        wait
+    }
+}
+
+/// A little next to it still counts.
+fn near(bar: Rect, pointer: Pos2) -> bool {
+    bar.expand(12.0).contains(pointer)
+}
+
+/// What the bar shows and changes.
+pub(crate) struct Options {
+    pub share_clipboard: bool,
+    pub send_shortcuts: bool,
+    pub can_send_shortcuts: bool,
+    pub shortcuts_released: bool,
+    pub pinned: bool,
+}
+
+/// What the bar only shows.
+pub(crate) struct Status<'a> {
+    pub name: &'a str,
+    pub fps: u64,
+    /// There is a picture. Before that, all one can do is leave.
+    pub active: bool,
+    pub view_only: bool,
+    pub fullscreen: bool,
+    pub screens: &'a Screens,
+    pub show_files: bool,
+    /// How many files are being copied, and what part of them is done.
+    pub copying: Option<(usize, f32)>,
+}
+
+pub(crate) enum Action {
+    Leave,
+    ToggleFullScreen,
+    ToggleFiles,
+    /// Whether to only view from now on.
+    ViewOnly(bool),
+    SelectScreen(usize),
+}
+
+pub(crate) struct Bar {
+    visibility: Visibility,
+    /// From the last time it was shown.
+    size: Vec2,
+    middle: f32,
+    /// Open at least until then.
+    introduced: Instant,
+}
+
+impl Bar {
+    pub fn new() -> Self {
+        Self {
+            visibility: Visibility::default(),
+            size: vec2(420.0, 46.0),
+            middle: 0.0,
+            introduced: Instant::now(),
+        }
+    }
+
+    /// Shows it for a moment, so that the user knows that it is there.
+    pub fn introduce(&mut self, time: Duration) {
+        self.introduced = self.introduced.max(Instant::now() + time);
+    }
+
+    /// Shows it over `picture`, which is where the other computer's screen goes.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        picture: Rect,
+        status: &Status,
+        options: &mut Options,
+    ) -> Option<Action> {
+        let introduction = self.introduced.saturating_duration_since(Instant::now());
+        if !introduction.is_zero() {
+            ctx.request_repaint_after(introduction);
+        }
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        let place =
+            |middle: f32| Rect::from_min_size(pos2(middle - self.size.x / 2.0, picture.top()), self.size);
+        // Stays where it is while it is used. Opening the files makes the picture narrower, and moving the bar
+        // then would put another button under the pointer: the one that disconnects.
+        let in_use = self.visibility.open && pointer.is_some_and(|pos| near(place(self.middle), pos));
+        if !in_use {
+            self.middle = picture.center().x;
+        }
+        let around = Surroundings {
+            pointer,
+            dragging: ctx.input(|i| i.pointer.any_down()),
+            bar: place(self.middle),
+            in_window: !status.fullscreen,
+            keep: !status.active || options.pinned || !introduction.is_zero() || Popup::is_any_open(ctx),
+        };
+        if let Some(wait) = self.visibility.update(Instant::now(), &around) {
+            ctx.request_repaint_after(wait);
+        }
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("bar"), self.visibility.open, 0.15);
+        if status.active && shown < 1.0 {
+            paint_line(ctx, picture, status.view_only);
+        }
+        if shown == 0.0 {
+            return None;
+        }
+        let top = pos2(self.middle, picture.top() - (1.0 - shown) * (self.size.y + 8.0));
+        let area = egui::Area::new(egui::Id::unique("session bar"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(top)
+            .constrain(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                // On top of the other computer's screen it looks the same in light and dark mode.
+                *ui.visuals_mut() = egui::Visuals::dark();
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .stroke(Stroke::new(1.0, OUTLINE))
+                    .corner_radius(10.0)
+                    .inner_margin(4.0)
+                    // Part of the bar, so that a click right at the edge does not go to the other computer.
+                    .outer_margin(Margin { top: 4, ..Margin::ZERO })
+                    .shadow(ui.visuals().popup_shadow)
+                    .show(ui, |ui| ui.horizontal(|ui| contents(ui, status, options)).inner)
+                    .inner
+            });
+        self.size = area.response.rect.size();
+        area.inner
+    }
+}
+
+/// Says what the mode is while the bar is hidden.
+fn paint_line(ctx: &egui::Context, picture: Rect, view_only: bool) {
+    let width = (picture.width() * 0.19).clamp(100.0, 220.0);
+    let line = Rect::from_min_size(picture.center_top() - vec2(width / 2.0, 0.0), vec2(width, 4.0));
+    let corners = CornerRadius { sw: 4, se: 4, ..CornerRadius::ZERO };
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("mode line")));
+    painter.rect_filled(line.expand(1.0), corners, Color32::from_black_alpha(90));
+    painter.rect_filled(line, corners, if view_only { VIEWING } else { CONTROLLING });
+}
+
+fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action> {
+    let mut action = None;
+    ui.spacing_mut().item_spacing.x = 2.0;
+    ui.add_space(8.0);
+    ui.scope(|ui| {
+        ui.set_max_width(170.0);
+        let name = egui::RichText::new(status.name).strong().color(Color32::WHITE);
+        let name = ui.add(egui::Label::new(name).truncate().selectable(false));
+        if status.active {
+            name.on_hover_text(format!("{} pictures per second", status.fps));
+        }
+    });
+    ui.add_space(8.0);
+    if status.active {
+        if let Some(view_only) = mode_switch(ui, status.view_only) {
+            action = Some(Action::ViewOnly(view_only));
+        }
+        separator(ui);
+        if status.screens.all.len() > 1
+            && let Some(screen) = screen_list(ui, status.screens)
+        {
+            action = Some(Action::SelectScreen(screen));
+        }
+        if files_button(ui, status).clicked() {
+            action = Some(Action::ToggleFiles);
+        }
+        toggles(ui, status.view_only, options);
+        separator(ui);
+    }
+    let tip = if options.pinned { "The bar stays open" } else { "Keep the bar open" };
+    let look = if options.pinned { Look::On } else { Look::Dimmed };
+    if button(ui, icons::PIN, look, tip).clicked() {
+        options.pinned = !options.pinned;
+    }
+    let (icon, tip) = if status.fullscreen {
+        (icons::WINDOW, "Leave full screen")
+    } else {
+        (icons::FULL_SCREEN, "Full screen")
+    };
+    if button(ui, icon, Look::Plain, tip).clicked() {
+        action = Some(Action::ToggleFullScreen);
+    }
+    if button(ui, icons::LEAVE, Look::Leave, "Disconnect").clicked() {
+        action = Some(Action::Leave);
+    }
+    action
+}
+
+/// Clipboard and shortcuts. They only work while controlling, but can be changed before that.
+fn toggles(ui: &mut Ui, view_only: bool, options: &mut Options) {
+    let later = if view_only { " once you take control" } else { "" };
+    let look = |on| match (on, view_only) {
+        (true, false) => Look::On,
+        (true, true) => Look::Dimmed,
+        (false, _) => Look::Off,
+    };
+    let tip = if options.share_clipboard {
+        format!("Clipboard: text copied on one computer can be pasted on the other{later}")
+    } else {
+        "Clipboard: not shared".to_owned()
+    };
+    if button(ui, icons::CLIPBOARD, look(options.share_clipboard), &tip).clicked() {
+        options.share_clipboard = !options.share_clipboard;
+    }
+    if !options.can_send_shortcuts {
+        return;
+    }
+    let paused = options.send_shortcuts && options.shortcuts_released && !view_only;
+    let tip = if paused {
+        "Shortcuts: paused. Tap Right Ctrl to send them again.".to_owned()
+    } else if options.send_shortcuts {
+        format!("Shortcuts: Alt+Tab and the like go to the other computer{later}. Tap Right Ctrl to pause.")
+    } else {
+        "Shortcuts: Alt+Tab and the like stay on this computer".to_owned()
+    };
+    let keys = button(ui, icons::KEYBOARD, look(options.send_shortcuts), &tip);
+    if paused {
+        let dot = keys.rect.right_top() + vec2(-8.0, 8.0);
+        ui.painter().circle(dot, 4.0, PAUSED, Stroke::new(2.0, ON));
+    }
+    if keys.clicked() {
+        options.send_shortcuts = !options.send_shortcuts;
+    }
+}
+
+fn files_button(ui: &mut Ui, status: &Status) -> Response {
+    let tip = match status.copying {
+        Some((count, part)) => format!("Files: copying {count}, {:.0}%", part * 100.0),
+        None => "Files: copy between this and the other computer".to_owned(),
+    };
+    let look = if status.show_files { Look::On } else { Look::Plain };
+    let files = button(ui, icons::FOLDER, look, &tip);
+    if let Some((_, part)) = status.copying {
+        let track = Rect::from_min_max(
+            files.rect.left_bottom() + vec2(7.0, -6.0),
+            files.rect.right_bottom() + vec2(-7.0, -3.0),
+        );
+        let done = track.with_max_x(egui::lerp(track.x_range(), part));
+        ui.painter().rect_filled(track, 1.5, Color32::from_rgb(74, 80, 90));
+        ui.painter().rect_filled(done, 1.5, Color32::from_rgb(90, 165, 255));
+    }
+    files
+}
+
+fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {
+    let tip = format!("Choose a screen (showing {} of {})", screens.selected + 1, screens.all.len());
+    let button = button(ui, icons::SCREEN, Look::Plain, &tip);
+    let middle = button.rect.center() - vec2(0.0, 2.0);
+    let font = egui::FontId::proportional(10.0);
+    ui.painter().text(middle, Align2::CENTER_CENTER, screens.selected + 1, font, TEXT);
+    let mut chosen = None;
+    Popup::menu(&button).gap(8.0).show(|ui| {
+        for (index, screen) in screens.all.iter().enumerate() {
+            let text = format!("Screen {} ({}x{})", index + 1, screen.width, screen.height);
+            if ui.selectable_label(index == screens.selected, text).clicked() && index != screens.selected {
+                chosen = Some(index);
+            }
+        }
+    });
+    chosen
+}
+
+/// Returns whether to only view, if the user has changed that.
+fn mode_switch(ui: &mut Ui, view_only: bool) -> Option<bool> {
+    let mut chosen = None;
+    egui::Frame::new().fill(Color32::from_rgb(16, 18, 21)).corner_radius(8.0).inner_margin(2.0).show(
+        ui,
+        |ui| {
+            let viewing = "Your mouse and keyboard do nothing on the other computer";
+            if mode(ui, icons::EYE, "Viewing", view_only, VIEWING, "Only view", viewing) {
+                chosen = Some(true);
+            }
+            let controlling = "Your mouse and keyboard work on the other computer";
+            if mode(ui, icons::POINTER, "Controlling", !view_only, CONTROLLING, "Take control", controlling) {
+                chosen = Some(false);
+            }
+        },
+    );
+    chosen
+}
+
+/// One side of the switch, which has a label only while it is on. Returns whether it was turned on.
+fn mode(ui: &mut Ui, icon: Icon, name: &str, on: bool, color: Color32, tip: &str, tip_on: &str) -> bool {
+    let font = egui::FontId::proportional(14.0);
+    let label = on.then(|| ui.painter().layout_no_wrap(name.to_owned(), font, Color32::WHITE));
+    let width = ICON + 16.0 + label.as_ref().map_or(0.0, |label| label.size().x + 9.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT - 4.0), Sense::click());
+    let fill = match (on, response.hovered()) {
+        (true, _) => color,
+        (false, true) => HOVERED,
+        (false, false) => Color32::TRANSPARENT,
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    let icon_area =
+        Rect::from_center_size(pos2(rect.left() + 8.0 + ICON / 2.0, rect.center().y), Vec2::splat(ICON));
+    icons::paint(ui.painter(), icon_area, icon, if on { Color32::WHITE } else { DIMMED });
+    if let Some(label) = label {
+        let at = pos2(icon_area.right() + 6.0, rect.center().y - label.size().y / 2.0);
+        ui.painter().galley(at, label, Color32::WHITE);
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
+    let clicked = response.clicked() && !on;
+    response.on_hover_text(if on { tip_on } else { tip });
+    clicked
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Plain,
+    On,
+    /// Crossed out.
+    Off,
+    Dimmed,
+    /// Red under the pointer.
+    Leave,
+}
+
+fn button(ui: &mut Ui, icon: Icon, look: Look, tip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(HEIGHT), Sense::click());
+    let fill = match look {
+        Look::Leave if response.hovered() => LEAVING,
+        _ if response.hovered() => HOVERED,
+        Look::On => ON,
+        _ => BACKGROUND,
+    };
+    let color = match look {
+        Look::Off | Look::Dimmed => DIMMED,
+        Look::On => Color32::from_rgb(207, 227, 255),
+        Look::Plain | Look::Leave => TEXT,
+    };
+    ui.painter().rect_filled(rect, 7.0, fill);
+    let area = Rect::from_center_size(rect.center(), Vec2::splat(ICON));
+    icons::paint(ui.painter(), area, icon, color);
+    if look == Look::Off {
+        icons::cross_out(ui.painter(), area, color, fill);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    response.on_hover_text(tip)
+}
+
+fn separator(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(11.0, HEIGHT), Sense::hover());
+    ui.painter().vline(rect.center().x, rect.shrink(7.0).y_range(), Stroke::new(1.0, OUTLINE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BAR: Rect = Rect { min: pos2(300.0, 0.0), max: pos2(700.0, 46.0) };
+
+    struct Test {
+        visibility: Visibility,
+        now: Instant,
+        around: Surroundings,
+    }
+
+    impl Test {
+        fn new(in_window: bool) -> Self {
+            let around = Surroundings { pointer: None, dragging: false, bar: BAR, in_window, keep: false };
+            Self { visibility: Visibility::default(), now: Instant::now(), around }
+        }
+
+        /// Puts the pointer somewhere, lets time pass, and returns whether the bar is open then.
+        fn at(&mut self, pointer: impl Into<Option<Pos2>>, milliseconds: u64) -> bool {
+            self.around.pointer = pointer.into();
+            self.visibility.update(self.now, &self.around);
+            self.now += Duration::from_millis(milliseconds);
+            self.visibility.update(self.now, &self.around);
+            self.visibility.open
+        }
+    }
+
+    #[test]
+    fn opens_when_the_pointer_rests_at_the_edge() {
+        let mut test = Test::new(false);
+        assert!(!test.at(pos2(500.0, 300.0), 1000));
+        assert!(!test.at(pos2(500.0, 0.0), 200), "moving past");
+        assert!(!test.at(pos2(500.0, 30.0), 1000), "near the edge");
+        assert!(!test.at(pos2(100.0, 0.0), 1000), "to the side of the bar");
+        assert!(test.at(pos2(500.0, 0.0), 260));
+        // Using it, and coming back in time.
+        assert!(test.at(pos2(690.0, 30.0), 5000));
+        assert!(test.at(pos2(500.0, 200.0), 400));
+        assert!(test.at(pos2(500.0, 20.0), 5000));
+        assert!(!test.at(pos2(500.0, 200.0), 460));
+    }
+
+    #[test]
+    fn stays_away_while_dragging() {
+        let mut test = Test::new(false);
+        test.around.dragging = true;
+        assert!(!test.at(pos2(500.0, 0.0), 5000));
+        test.around.dragging = false;
+        assert!(test.at(pos2(500.0, 0.0), 260));
+    }
+
+    #[test]
+    fn opens_when_the_pointer_leaves_a_window_at_the_top() {
+        let mut test = Test::new(true);
+        assert!(!test.at(pos2(500.0, 40.0), 10));
+        assert!(test.at(None, 260));
+        assert!(!test.at(pos2(500.0, 200.0), 460));
+        assert!(!test.at(None, 5000), "left somewhere else");
+        // In full screen it has gone to another screen.
+        let mut test = Test::new(false);
+        assert!(!test.at(pos2(500.0, 2.0), 10));
+        assert!(!test.at(None, 5000));
+    }
+
+    #[test]
+    fn stays_while_something_keeps_it() {
+        let mut test = Test::new(false);
+        test.around.keep = true;
+        assert!(test.at(pos2(500.0, 300.0), 5000));
+        test.around.keep = false;
+        assert!(test.at(pos2(500.0, 300.0), 400));
+        assert!(!test.at(pos2(500.0, 300.0), 60));
+    }
+}

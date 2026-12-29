@@ -133,6 +133,9 @@ pub enum ViewerToAgent {
     /// Must be the first message after [`Hello`].
     Open {
         ticket: Secret,
+        /// Who is asking. The person's own choice, so nothing may depend on it being true. Empty if they
+        /// did not say.
+        name: String,
     },
     Input(InputEvent),
     /// One frame was decoded. The agent limits how many frames are unacknowledged, which keeps

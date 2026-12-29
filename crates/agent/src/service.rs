@@ -325,6 +325,21 @@ impl Drop for Owned {
 
 pub(crate) struct Token(Owned);
 
+impl Token {
+    /// Runs `action` with this user's rights and settings.
+    pub fn act_as<T: Default>(&self, action: impl FnOnce() -> T) -> T {
+        unsafe {
+            if ImpersonateLoggedOnUser(self.0.0) == 0 {
+                return T::default();
+            }
+            let result = action();
+            // This thread would go on as someone else.
+            assert!(RevertToSelf() != 0, "could not stop acting as the user");
+            result
+        }
+    }
+}
+
 /// The answer to who is signed in at this computer's screen.
 pub(crate) enum UserToken {
     Token(Token),

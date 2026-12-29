@@ -66,7 +66,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn open(address: String, ticket: Secret, wake: Wake) -> Self {
+    /// `name` is what the person at the computer sees. May be empty.
+    pub fn open(address: String, ticket: Secret, name: String, wake: Wake) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             phase: Phase::Connecting,
             picture: None,
@@ -83,10 +84,12 @@ impl Session {
             let (shared, address) = (shared.clone(), address.clone());
             async move {
                 let channels = Channels { input: input_rx, messages: messages_rx };
-                let reason = match run(&address, ticket, channels, &shared, &wake).await {
-                    Ok(reason) => reason,
-                    Err(e) => format!("{e:#}"),
-                };
+                let reason =
+                    match run(&address, ViewerToAgent::Open { ticket, name }, channels, &shared, &wake).await
+                    {
+                        Ok(reason) => reason,
+                        Err(e) => format!("{e:#}"),
+                    };
                 lock(&shared).phase = Phase::Ended(reason);
                 wake();
             }
@@ -168,7 +171,7 @@ struct Channels {
 /// Returns the reason the agent gave for ending the session.
 async fn run(
     address: &str,
-    ticket: Secret,
+    open: ViewerToAgent,
     mut channels: Channels,
     shared: &Arc<Mutex<Shared>>,
     wake: &Wake,
@@ -180,7 +183,7 @@ async fn run(
         if let Some(reason) = hello.mismatch(SESSION_VERSION) {
             bail!(reason);
         }
-        write_msg(&mut writer, &ViewerToAgent::Open { ticket }).await
+        write_msg(&mut writer, &open).await
     };
     tokio::time::timeout(Duration::from_secs(10), exchange)
         .await

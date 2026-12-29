@@ -13,27 +13,22 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use cleandesk_proto::{InputEvent, MouseButton, Screen, keys};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::System::StationsAndDesktops::*;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{Clipboard, Desktop, Frame, Screens, ScreensBackend, clipboard_helper};
+use super::windows_notice::{self, Shown};
+use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, clipboard_helper};
 use crate::video::frame_channel;
 
 const FRAME_TIME: Duration = Duration::from_millis(33);
-const ASK_SECONDS: u32 = 30;
 
 pub async fn open() -> Result<Desktop> {
-    // Without this, Windows reports scaled-down sizes on high-DPI screens. Fails if already set.
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    windows_notice::dpi_aware();
 
     let (frame_tx, frames) = frame_channel();
     let (screens, backend) = Screens::new(primary_screen());
@@ -54,94 +49,28 @@ pub async fn open() -> Result<Desktop> {
     Ok(Desktop { frames, input, clipboard, screens })
 }
 
-pub async fn ask(viewer: &str) -> Result<bool> {
-    let text = format!("{viewer} wants to view and control this computer, including its files.\n\nAllow it?");
-    let answer = tokio::task::spawn_blocking(move || {
-        let (title, text) = (wide("CleanDesk"), wide(&text));
-        let mut answer = 0;
-        let shown = unsafe {
-            WTSSendMessageW(
-                WTS_CURRENT_SERVER_HANDLE,
-                WTS_CURRENT_SESSION,
-                title.as_ptr(),
-                // Lengths are in bytes, without the terminator.
-                (title.len() as u32 - 1) * 2,
-                text.as_ptr(),
-                (text.len() as u32 - 1) * 2,
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SYSTEMMODAL,
-                ASK_SECONDS,
-                &mut answer,
-                TRUE,
-            )
-        };
-        check(shown).map(|()| answer)
+pub async fn ask(caller: &Caller) -> Result<bool> {
+    let (question, origin) = (caller.question(), caller.origin());
+    let (thread_tx, thread) = oneshot::channel();
+    let (answer_tx, answer) = oneshot::channel();
+    // Not one that is used again: a message to close this window could end up closing the next one.
+    std::thread::spawn(move || {
+        let _ = answer_tx.send(windows_notice::ask(&question, origin.as_deref(), thread_tx));
     });
-    Ok(answer.await?.context("could not ask for permission at the computer")? == IDYES)
+    // Takes the question away when the viewer gives up and drops us.
+    let _shown = Shown::wait(thread).await;
+    answer.await?.context("could not ask for permission at the computer")
 }
 
-pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
-    let text = format!("{viewer} is connected to this computer");
-    let (thread_tx, thread) = tokio::sync::oneshot::channel();
+pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
+    let text = caller.announcement();
+    let (thread_tx, thread) = oneshot::channel();
     std::thread::spawn(move || {
-        if let Err(e) = show_banner(&text, thread_tx) {
+        if let Err(e) = windows_notice::announce(&text, thread_tx) {
             warn!("could not show who is connected: {e}");
         }
     });
-    match thread.await {
-        Ok(thread) => Box::new(Banner(thread)),
-        Err(_) => Box::new(()),
-    }
-}
-
-/// Runs `show_banner` on the thread with this id until dropped.
-struct Banner(u32);
-
-impl Drop for Banner {
-    fn drop(&mut self) {
-        unsafe { PostThreadMessageW(self.0, WM_QUIT, 0, 0) };
-    }
-}
-
-/// Shows a small window above the taskbar until the thread gets `WM_QUIT`.
-fn show_banner(text: &str, ready: tokio::sync::oneshot::Sender<u32>) -> io::Result<()> {
-    let (class, text) = (wide("STATIC"), wide(text));
-    unsafe {
-        let mut area: RECT = std::mem::zeroed();
-        check(SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0))?;
-        let dpi = GetDpiForSystem() as i32;
-        let scale = |v: i32| v * dpi / 96;
-        let (width, height) = (scale(340), scale(32));
-        let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class.as_ptr(),
-            text.as_ptr(),
-            // SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS
-            WS_POPUP | WS_BORDER | WS_VISIBLE | 0x1 | 0x200 | 0x4000,
-            area.right - width - scale(12),
-            area.bottom - height - scale(12),
-            width,
-            height,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if window.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        SendMessageW(window, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
-        let mut msg: MSG = std::mem::zeroed();
-        // Creates the message queue, so that a quit message cannot arrive too early.
-        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-        if ready.send(GetCurrentThreadId()).is_ok() {
-            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        DestroyWindow(window);
-    }
-    Ok(())
+    Box::new(Shown::wait(thread).await)
 }
 
 /// Keeps the calling thread on whichever desktop has the display: the normal one, or the secure one

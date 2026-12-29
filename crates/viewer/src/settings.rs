@@ -8,10 +8,16 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub server: String,
     pub token: Secret,
+    /// What people see when we ask to connect. If empty, they see the name of this viewer on the server.
+    #[serde(default)]
+    pub name: String,
     #[serde(default = "yes")]
     pub share_clipboard: bool,
     #[serde(default = "yes")]
     pub send_shortcuts: bool,
+    /// Whether the bar of a session stays open.
+    #[serde(default)]
+    pub pin_bar: bool,
 }
 
 fn yes() -> bool {
@@ -20,7 +26,14 @@ fn yes() -> bool {
 
 impl Settings {
     pub fn new(server: String, token: Secret) -> Self {
-        Self { server, token, share_clipboard: true, send_shortcuts: true }
+        Self {
+            server,
+            token,
+            name: String::new(),
+            share_clipboard: true,
+            send_shortcuts: true,
+            pin_bar: false,
+        }
     }
 
     pub fn default_path() -> Result<PathBuf> {

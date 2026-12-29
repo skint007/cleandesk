@@ -101,7 +101,7 @@ async fn control_an_unattended_computer() {
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
-    let session = Session::open(address, ticket, wake());
+    let session = Session::open(address, ticket, String::new(), wake());
 
     // More than the in-flight limit, so acknowledgements must be working.
     until("20 frames", || session.frames() >= 20).await;
@@ -134,7 +134,7 @@ async fn asking_first() {
         let mut directory = viewer(&world, &world.guest);
         let device = device_where(&mut directory, |d| d.online).await;
         let (address, ticket) = ticket(&mut directory, &device).await;
-        let session = Session::open(address, ticket, wake());
+        let session = Session::open(address, ticket, String::new(), wake());
         if approve {
             until("a frame", || session.frames() > 0).await;
         } else {
@@ -150,16 +150,16 @@ async fn tickets_and_sessions_are_exclusive() {
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, used) = ticket(&mut directory, &device).await;
-    let first = Session::open(address.clone(), used.clone(), wake());
+    let first = Session::open(address.clone(), used.clone(), String::new(), wake());
     until("a frame", || first.frames() > 0).await;
 
-    let reused = Session::open(address.clone(), used, wake());
+    let reused = Session::open(address.clone(), used, String::new(), wake());
     assert!(ended(&reused).await.contains("not valid"));
-    let guessed = Session::open(address, Secret::generate(), wake());
+    let guessed = Session::open(address, Secret::generate(), String::new(), wake());
     assert!(ended(&guessed).await.contains("not valid"));
 
     let (address, fresh) = ticket(&mut directory, &device).await;
-    let second = Session::open(address, fresh, wake());
+    let second = Session::open(address, fresh, String::new(), wake());
     assert!(ended(&second).await.contains("guest is already connected"));
 }
 
@@ -220,7 +220,7 @@ async fn clipboard_goes_both_ways_only_while_shared() {
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
-    let session = Session::open(address, ticket, wake());
+    let session = Session::open(address, ticket, String::new(), wake());
     until("a frame", || session.frames() > 0).await;
 
     // The simulated computer answers by copying the same text with "remote" and a number in front. The
@@ -258,7 +258,7 @@ async fn switching_screens() {
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
-    let session = Session::open(address, ticket, wake());
+    let session = Session::open(address, ticket, String::new(), wake());
     until("two screens", || session.screens().all.len() == 2).await;
     assert_eq!(session.screens().selected, 0);
     until("the pointer", || session.pointer().is_some()).await;
@@ -296,7 +296,7 @@ async fn copying_files() {
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
-    let session = Session::open(address, ticket, wake());
+    let session = Session::open(address, ticket, String::new(), wake());
     until("the session", || session.phase() == Phase::Active).await;
 
     let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

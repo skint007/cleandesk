@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+use crate::desktop::Caller;
 use crate::flow::Flow;
 use crate::{Agent, Offer, lock, video};
 
@@ -54,8 +55,8 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     .await
     .context("no ticket within the time limit")??;
 
-    let ticket = match first {
-        ViewerToAgent::Open { ticket } => ticket,
+    let (ticket, name) = match first {
+        ViewerToAgent::Open { ticket, name } => (ticket, name),
         ViewerToAgent::Files { key, request } => {
             drop(handshake);
             agent.files.serve(&key, request, reader, writer).await;
@@ -68,6 +69,7 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     };
 
     drop(handshake);
+    let caller = Caller::new(&name, &offer.viewer);
 
     let (tx, queue) = mpsc::channel(2);
     spawn_writer(writer, queue, AgentToViewer::Ping);
@@ -88,7 +90,7 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
         Err(other) => format!("{other} is already connected to this computer"),
         Ok(_active) => {
             info!(viewer = offer.viewer, "session requested");
-            let result = session(agent, &offer, &tx, &mut incoming).await;
+            let result = session(agent, &offer, &caller, &tx, &mut incoming).await;
             info!(viewer = offer.viewer, "session over: {result:?}");
             match result {
                 Ok(reason) => reason.to_owned(),
@@ -104,13 +106,14 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
 async fn session(
     agent: &Agent,
     offer: &Offer,
+    caller: &Caller,
     tx: &mpsc::Sender<AgentToViewer>,
     incoming: &mut mpsc::Receiver<ViewerToAgent>,
 ) -> Result<&'static str> {
     let prepare = async {
         if offer.access == Access::Ask {
             tx.send(AgentToViewer::AwaitingApproval).await?;
-            if !agent.backend.ask(&offer.viewer).await? {
+            if !agent.backend.ask(caller).await? {
                 bail!("the request was declined or nobody answered");
             }
         }
@@ -122,7 +125,7 @@ async fn session(
         desktop = prepare => desktop?,
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
-    let _notice = agent.backend.announce(&offer.viewer).await;
+    let _notice = agent.backend.announce(caller).await;
     let (files, _allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
 

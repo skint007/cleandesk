@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use super::{Clipboard, Desktop, Frame, Screens, ScreensBackend};
+use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -693,12 +693,15 @@ async fn notify(proxy: &NotificationsProxy<'_>, body: &str, actions: &[&str]) ->
         .await
 }
 
-pub async fn ask(viewer: &str) -> Result<bool> {
+pub async fn ask(caller: &Caller) -> Result<bool> {
     let connection = zbus::Connection::session().await?;
     let proxy = NotificationsProxy::new(&connection).await?;
     let mut actions = proxy.receive_action_invoked().await?;
     let mut closures = proxy.receive_notification_closed().await?;
-    let body = format!("{} wants to view and control this computer, including its files.", escape(viewer));
+    let mut body = escape(&caller.question());
+    if let Some(origin) = caller.origin() {
+        body = format!("{body}\n{}", escape(&origin));
+    }
     let id = notify(&proxy, &body, &["allow", "Allow", "deny", "Decline"])
         .await
         .context("could not ask for permission at the computer")?;
@@ -725,11 +728,11 @@ pub async fn ask(viewer: &str) -> Result<bool> {
     Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(false))
 }
 
-pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
+pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
     let show = async {
         let connection = zbus::Connection::session().await?;
         let proxy = NotificationsProxy::new(&connection).await?;
-        let id = notify(&proxy, &format!("{} is connected to this computer.", escape(viewer)), &[]).await?;
+        let id = notify(&proxy, &escape(&caller.announcement()), &[]).await?;
         zbus::Result::Ok(Notice { connection: connection.clone(), id })
     };
     match tokio::time::timeout(NOTIFY_TIMEOUT, show).await {

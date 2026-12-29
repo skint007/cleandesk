@@ -31,7 +31,7 @@ use objc2_screen_capture_kit::*;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use super::{Clipboard, Desktop, Frame, Screens, ScreensBackend, polled_clipboard};
+use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, polled_clipboard};
 use crate::video::frame_channel;
 
 const FPS: i32 = 30;
@@ -136,8 +136,11 @@ pub fn run_main_loop() {
     app.run();
 }
 
-pub async fn ask(viewer: &str) -> Result<bool> {
-    let message = format!("{viewer} wants to view and control this computer, including its files.");
+pub async fn ask(caller: &Caller) -> Result<bool> {
+    let message = match caller.origin() {
+        Some(origin) => format!("{}\n\n{origin}", caller.question()),
+        None => caller.question(),
+    };
     let (answer_tx, answer) = oneshot::channel();
     std::thread::spawn(move || {
         let answer = show_question(&message, || answer_tx.is_closed());
@@ -187,8 +190,8 @@ thread_local! {
     static BANNER: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
 }
 
-pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
-    let text = format!("{viewer} is connected to this computer");
+pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
+    let text = caller.announcement();
     DispatchQueue::main().exec_async(move || {
         let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
         BANNER.set(show_banner(main, &text));
