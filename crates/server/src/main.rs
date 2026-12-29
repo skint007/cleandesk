@@ -34,7 +34,8 @@ enum Command {
     /// Allow someone to use the viewer, and print their access token
     AddViewer {
         name: String,
-        /// Also allow changing, renaming and removing computers
+        /// Allow connecting to every computer, and changing, renaming and removing them. Without this,
+        /// they only see computers that you share with them
         #[arg(long)]
         admin: bool,
     },
@@ -42,6 +43,18 @@ enum Command {
     ListViewers,
     /// Revoke a viewer's access
     RemoveViewer { name: String },
+    /// Let a viewer who is not an admin see and connect to a computer
+    Share {
+        viewer: String,
+        /// Name or ID
+        computer: String,
+    },
+    /// Take that back. Does not end a session that is already open
+    Unshare {
+        viewer: String,
+        /// Name or ID
+        computer: String,
+    },
 }
 
 #[tokio::main]
@@ -69,13 +82,25 @@ async fn main() -> Result<()> {
         Command::AddViewer { name, admin } => println!("{}", db.add_viewer(&name, admin)?.expose()),
         Command::ListViewers => {
             for viewer in db.viewers()? {
-                println!("{}{}", viewer.name, if viewer.admin { " (admin)" } else { "" });
+                if viewer.admin {
+                    println!("{} (admin): every computer", viewer.name);
+                    continue;
+                }
+                let shared: Vec<_> = db.devices_for(&viewer)?.into_iter().map(|device| device.name).collect();
+                let shared = if shared.is_empty() { "nothing shared yet".into() } else { shared.join(", ") };
+                println!("{}: {shared}", viewer.name);
             }
         }
         Command::RemoveViewer { name } => {
             if !db.remove_viewer(&name)? {
                 bail!("there is no viewer called {name}");
             }
+        }
+        Command::Share { viewer, computer } => {
+            println!("{viewer} can now connect to {}", db.share(&viewer, &computer, true)?);
+        }
+        Command::Unshare { viewer, computer } => {
+            println!("{viewer} can no longer connect to {}", db.share(&viewer, &computer, false)?);
         }
     }
     Ok(())

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,6 +54,11 @@ impl Db {
              CREATE TABLE IF NOT EXISTS enroll_codes (
                  code_hash TEXT PRIMARY KEY,
                  expires INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS shares (
+                 viewer TEXT NOT NULL,
+                 device TEXT NOT NULL,
+                 PRIMARY KEY (viewer, device)
              );",
         )?;
         // Added later.
@@ -122,6 +128,59 @@ impl Db {
         Ok(())
     }
 
+    /// The devices that `viewer` may see and connect to: all for an admin, otherwise what was shared with them.
+    pub fn devices_for(&self, viewer: &Viewer) -> Result<Vec<Device>> {
+        let mut devices = self.devices()?;
+        if !viewer.admin {
+            let shared = self.shared_with(&viewer.name)?;
+            devices.retain(|device| shared.contains(&device.id));
+        }
+        Ok(devices)
+    }
+
+    fn shared_with(&self, viewer: &str) -> Result<HashSet<DeviceId>> {
+        let conn = self.conn();
+        let mut query = conn.prepare("SELECT device FROM shares WHERE viewer = ?1")?;
+        let rows = query.query_map([viewer], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn may_connect(&self, viewer: &Viewer, device: &str) -> Result<bool> {
+        Ok(viewer.admin || self.shared_with(&viewer.name)?.contains(device))
+    }
+
+    /// Lets a viewer that is not an admin see and connect to a device, or takes that back.
+    /// `device` is a name or an ID. Returns the name of the device.
+    pub fn share(&self, viewer: &str, device: &str, shared: bool) -> Result<String> {
+        let Some(viewer) = self.viewers()?.into_iter().find(|v| v.name == viewer) else {
+            bail!("there is no viewer called {viewer}");
+        };
+        if viewer.admin {
+            bail!("{} is an admin, who can connect to every computer", viewer.name);
+        }
+        let devices = self.devices()?;
+        let named = devices.iter().filter(|d| d.name.to_lowercase() == device.to_lowercase());
+        let found: Vec<_> = match devices.iter().find(|d| d.id == device) {
+            Some(device) => vec![device],
+            None => named.collect(),
+        };
+        let device = match found[..] {
+            [device] => device,
+            [] => bail!("there is no computer called {device}"),
+            _ => {
+                let ids: Vec<_> = found.iter().map(|d| d.id.as_str()).collect();
+                bail!("several computers are called {device}; use one of these IDs: {}", ids.join(", "));
+            }
+        };
+        let change = if shared {
+            "INSERT OR IGNORE INTO shares (viewer, device) VALUES (?1, ?2)"
+        } else {
+            "DELETE FROM shares WHERE viewer = ?1 AND device = ?2"
+        };
+        self.conn().execute(change, params![viewer.name, device.id])?;
+        Ok(device.name.clone())
+    }
+
     /// All devices by name. `online` is always false here; only the running server knows.
     pub fn devices(&self) -> Result<Vec<Device>> {
         let conn = self.conn();
@@ -176,8 +235,11 @@ impl Db {
     }
 
     pub fn remove_device(&self, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM devices WHERE id = ?1", [id])?;
-        Ok(())
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM devices WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM shares WHERE device = ?1", [id])?;
+        Ok(tx.commit()?)
     }
 
     pub fn add_viewer(&self, name: &str, admin: bool) -> Result<Secret> {
@@ -209,7 +271,13 @@ impl Db {
     }
 
     pub fn remove_viewer(&self, name: &str) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM viewers WHERE name = ?1", [name])? > 0)
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let removed = tx.execute("DELETE FROM viewers WHERE name = ?1", [name])? > 0;
+        // Someone else can get the same name later.
+        tx.execute("DELETE FROM shares WHERE viewer = ?1", [name])?;
+        tx.commit()?;
+        Ok(removed)
     }
 }
 
@@ -281,6 +349,47 @@ mod tests {
         let code = db.create_enroll_code().unwrap();
         db.conn().execute("UPDATE enroll_codes SET expires = 1", []).unwrap();
         assert!(db.enroll(&code, "pc", "Linux", Access::Ask).unwrap().is_none());
+    }
+
+    #[test]
+    fn others_only_see_what_is_shared_with_them() {
+        let db = Db::in_memory().unwrap();
+        let add = |name: &str| {
+            let code = db.create_enroll_code().unwrap();
+            db.enroll(&code, name, "Linux", Access::Ask).unwrap().unwrap().0
+        };
+        let (pc, den, other_den) = (add("PC"), add("den"), add("Den"));
+        let admin = Viewer { name: "me".into(), admin: true };
+        let guest = Viewer { name: "guest".into(), admin: false };
+        db.add_viewer("me", true).unwrap();
+        db.add_viewer("guest", false).unwrap();
+        let seen = |viewer: &Viewer| -> Vec<_> {
+            db.devices_for(viewer).unwrap().into_iter().map(|device| device.id).collect()
+        };
+        assert_eq!(seen(&admin).len(), 3);
+        assert!(seen(&guest).is_empty());
+        assert!(!db.may_connect(&guest, &pc).unwrap());
+
+        assert_eq!(db.share("guest", "pc", true).unwrap(), "PC");
+        db.share("guest", "pc", true).unwrap();
+        assert_eq!(seen(&guest), std::slice::from_ref(&pc));
+        assert!(db.may_connect(&guest, &pc).unwrap());
+        assert!(!db.may_connect(&guest, &den).unwrap());
+
+        let error = db.share("guest", "den", true).unwrap_err().to_string();
+        assert!(error.contains(&den) && error.contains(&other_den), "{error}");
+        db.share("guest", &den, true).unwrap();
+        assert!(db.may_connect(&guest, &den).unwrap() && !db.may_connect(&guest, &other_den).unwrap());
+        assert!(db.share("guest", "nothing", true).is_err());
+        assert!(db.share("nobody", "pc", true).is_err());
+        assert!(db.share("me", "pc", true).is_err());
+
+        db.share("guest", &den, false).unwrap();
+        assert_eq!(seen(&guest), [pc]);
+        // Whoever gets the name next starts with nothing.
+        db.remove_viewer("guest").unwrap();
+        db.add_viewer("guest", false).unwrap();
+        assert!(seen(&guest).is_empty());
     }
 
     #[test]

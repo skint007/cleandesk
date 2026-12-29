@@ -273,7 +273,10 @@ impl App {
             }
         }
         if self.devices.is_empty() {
-            if matches!(self.link, Link::Up) {
+            if matches!(self.link, Link::Up) && !self.admin {
+                ui.add_space(24.0);
+                ui.label("No computers have been shared with you yet.");
+            } else if matches!(self.link, Link::Up) {
                 ui.add_space(24.0);
                 ui.label("No computers yet. To add one:");
                 ui.label(RichText::new("1. On the server:   cleandesk-server enroll-code").monospace());
