@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::{Access, Device, DeviceId, Secret};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 const ENROLL_CODE_SECONDS: i64 = 60 * 60;
@@ -152,23 +152,30 @@ impl Db {
     /// Lets a viewer that is not an admin see and connect to a device, or takes that back.
     /// `device` is a name or an ID. Returns the name of the device.
     pub fn share(&self, viewer: &str, device: &str, shared: bool) -> Result<String> {
-        let Some(viewer) = self.viewers()?.into_iter().find(|v| v.name == viewer) else {
-            bail!("there is no viewer called {viewer}");
-        };
-        if viewer.admin {
-            bail!("{} is an admin, who can connect to every computer", viewer.name);
+        let mut conn = self.conn();
+        // Nobody else can change anything until this is done, or a share could outlive its viewer.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let admin = tx
+            .query_row("SELECT admin FROM viewers WHERE name = ?1", [viewer], |row| row.get(0))
+            .optional()?;
+        match admin {
+            None => bail!("there is no viewer called {viewer}"),
+            Some(true) => bail!("{viewer} is an admin, who can connect to every computer"),
+            Some(false) => {}
         }
-        let devices = self.devices()?;
-        let named = devices.iter().filter(|d| d.name.to_lowercase() == device.to_lowercase());
-        let found: Vec<_> = match devices.iter().find(|d| d.id == device) {
+        let devices: Vec<(DeviceId, String)> = tx
+            .prepare("SELECT id, name FROM devices")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let found: Vec<_> = match devices.iter().find(|(id, _)| id == device) {
             Some(device) => vec![device],
-            None => named.collect(),
+            None => devices.iter().filter(|(_, name)| name.to_lowercase() == device.to_lowercase()).collect(),
         };
-        let device = match found[..] {
+        let (id, name) = match found[..] {
             [device] => device,
             [] => bail!("there is no computer called {device}"),
             _ => {
-                let ids: Vec<_> = found.iter().map(|d| d.id.as_str()).collect();
+                let ids: Vec<_> = found.iter().map(|(id, _)| id.as_str()).collect();
                 bail!("several computers are called {device}; use one of these IDs: {}", ids.join(", "));
             }
         };
@@ -177,8 +184,9 @@ impl Db {
         } else {
             "DELETE FROM shares WHERE viewer = ?1 AND device = ?2"
         };
-        self.conn().execute(change, params![viewer.name, device.id])?;
-        Ok(device.name.clone())
+        tx.execute(change, params![viewer, id])?;
+        tx.commit()?;
+        Ok(name.clone())
     }
 
     /// All devices by name. `online` is always false here; only the running server knows.
@@ -390,6 +398,32 @@ mod tests {
         db.remove_viewer("guest").unwrap();
         db.add_viewer("guest", false).unwrap();
         assert!(seen(&guest).is_empty());
+    }
+
+    #[test]
+    fn sharing_with_someone_who_is_being_removed_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(Secret::generate().expose());
+        let db = Db::open(&dir.join("server.db")).unwrap();
+        let other = Db::open(&dir.join("server.db")).unwrap();
+        let code = db.create_enroll_code().unwrap();
+        db.enroll(&code, "pc", "Linux", Access::Ask).unwrap().unwrap();
+        let mut left = 0;
+        for _ in 0..200 {
+            db.add_viewer("guest", false).unwrap();
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    together.wait();
+                    let _ = other.share("guest", "pc", true);
+                });
+                together.wait();
+                db.remove_viewer("guest").unwrap();
+            });
+            left += db.shared_with("guest").unwrap().len();
+        }
+        drop((db, other));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

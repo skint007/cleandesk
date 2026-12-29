@@ -100,7 +100,8 @@ Viewers who are not admins see only the computers that you share with them, and 
     cleandesk-server list-viewers             # shows who can connect to what
 
 `cleandesk-server remove-viewer NAME` revokes access to the directory and to new connections. Neither that nor
-`unshare` cuts off a session that is already open.
+`unshare` cuts off a session that is already open. If the viewer was just about to connect, it can still do so
+for up to 30 seconds. To be sure, end the session from the CleanDesk icon at that computer afterwards.
 
 ## Viewing and controlling
 

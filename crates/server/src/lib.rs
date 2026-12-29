@@ -204,7 +204,7 @@ impl Server {
                 let msg = read_live::<ViewerToServer>(&mut reader, CONTROL_LIMIT).await?;
                 // Checked every time, so removing a viewer takes effect while it is connected.
                 let viewer = self.db.viewer(&token)?.context("viewer was removed")?;
-                self.viewer_message(msg, viewer, &tx).await?;
+                self.viewer_message(msg, viewer, &token, &tx).await?;
             }
         };
         let push_directory = async {
@@ -232,13 +232,14 @@ impl Server {
         &self,
         msg: ViewerToServer,
         viewer: Viewer,
+        token: &Secret,
         tx: &mpsc::Sender<ServerToViewer>,
     ) -> Result<()> {
         let change = match msg {
             ViewerToServer::Ping => return Ok(()),
             ViewerToServer::Connect { device } => {
                 // One at a time, so that a viewer cannot pile up requests.
-                let reply = match self.introduce(&device, viewer).await {
+                let reply = match self.introduce(&device, viewer, token).await {
                     Ok((address, ticket)) => ServerToViewer::ConnectReady { device, address, ticket },
                     Err(e) => ServerToViewer::ConnectFailed { device, reason: e.to_string() },
                 };
@@ -290,7 +291,7 @@ impl Server {
     }
 
     /// Gives the agent a fresh ticket and returns where the viewer should present it.
-    async fn introduce(&self, device: &str, viewer: Viewer) -> Result<(String, Secret)> {
+    async fn introduce(&self, device: &str, viewer: Viewer, token: &Secret) -> Result<(String, Secret)> {
         let access = match self.db.may_connect(&viewer, device)? {
             true => self.db.device_access(device)?,
             false => None,
@@ -315,6 +316,9 @@ impl Server {
         })
         .await;
         delivered.ok().flatten().context("this computer is not responding")?;
+        // Can have been taken back while we waited.
+        let viewer = self.db.viewer(token)?.context("viewer was removed")?;
+        anyhow::ensure!(self.db.may_connect(&viewer, device)?, "this computer is no longer in the directory");
         Ok((address, ticket))
     }
 
