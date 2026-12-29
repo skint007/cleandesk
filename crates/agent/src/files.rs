@@ -75,14 +75,17 @@ impl Drop for Allowed<'_> {
 pub mod helper {
     use std::time::Duration;
 
-    use anyhow::{Context, Result, anyhow};
+    use anyhow::{Context, Result, anyhow, bail};
     use cleandesk_proto::{CONTROL_LIMIT, FileRequest, read_msg, write_msg};
     use tokio::fs::File;
-    use tokio::io::{AsyncWriteExt, copy};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
     use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::sync::watch;
 
     use crate::service::{Process, UserToken};
+
+    /// Longer than a sleeping disk or a busy network drive needs.
+    const STALLED: Duration = Duration::from_secs(60);
 
     type Helper = (Process, File, File);
 
@@ -122,11 +125,11 @@ pub mod helper {
             let _ = copy(&mut from_helper, output).await;
         };
         tokio::pin!(answers);
-        tokio::select! {
+        let result = tokio::select! {
             () = &mut answers => return Ok(()),
-            _ = copy(input, &mut to_helper) => {}
-            _ = ended.changed() => {}
-        }
+            result = forward(input, &mut to_helper) => result,
+            _ = ended.changed() => Ok(()),
+        };
         // Closing its input tells the helper that this is over, and it gets some time to delete a file that is
         // not complete. Not more, because it may be stuck on a drive that does not respond. Then it does not
         // read its input either, and even closing that would wait.
@@ -136,7 +139,29 @@ pub mod helper {
             answers.await;
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), finish).await;
-        Ok(())
+        result
+    }
+
+    /// Passes on what the viewer sends until it closes the connection. Gives up on a helper that takes nothing
+    /// any more, because until it does, there is no way to notice that the viewer has cancelled.
+    async fn forward(input: &mut OwnedReadHalf, to_helper: &mut File) -> Result<()> {
+        let mut data = vec![0; 64 * 1024];
+        loop {
+            let length = input.read(&mut data).await.unwrap_or(0);
+            if length == 0 {
+                return Ok(());
+            }
+            let write = async {
+                to_helper.write_all(&data[..length]).await?;
+                to_helper.flush().await
+            };
+            match tokio::time::timeout(STALLED, write).await {
+                Ok(Ok(())) => {}
+                // The helper is gone. If it had something to say, it has already done so.
+                Ok(Err(_)) => return Ok(()),
+                Err(_) => bail!("the drive does not respond"),
+            }
+        }
     }
 
     /// The helper process. Talks to the agent over its standard input and output.
