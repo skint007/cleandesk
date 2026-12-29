@@ -85,10 +85,8 @@ async fn serve(backend: &mut ClipboardBackend, waiting: &mut Option<String>) -> 
     }
     loop {
         tokio::select! {
-            text = backend.set.recv() => match text {
-                Some(text) => tell(&mut to_helper, ToHelper::Set(text)).await?,
-                None => return Ok(()),
-            },
+            biased;
+            // First, because it decides what happens to text that arrives together with it.
             changed = backend.watch.changed() => {
                 if changed.is_err() {
                     return Ok(());
@@ -96,6 +94,10 @@ async fn serve(backend: &mut ClipboardBackend, waiting: &mut Option<String>) -> 
                 let watch = *backend.watch.borrow_and_update();
                 tell(&mut to_helper, ToHelper::Watch(watch)).await?;
             }
+            text = backend.set.recv() => match text {
+                Some(text) => tell(&mut to_helper, ToHelper::Set(text)).await?,
+                None => return Ok(()),
+            },
             text = copied.recv() => {
                 let text = text.context("the clipboard helper stopped")?;
                 if backend.copied.send(text).await.is_err() {
