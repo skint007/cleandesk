@@ -551,16 +551,17 @@ impl Remote {
                     let picture =
                         ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
                     // Not while a list of the bar is open: a click next to it is meant to close it.
-                    // The layer has to be checked as well, because egui lets the outermost points of what is in
-                    // front, such as the bar, count for what is behind.
-                    let free = picture.contains_pointer()
-                        && ctx.pointer_latest_pos().and_then(|pos| ctx.layer_id_at(pos))
-                            == Some(picture.layer_id)
+                    let usable = picture.contains_pointer()
                         && !self.is_switching_screen()
                         && !egui::Popup::is_any_open(&ctx);
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);
+                    // For each event, because the pointer can already be somewhere else by the end of a frame. The
+                    // layer says whether something is in front there. egui itself lets the outermost points of
+                    // the bar count for what is behind.
+                    let free =
+                        |pos| usable && rect.contains(pos) && ctx.layer_id_at(pos) == Some(picture.layer_id);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
                     if self.view_only
@@ -569,9 +570,9 @@ impl Remote {
                         paint_pointer(ui, rect, pointer);
                     }
                     if self.view_only {
-                        self.explain_view_only(ui, rect, free);
+                        self.explain_view_only(ui, rect, &free);
                     } else {
-                        self.send_pointer(ui, rect, free);
+                        self.send_pointer(ui, rect, &free);
                     }
                 }
                 _ => {
@@ -669,15 +670,12 @@ impl Remote {
     }
 
     /// Tells a user who clicks on the picture or types why nothing happens.
-    fn explain_view_only(&mut self, ui: &Ui, rect: Rect, free: bool) {
+    fn explain_view_only(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
         // The first movement after taking control always counts, and buttons were let go.
         self.last_pointer = None;
         self.held_buttons.clear();
-        let clicked = free
-            && ui.input(|i| {
-                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
-            });
-        if clicked {
+        let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+        if pressed.is_some_and(free) {
             self.refused = Some(Instant::now());
         }
         let Some(left) = self.refused.and_then(|at| HINT_TIME.checked_sub(at.elapsed())) else {
@@ -693,10 +691,12 @@ impl Remote {
         ui.painter().galley(area.min, text, Color32::WHITE);
     }
 
-    /// `free` says whether the pointer is on the picture with nothing on top.
-    fn send_pointer(&mut self, ui: &Ui, rect: Rect, free: bool) {
+    /// `free` says whether a position is on the picture with nothing on top.
+    fn send_pointer(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
         let send = |event| _ = self.session.input().send(event);
-        let hovering = free && ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| rect.contains(pos));
+        // Taken out first, because `free` needs access to the same state.
+        let (events, pointer) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        let hovering = pointer.is_some_and(free);
         let mut last_pointer = self.last_pointer;
         let mut held_buttons = std::mem::take(&mut self.held_buttons);
         let mut move_to = |pos| {
@@ -705,51 +705,47 @@ impl Remote {
                 send(InputEvent::PointerMove { x: target.0, y: target.1 });
             }
         };
-        ui.input(|i| {
-            for event in &i.events {
-                match event {
-                    egui::Event::PointerMoved(pos)
-                        if (free && rect.contains(*pos)) || !held_buttons.is_empty() =>
-                    {
-                        move_to(*pos);
-                    }
-                    egui::Event::PointerButton { pos, button, pressed, .. } => {
-                        // A release belongs to its press, wherever it happens. One from a click on the
-                        // bar must not move the remote pointer.
-                        let held = held_buttons.iter().position(|held| held == button);
-                        if let Some(index) = held {
-                            held_buttons.remove(index);
-                        }
-                        if *pressed && free && rect.contains(*pos) {
-                            held_buttons.push(*button);
-                        }
-                        let counts = if *pressed { free && rect.contains(*pos) } else { held.is_some() };
-                        if counts {
-                            move_to(*pos);
-                            let button = match button {
-                                egui::PointerButton::Primary => MouseButton::Left,
-                                egui::PointerButton::Secondary => MouseButton::Right,
-                                egui::PointerButton::Middle => MouseButton::Middle,
-                                egui::PointerButton::Extra1 => MouseButton::Back,
-                                egui::PointerButton::Extra2 => MouseButton::Forward,
-                            };
-                            send(InputEvent::PointerButton { button, pressed: *pressed });
-                        }
-                    }
-                    egui::Event::MouseWheel { unit, delta, .. } if hovering => {
-                        let notches = match unit {
-                            egui::MouseWheelUnit::Line => *delta,
-                            egui::MouseWheelUnit::Point => *delta / 40.0,
-                            egui::MouseWheelUnit::Page => *delta * 10.0,
-                        };
-                        if notches != egui::Vec2::ZERO {
-                            send(InputEvent::Scroll { dx: -notches.x, dy: -notches.y });
-                        }
-                    }
-                    _ => {}
+        for event in &events {
+            match event {
+                egui::Event::PointerMoved(pos) if free(*pos) || !held_buttons.is_empty() => {
+                    move_to(*pos);
                 }
+                egui::Event::PointerButton { pos, button, pressed, .. } => {
+                    // A release belongs to its press, wherever it happens. One from a click on the
+                    // bar must not move the remote pointer.
+                    let held = held_buttons.iter().position(|held| held == button);
+                    if let Some(index) = held {
+                        held_buttons.remove(index);
+                    }
+                    if *pressed && free(*pos) {
+                        held_buttons.push(*button);
+                    }
+                    let counts = if *pressed { free(*pos) } else { held.is_some() };
+                    if counts {
+                        move_to(*pos);
+                        let button = match button {
+                            egui::PointerButton::Primary => MouseButton::Left,
+                            egui::PointerButton::Secondary => MouseButton::Right,
+                            egui::PointerButton::Middle => MouseButton::Middle,
+                            egui::PointerButton::Extra1 => MouseButton::Back,
+                            egui::PointerButton::Extra2 => MouseButton::Forward,
+                        };
+                        send(InputEvent::PointerButton { button, pressed: *pressed });
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } if hovering => {
+                    let notches = match unit {
+                        egui::MouseWheelUnit::Line => *delta,
+                        egui::MouseWheelUnit::Point => *delta / 40.0,
+                        egui::MouseWheelUnit::Page => *delta * 10.0,
+                    };
+                    if notches != egui::Vec2::ZERO {
+                        send(InputEvent::Scroll { dx: -notches.x, dy: -notches.y });
+                    }
+                }
+                _ => {}
             }
-        });
+        }
         self.last_pointer = last_pointer;
         self.held_buttons = held_buttons;
     }
