@@ -21,6 +21,8 @@ use super::Desktop;
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The portal normally answers within a few milliseconds.
 const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A session does not wait longer than this for its notification to show.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn open() -> Result<Desktop> {
     let remote = RemoteDesktop::new().await.context("the desktop has no RemoteDesktop portal")?;
@@ -443,13 +445,12 @@ pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
         let id = notify(&proxy, &format!("{} is connected to this computer.", escape(viewer)), &[]).await?;
         zbus::Result::Ok(Notice { connection: connection.clone(), id })
     };
-    match show.await {
-        Ok(notice) => Box::new(notice),
-        Err(e) => {
-            warn!("could not show who is connected: {e}");
-            Box::new(())
-        }
+    match tokio::time::timeout(NOTIFY_TIMEOUT, show).await {
+        Ok(Ok(notice)) => return Box::new(notice),
+        Ok(Err(e)) => warn!("could not show who is connected: {e}"),
+        Err(_) => warn!("could not show who is connected: no answer from the desktop"),
     }
+    Box::new(())
 }
 
 struct Notice {

@@ -135,6 +135,9 @@ async fn session(
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. }) => {}
                 None => break Ok("the viewer left"),
             },
+            // The encoder may be waiting for the viewer and not notice either of these.
+            () = tx.closed() => break Ok("the viewer stopped receiving"),
+            () = desktop.input.closed() => break Ok("screen sharing was stopped at the computer"),
             result = &mut encoder => break match result {
                 Ok(Err(e)) => Err(e),
                 _ => Ok("screen sharing was stopped at the computer"),
