@@ -180,7 +180,9 @@ impl Server {
                 agents.remove(&id);
             }
         }
-        self.db.touch_device(&id)?;
+        if let Err(e) = self.db.touch_device(&id) {
+            warn!(id, "could not note when it was last seen: {e:#}");
+        }
         self.changed.send_replace(());
         info!(id, "computer offline");
         result

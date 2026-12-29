@@ -386,8 +386,6 @@ async fn the_person_at_the_computer_decides() {
     until("a frame", || session.frames() > 0).await;
     let (number, name) = status().connected.unwrap();
     assert_eq!(name, "Anna");
-    // From a menu that was opened before she came.
-    choose(Choice::Access(Access::Unattended));
     // From a menu that was opened during another session.
     choose(Choice::Disconnect(number + 1));
     choose(Choice::Disconnect(number));
@@ -435,4 +433,29 @@ async fn the_person_at_the_computer_decides() {
     let saved = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
     until("the choice in the file", || saved()["ask_first"] == true).await;
     assert_eq!(saved()["id"], "new");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_is_connected_cannot_be_let_in_for_good() {
+    let world = world(Access::Unattended, true).await;
+    let status = || world.tray.status.borrow().clone();
+    let choose = |choice| world.tray.choices.send(choice).unwrap();
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    choose(Choice::Access(Access::Ask));
+    device_where(&mut directory, |d| d.locked).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, String::new(), wake());
+    until("a frame", || session.frames() > 0).await;
+
+    // As from a menu that was opened before. Ending the session comes after it, so it was handled by then.
+    choose(Choice::Access(Access::Unattended));
+    choose(Choice::Disconnect(status().connected.unwrap().0));
+    ended(&session).await;
+    until("nobody", || status().connected.is_none()).await;
+    assert!(status().locked && !status().releasing);
+
+    // Without anybody connected, it works.
+    choose(Choice::Access(Access::Unattended));
+    until("the confirmation", || !status().locked).await;
 }

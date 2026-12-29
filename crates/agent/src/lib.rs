@@ -117,6 +117,9 @@ impl Agent {
         // has to count there too. The opposite does not, because the new server entry knows nothing of it.
         let saved = match Config::load(&self.config_path) {
             Ok(other) if other.id != config.id => {
+                if other.ask_first && !ask_first {
+                    warn!("this computer was enrolled again, so it will ask first after a restart");
+                }
                 let ask_first = other.ask_first || ask_first;
                 Config { ask_first, ..other }.save(&self.config_path)
             }
