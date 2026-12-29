@@ -276,6 +276,10 @@ mod clipboard {
             tokio::select! {
                 text = backend.set.recv() => {
                     let Some(text) = text else { return Ok(()) };
+                    // It may have waited here while something else was slow.
+                    if !*backend.watch.borrow() {
+                        continue;
+                    }
                     last = text;
                     let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
                     if let Err(e) = portal.set_selection(session, types).await {

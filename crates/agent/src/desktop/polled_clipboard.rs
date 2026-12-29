@@ -23,6 +23,8 @@ pub fn start(mut backend: ClipboardBackend) {
         loop {
             let next = async { tokio::time::timeout(INTERVAL, backend.set.recv()).await };
             match runtime.block_on(next) {
+                // It may have waited here while a program was slow to hand over its text.
+                Ok(Some(_)) if !*backend.watch.borrow() => {}
                 Ok(Some(text)) => {
                     clipboard.write(text);
                     seen = change_count();
