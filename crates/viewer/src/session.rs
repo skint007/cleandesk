@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{connect, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CONTROL_LIMIT, Hello, InputEvent, SESSION_VERSION, Secret, VIDEO_LIMIT, ViewerToAgent,
-    read_msg, write_msg,
+    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, SESSION_VERSION, Secret, VIDEO_LIMIT,
+    ViewerToAgent, read_msg, write_msg,
 };
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
@@ -36,6 +36,9 @@ struct Shared {
     /// The newest picture that has not been taken yet.
     picture: Option<Picture>,
     frames: u64,
+    share_clipboard: bool,
+    /// The newest text copied on the computer that has not been taken yet.
+    copied: Option<String>,
 }
 
 /// Disconnects when dropped.
@@ -43,20 +46,24 @@ pub struct Session {
     shared: Arc<Mutex<Shared>>,
     input: mpsc::UnboundedSender<InputEvent>,
     clipboard: mpsc::UnboundedSender<ViewerToAgent>,
-    copied: Mutex<mpsc::UnboundedReceiver<String>>,
     task: tokio::task::AbortHandle,
 }
 
 impl Session {
     pub fn open(address: String, ticket: Secret, wake: Wake) -> Self {
-        let shared = Arc::new(Mutex::new(Shared { phase: Phase::Connecting, picture: None, frames: 0 }));
+        let shared = Arc::new(Mutex::new(Shared {
+            phase: Phase::Connecting,
+            picture: None,
+            frames: 0,
+            share_clipboard: false,
+            copied: None,
+        }));
         let (input, input_rx) = mpsc::unbounded_channel();
         let (clipboard, clipboard_rx) = mpsc::unbounded_channel();
-        let (copied_tx, copied) = mpsc::unbounded_channel();
         let task = tokio::spawn({
             let shared = shared.clone();
             async move {
-                let channels = Channels { input: input_rx, clipboard: clipboard_rx, copied: copied_tx };
+                let channels = Channels { input: input_rx, clipboard: clipboard_rx };
                 let reason = match run(&address, ticket, channels, &shared, &wake).await {
                     Ok(reason) => reason,
                     Err(e) => format!("{e:#}"),
@@ -66,7 +73,7 @@ impl Session {
             }
         })
         .abort_handle();
-        Self { shared, input, clipboard, copied: Mutex::new(copied), task }
+        Self { shared, input, clipboard, task }
     }
 
     pub fn phase(&self) -> Phase {
@@ -88,6 +95,7 @@ impl Session {
 
     /// Whether to receive text that is copied on the computer.
     pub fn share_clipboard(&self, share: bool) {
+        lock(&self.shared).share_clipboard = share;
         let _ = self.clipboard.send(ViewerToAgent::ShareClipboard(share));
     }
 
@@ -98,7 +106,7 @@ impl Session {
 
     /// Text that was copied on the computer since the last call.
     pub fn take_copied(&self) -> Option<String> {
-        lock(&self.copied).try_recv().ok()
+        lock(&self.shared).copied.take()
     }
 }
 
@@ -112,7 +120,6 @@ impl Drop for Session {
 struct Channels {
     input: mpsc::UnboundedReceiver<InputEvent>,
     clipboard: mpsc::UnboundedReceiver<ViewerToAgent>,
-    copied: mpsc::UnboundedSender<String>,
 }
 
 /// Returns the reason the agent gave for ending the session.
@@ -158,8 +165,11 @@ async fn run(
                     continue;
                 }
                 AgentToViewer::Clipboard(text) => {
-                    let _ = channels.copied.send(text);
-                    wake();
+                    let mut shared = lock(shared);
+                    if shared.share_clipboard && text.len() <= CLIPBOARD_LIMIT {
+                        shared.copied = Some(text);
+                        wake();
+                    }
                     continue;
                 }
                 AgentToViewer::AwaitingApproval => Phase::AwaitingApproval,

@@ -399,7 +399,7 @@ impl eframe::App for App {
             let mut share = self.settings.as_ref().is_some_and(|s| s.share_clipboard);
             let leave = remote.show(ui, &phase, &mut share);
             if phase == Phase::Active {
-                remote.sync_clipboard(&ctx, &self.clipboard, share);
+                remote.sync_clipboard(&ctx, &mut self.clipboard, share);
             }
             if let Some(settings) = &mut self.settings
                 && settings.share_clipboard != share
@@ -501,27 +501,24 @@ impl Remote {
         leave
     }
 
-    fn sync_clipboard(&mut self, ctx: &egui::Context, local: &LocalClipboard, share: bool) {
+    fn sync_clipboard(&mut self, ctx: &egui::Context, local: &mut LocalClipboard, share: bool) {
         let focused = ctx.input(|i| i.focused);
         let started = self.sharing.replace(share) != Some(share);
         if started {
             self.session.share_clipboard(share);
+            local.new_session();
         }
         // Looking only when the user comes back is enough. Nobody can copy something here while they
         // work on the other computer.
         if share && (started || (focused && !self.focused)) {
-            local.check(started);
+            local.check();
         }
         self.focused = focused;
-        while let Some(text) = self.session.take_copied() {
-            if share {
-                local.write(text);
-            }
+        if share && let Some(text) = self.session.take_copied() {
+            local.write(text);
         }
-        while let Some(text) = local.take_new() {
-            if share {
-                self.session.send_clipboard(text);
-            }
+        if share && let Some(text) = local.take_new() {
+            self.session.send_clipboard(text);
         }
     }
 

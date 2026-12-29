@@ -233,11 +233,11 @@ async fn inject(
 }
 
 mod clipboard {
-    use std::fs::File;
-
-    use ashpd::desktop::clipboard::{Clipboard as Portal, SetSelectionOptions};
+    use ashpd::desktop::clipboard::{Clipboard as Portal, SelectionOwnerChanged, SetSelectionOptions};
     use cleandesk_proto::{CLIPBOARD_LIMIT, SECRET_CLIPBOARD_TYPE};
+    use futures_util::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::unix::pipe;
 
     use super::*;
     use crate::desktop::ClipboardBackend;
@@ -268,56 +268,76 @@ mod clipboard {
     ) -> Result<()> {
         let mut changes = std::pin::pin!(portal.receive_selection_owner_changed::<RemoteDesktop>().await?);
         let mut requests = std::pin::pin!(portal.receive_selection_transfer::<RemoteDesktop>().await?);
-        let mut ours = String::new();
+        // What both sides have, as far as we know.
+        let mut last = String::new();
         loop {
             tokio::select! {
                 text = backend.set.recv() => {
                     let Some(text) = text else { return Ok(()) };
-                    ours = text;
+                    last = text;
                     let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
                     portal.set_selection(session, types).await?;
                 }
                 // Another program pastes what we set.
                 Some((_, _, serial)) = requests.next() => {
-                    let written = tokio::time::timeout(TRANSFER_TIMEOUT, async {
-                        let fd: OwnedFd = portal.selection_write(session, serial).await?.into();
-                        let mut pipe = tokio::fs::File::from_std(File::from(fd));
-                        pipe.write_all(ours.as_bytes()).await?;
-                        pipe.flush().await?;
-                        anyhow::Ok(())
-                    });
-                    let done = matches!(written.await, Ok(Ok(())));
+                    let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &last));
+                    let done = matches!(write.await, Ok(Ok(())));
                     portal.selection_write_done(session, serial, done).await?;
                 }
-                Some((_, change)) = changes.next() => {
-                    let types = change.mime_types();
-                    let secret = types.iter().any(|kind| kind == SECRET_CLIPBOARD_TYPE);
-                    if change.session_is_owner() == Some(true) || secret || !*backend.watch.borrow() {
-                        continue;
-                    }
-                    let Some(kind) = TEXT_TYPES.iter().find(|kind| types.iter().any(|t| t == *kind)) else {
-                        continue;
-                    };
-                    match tokio::time::timeout(TRANSFER_TIMEOUT, read(portal, session, kind)).await {
-                        Ok(Ok(Some(text))) if text != ours => {
-                            if backend.copied.send(text).await.is_err() {
-                                return Ok(());
-                            }
+                Some((_, mut change)) = changes.next() => {
+                    // Reading gives us whatever is there by then. If something else was copied in the
+                    // meantime, its change has arrived too, and only that says whether it is a secret.
+                    let text = loop {
+                        let text = if *backend.watch.borrow() {
+                            read_change(portal, session, &change).await
+                        } else {
+                            None
+                        };
+                        match changes.next().now_or_never() {
+                            Some(Some((_, newer))) => change = newer,
+                            _ => break text,
                         }
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => warn!("could not read the clipboard: {e:#}"),
-                        Err(_) => warn!("could not read the clipboard: the program did not answer"),
+                    };
+                    if let Some(text) = text && text != last {
+                        last = text.clone();
+                        if backend.copied.send(text).await.is_err() {
+                            return Ok(());
+                        }
                     }
                 }
             }
         }
     }
 
+    async fn read_change(
+        portal: &Portal,
+        session: &Session<RemoteDesktop>,
+        change: &SelectionOwnerChanged,
+    ) -> Option<String> {
+        let types = change.mime_types();
+        if change.session_is_owner() == Some(true) || types.iter().any(|kind| kind == SECRET_CLIPBOARD_TYPE) {
+            return None;
+        }
+        let kind = TEXT_TYPES.iter().find(|kind| types.iter().any(|t| t == *kind))?;
+        match tokio::time::timeout(TRANSFER_TIMEOUT, read(portal, session, kind)).await {
+            Ok(Ok(text)) => return text,
+            Ok(Err(e)) => warn!("could not read the clipboard: {e:#}"),
+            Err(_) => warn!("could not read the clipboard: the program did not answer"),
+        }
+        None
+    }
+
+    async fn write(portal: &Portal, session: &Session<RemoteDesktop>, serial: u32, text: &str) -> Result<()> {
+        let fd: OwnedFd = portal.selection_write(session, serial).await?.into();
+        pipe::Sender::from_owned_fd(fd)?.write_all(text.as_bytes()).await?;
+        Ok(())
+    }
+
     /// `None` if there is nothing to share.
     async fn read(portal: &Portal, session: &Session<RemoteDesktop>, kind: &str) -> Result<Option<String>> {
         let fd: OwnedFd = portal.selection_read(session, kind).await?.into();
         let mut bytes = Vec::new();
-        let pipe = tokio::fs::File::from_std(File::from(fd));
+        let pipe = pipe::Receiver::from_owned_fd(fd)?;
         pipe.take(CLIPBOARD_LIMIT as u64 + 1).read_to_end(&mut bytes).await?;
         if bytes.is_empty() || bytes.len() > CLIPBOARD_LIMIT {
             return Ok(None);

@@ -31,18 +31,23 @@ pub(crate) fn start(backend: ClipboardBackend) {
 
 /// Keeps a helper running until the session drops its side.
 async fn relay(mut backend: ClipboardBackend) {
+    // Text that no helper has taken yet, for example because the viewer is still signing in.
+    let mut waiting = None;
     loop {
-        match serve(&mut backend).await {
+        match serve(&mut backend, &mut waiting).await {
             Ok(()) => return,
             // Expected while nobody is signed in, and when the user signs out.
             Err(e) => warn!("the clipboard is not shared for now: {e:#}"),
         }
-        let retry = tokio::time::sleep(Duration::from_secs(5));
+        let retry = tokio::time::sleep(Duration::from_secs(2));
         tokio::pin!(retry);
         loop {
             tokio::select! {
                 () = &mut retry => break,
-                text = backend.set.recv() => if text.is_none() { return },
+                text = backend.set.recv() => match text {
+                    Some(text) => waiting = Some(text),
+                    None => return,
+                },
             }
         }
     }
@@ -55,7 +60,7 @@ fn start_helper() -> Result<(Process, File, File)> {
 }
 
 /// Returns `Ok` when the session is over, and an error when the helper is.
-async fn serve(backend: &mut ClipboardBackend) -> Result<()> {
+async fn serve(backend: &mut ClipboardBackend, waiting: &mut Option<String>) -> Result<()> {
     let (_process, mut to_helper, mut from_helper) = start_helper()?;
 
     let (copied_tx, mut copied) = mpsc::channel(1);
@@ -68,11 +73,14 @@ async fn serve(backend: &mut ClipboardBackend) -> Result<()> {
         }
     });
     let watch = *backend.watch.borrow_and_update();
-    write_msg(&mut to_helper, &ToHelper::Watch(watch)).await?;
+    tell(&mut to_helper, ToHelper::Watch(watch)).await?;
+    if let Some(text) = waiting.take() {
+        tell(&mut to_helper, ToHelper::Set(text)).await?;
+    }
     loop {
         tokio::select! {
             text = backend.set.recv() => match text {
-                Some(text) => write_msg(&mut to_helper, &ToHelper::Set(text)).await?,
+                Some(text) => tell(&mut to_helper, ToHelper::Set(text)).await?,
                 None => return Ok(()),
             },
             changed = backend.watch.changed() => {
@@ -80,7 +88,7 @@ async fn serve(backend: &mut ClipboardBackend) -> Result<()> {
                     return Ok(());
                 }
                 let watch = *backend.watch.borrow_and_update();
-                write_msg(&mut to_helper, &ToHelper::Watch(watch)).await?;
+                tell(&mut to_helper, ToHelper::Watch(watch)).await?;
             }
             text = copied.recv() => {
                 let text = text.context("the clipboard helper stopped")?;
@@ -90,6 +98,13 @@ async fn serve(backend: &mut ClipboardBackend) -> Result<()> {
             }
         }
     }
+}
+
+/// Does not wait for a helper that hangs. The error makes the caller replace it.
+async fn tell(helper: &mut File, msg: ToHelper) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), write_msg(helper, &msg))
+        .await
+        .context("the clipboard helper does not respond")?
 }
 
 /// The helper process. Talks to the agent over its standard input and output.

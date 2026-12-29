@@ -10,6 +10,7 @@ cleandesk-proto.workspace = true
 tracing = "0.1.45"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.7", features = ["event"] }
 wl-clipboard-rs = "0.9.5"
 
 [target."cfg(windows)".dependencies]

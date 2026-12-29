@@ -222,7 +222,8 @@ async fn clipboard_goes_both_ways_only_while_shared() {
     let session = Session::open(address, ticket, wake());
     until("a frame", || session.frames() > 0).await;
 
-    // The simulated computer answers by copying the same text with "remote" in front.
+    // The simulated computer answers by copying the same text with "remote" and a number in front. The
+    // number shows that nothing arrived there while sharing was off.
     session.send_clipboard("too early".into());
     let frames = session.frames();
     until("more frames", || session.frames() > frames + 10).await;
@@ -236,7 +237,7 @@ async fn clipboard_goes_both_ways_only_while_shared() {
         copied.is_some()
     })
     .await;
-    assert!(copied == Some(format!("remote {long}")), "unexpected text");
+    assert!(copied == Some(format!("remote 1 {long}")), "unexpected text");
 
     session.share_clipboard(false);
     session.send_clipboard("private".into());
@@ -247,5 +248,5 @@ async fn clipboard_goes_both_ways_only_while_shared() {
     session.share_clipboard(true);
     session.send_clipboard("x".repeat(CLIPBOARD_LIMIT + 1));
     session.send_clipboard("end".into());
-    until("the last text", || session.take_copied() == Some("remote end".into())).await;
+    until("the last text", || session.take_copied() == Some("remote 2 end".into())).await;
 }

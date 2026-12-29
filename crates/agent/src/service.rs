@@ -10,6 +10,7 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -32,8 +33,8 @@ use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WT
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 
-use crate::config;
 use crate::desktop::native::{check, wide};
+use crate::{config, lock};
 
 const NAME: &str = "CleanDeskAgent";
 const NO_SESSION: u32 = u32::MAX;
@@ -382,6 +383,9 @@ impl Process {
 
     /// Starts a program as the signed-in user. Also returns its standard input and output.
     pub fn start_as_user(token: &Token, command: &str) -> io::Result<(Self, File, File)> {
+        // While a pipe can be inherited, any other program started here would get it as well.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = lock(&ONE_AT_A_TIME);
         let (their_input, our_output) = pipe()?;
         let (our_input, their_output) = pipe()?;
         // The program gets these two and nothing else: all other handles of ours are not inheritable.
@@ -391,7 +395,9 @@ impl Process {
             })?;
         }
         let pipes = (their_input.as_raw_handle(), their_output.as_raw_handle());
-        let process = unsafe { Self::start_with(token.0.0, command, Some(pipes))? };
+        let process = unsafe { Self::start_with(token.0.0, command, Some(pipes)) };
+        drop((their_input, their_output));
+        let process = process?;
         Ok((process, open(our_output), open(our_input)))
     }
 

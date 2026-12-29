@@ -136,7 +136,7 @@ async fn session(
                     desktop.clipboard.watch.send_replace(share);
                 }
                 Some(ViewerToAgent::Clipboard(text)) => {
-                    if text.len() <= CLIPBOARD_LIMIT {
+                    if text.len() <= CLIPBOARD_LIMIT && *desktop.clipboard.watch.borrow() {
                         // Only the newest matters, so there is no point in waiting for a busy clipboard.
                         let _ = desktop.clipboard.set.try_send(text);
                     }

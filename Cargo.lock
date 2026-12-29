@@ -839,6 +839,7 @@ dependencies = [
  "cleandesk-proto",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "rustix 1.1.7",
  "tracing",
  "windows-sys 0.101.0",
  "wl-clipboard-rs",

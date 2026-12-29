@@ -8,7 +8,7 @@ use tracing::warn;
 use crate::Wake;
 
 enum Request {
-    Read { for_new_session: bool },
+    Read { session: u64 },
     Write(String),
 }
 
@@ -17,7 +17,9 @@ enum Request {
 /// copied disappears with the program that copied it.
 pub struct LocalClipboard {
     requests: Sender<Request>,
-    new_text: Receiver<String>,
+    /// With the session that it was read for.
+    new_text: Receiver<(u64, String)>,
+    session: u64,
 }
 
 impl LocalClipboard {
@@ -29,32 +31,38 @@ impl LocalClipboard {
                 Ok(clipboard) => clipboard,
                 Err(e) => return warn!("the clipboard is not available: {e:#}"),
             };
+            let mut last_session = 0;
             for request in requests_rx {
                 match request {
                     Request::Write(text) => clipboard.write(text),
-                    Request::Read { for_new_session } => {
-                        if for_new_session {
+                    Request::Read { session } => {
+                        // Any text is new to a new session.
+                        if std::mem::replace(&mut last_session, session) != session {
                             clipboard.forget();
                         }
                         if let Some(text) = clipboard.read_new() {
-                            let _ = new_text_tx.send(text);
+                            let _ = new_text_tx.send((session, text));
                             wake();
                         }
                     }
                 }
             }
         });
-        Self { requests, new_text }
+        Self { requests, new_text, session: 0 }
     }
 
-    /// Looks for new text, which [`Self::take_new`] returns soon after. For a new session, any text is
-    /// new.
-    pub fn check(&self, for_new_session: bool) {
-        let _ = self.requests.send(Request::Read { for_new_session });
+    /// Call when a session starts to share. What was read for an earlier one is dropped.
+    pub fn new_session(&mut self) {
+        self.session += 1;
+    }
+
+    /// Looks for new text, which [`Self::take_new`] returns soon after.
+    pub fn check(&self) {
+        let _ = self.requests.send(Request::Read { session: self.session });
     }
 
     pub fn take_new(&self) -> Option<String> {
-        self.new_text.try_recv().ok()
+        self.new_text.try_iter().filter(|(session, _)| *session == self.session).last().map(|(_, text)| text)
     }
 
     pub fn write(&self, text: String) {

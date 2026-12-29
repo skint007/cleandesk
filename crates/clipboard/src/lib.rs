@@ -31,7 +31,7 @@ impl Clipboard {
             return None;
         }
         // Fails when there is something other than text.
-        let text = self.system.get_text().ok()?.replace("\r\n", "\n");
+        let text = self.text()?.replace("\r\n", "\n");
         // A program may have been in the middle of copying a password when we looked the first time, or
         // have copied something else since then.
         if is_secret() || change_count() != before {
@@ -48,12 +48,55 @@ impl Clipboard {
         Some(text)
     }
 
+    fn text(&mut self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return wayland::text();
+        }
+        self.system.get_text().ok()
+    }
+
     pub fn write(&mut self, text: String) {
         let native = if cfg!(windows) { text.replace('\n', "\r\n") } else { text.clone() };
         match self.system.set_text(native) {
             Ok(()) => self.last = Some(text),
             Err(e) => warn!("could not set the clipboard: {e}"),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod wayland {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    use cleandesk_proto::CLIPBOARD_LIMIT;
+    use rustix::event::{PollFd, PollFlags, poll};
+    use tracing::warn;
+    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// The program that owns the text writes it into a pipe. Does not wait for one that hangs.
+    pub fn text() -> Option<String> {
+        let (mut pipe, _) = get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text).ok()?;
+        let deadline = Instant::now() + TIMEOUT;
+        let mut bytes = Vec::new();
+        let mut part = [0; 64 * 1024];
+        // One byte more than allowed, for the caller to notice.
+        while bytes.len() <= CLIPBOARD_LIMIT {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ready = poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&left.try_into().ok()?)).ok()?;
+            if ready == 0 {
+                warn!("could not read the clipboard: the program did not answer");
+                return None;
+            }
+            match pipe.read(&mut part).ok()? {
+                0 => break,
+                count => bytes.extend_from_slice(&part[..count]),
+            }
+        }
+        String::from_utf8(bytes).ok()
     }
 }
 
@@ -75,7 +118,15 @@ fn is_secret() -> bool {
 #[cfg(windows)]
 fn is_secret() -> bool {
     use windows_sys::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
-    ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|name| {
+    // The last two say whether Windows may keep the text and send it to other devices. Bitwarden sets
+    // only those. In theory they can also say yes, but nobody needs to.
+    let marks = [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "Clipboard Viewer Ignore",
+        "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard",
+    ];
+    marks.iter().any(|name| {
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(name.as_ptr())) != 0 }
     })
@@ -121,6 +172,15 @@ mod tests {
         assert_eq!(clipboard.read_new().as_deref(), Some("one"));
         wl_copy(&["--sensitive", "password"]);
         assert_eq!(clipboard.read_new(), None);
+        // A program that hangs must not take the reader with it.
+        wl_copy(&["frozen"]);
+        let signal =
+            |name| assert!(Command::new("pkill").args([name, "-x", "wl-copy"]).status().unwrap().success());
+        signal("-STOP");
+        let started = std::time::Instant::now();
+        assert_eq!(clipboard.read_new(), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        signal("-CONT");
         clipboard.write("from elsewhere".into());
         assert_eq!(clipboard.read_new(), None);
     }
