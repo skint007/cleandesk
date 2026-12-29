@@ -132,15 +132,8 @@ fn with_free_name(
     name: &str,
     create: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<PathBuf> {
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
-        _ => (name, String::new()),
-    };
     for number in 0..10_000 {
-        let path = folder.join(match number {
-            0 => name.to_owned(),
-            _ => format!("{stem} ({number}){extension}"),
-        });
+        let path = folder.join(numbered(name, number, cfg!(windows)));
         match create(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -150,6 +143,26 @@ fn with_free_name(
         }
     }
     bail!("there are too many files called {name} in {}", folder.display())
+}
+
+/// The name with a number, unless that is 0. Shortened if this system does not allow names that long, which
+/// can also happen without a number: a name that Windows allows can be too long elsewhere.
+fn numbered(name: &str, number: usize, windows: bool) -> String {
+    const MAX_LENGTH: usize = 255;
+    let length = |text: &str| if windows { text.encode_utf16().count() } else { text.len() };
+    let (stem, extension) = match name.rsplit_once('.') {
+        // Otherwise it is just a dot in a sentence.
+        Some((stem, extension)) if !stem.is_empty() && extension.len() <= 16 => {
+            (stem, format!(".{extension}"))
+        }
+        _ => (name, String::new()),
+    };
+    let end = if number == 0 { extension } else { format!(" ({number}){extension}") };
+    let mut stem = stem.to_owned();
+    while length(&stem) + length(&end) > MAX_LENGTH {
+        stem.pop();
+    }
+    stem + &end
 }
 
 /// Turns a name from another computer into one that is valid here and stays inside its folder.
@@ -182,6 +195,21 @@ fn safe_name(name: &str, windows: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_names_are_shortened() {
+        assert_eq!(numbered("a.tar.gz", 0, false), "a.tar.gz");
+        assert_eq!(numbered("a.txt", 2, false), "a (2).txt");
+        assert_eq!(numbered(".profile", 1, false), ".profile (1)");
+        let long = format!("{}.txt", "x".repeat(251));
+        assert_eq!(numbered(&long, 0, false), long);
+        assert_eq!(numbered(&long, 1, false), format!("{} (1).txt", "x".repeat(247)));
+        // Three bytes each, but one unit on Windows.
+        let wide = "語".repeat(200);
+        assert_eq!(numbered(&wide, 0, true), wide);
+        assert_eq!(numbered(&wide, 0, false), "語".repeat(85));
+        assert_eq!(numbered(&format!("a.{long}"), 1, false).len(), 255);
+    }
 
     #[test]
     fn names_stay_inside_their_folder() {

@@ -65,6 +65,17 @@ async fn nothing_is_overwritten() {
 }
 
 #[tokio::test]
+async fn the_longest_names_can_be_copied_twice() {
+    let (from, to) = (dir(), dir());
+    let file = from.path().join("x".repeat(255));
+    fs::write(&file, "x").unwrap();
+    for count in 1..=2 {
+        transfer(vec![file.clone()], to.path()).await.unwrap();
+        assert_eq!(names(to.path()).len(), count);
+    }
+}
+
+#[tokio::test]
 async fn an_interrupted_file_is_removed() {
     let to = dir();
     let (mut here, mut there) = duplex(1000);

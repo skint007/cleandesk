@@ -122,22 +122,20 @@ pub mod helper {
             let _ = copy(&mut from_helper, output).await;
         };
         tokio::pin!(answers);
-        let requests = async {
-            tokio::select! {
-                _ = copy(input, &mut to_helper) => {}
-                _ = ended.changed() => {}
-            }
-            let _ = to_helper.shutdown().await;
-            // Closing its input tells the helper that this is over.
-            drop(to_helper);
-        };
         tokio::select! {
-            () = &mut answers => {}
-            () = requests => {
-                // Time to delete a file that is not complete.
-                let _ = tokio::time::timeout(Duration::from_secs(5), answers).await;
-            }
+            () = &mut answers => return Ok(()),
+            _ = copy(input, &mut to_helper) => {}
+            _ = ended.changed() => {}
         }
+        // Closing its input tells the helper that this is over, and it gets some time to delete a file that is
+        // not complete. Not more, because it may be stuck on a drive that does not respond. Then it does not
+        // read its input either, and even closing that would wait.
+        let finish = async {
+            let _ = to_helper.shutdown().await;
+            drop(to_helper);
+            answers.await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), finish).await;
         Ok(())
     }
 

@@ -208,8 +208,12 @@ impl Inner {
         let inner = self.clone();
         self.transfer(name, true, move |id| async move {
             let note = inner.send(id, items, folder.clone()).await;
-            // Show what arrived, if the user is still looking at that folder.
-            if inner.lock().listing.path == folder {
+            // Show what arrived, unless the user has gone to another folder or is about to.
+            let still_there = {
+                let state = inner.lock();
+                state.loading.is_none() && state.listing.path == folder
+            };
+            if still_there {
                 inner.open(Some(folder));
             }
             note
