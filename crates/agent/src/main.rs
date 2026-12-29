@@ -157,12 +157,11 @@ async fn run(cli: Cli) -> Result<()> {
             if path != Config::default_path()? {
                 bail!("setup does not work with --config, because the service would not use it");
             }
-            let new = server.zip(code);
-            if new.is_none() {
-                Config::load(&path)
-                    .context("this computer is not in a directory yet; add --server and --code")?;
-            }
             setup::check()?;
+            let new = server.zip(code);
+            if new.is_none() && !path.exists() {
+                bail!("this computer is not in a directory yet; add --server and --code");
+            }
             println!("If your desktop asks, let CleanDesk share the screen and control the computer.");
             // First, because the code works only once.
             setup::approve()?;
