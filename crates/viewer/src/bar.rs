@@ -1,5 +1,7 @@
 //! The bar that floats over the picture of a session. It hides until the pointer rests at the top edge.
 
+use std::fmt::Debug;
+use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -235,7 +237,7 @@ impl Bar {
             ctx.request_repaint_after(introduction);
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos());
-        Click::follow(ctx);
+        Clicks::follow(ctx);
         let window = ctx.content_rect();
         // Each row fits into the window for itself.
         let row = |middle: f32, size: Vec2, top: f32| {
@@ -279,7 +281,8 @@ impl Bar {
         } else {
             Fit::TwoRows
         };
-        let area = floating(ctx, "session bar", top, |ui| contents(ui, status, options, fit));
+        let area =
+            floating(ctx, "session bar", top, |ui| contents(ui, status, options, fit, window.width() - 16.0));
         self.size = area.response.rect.size();
         match fit {
             Fit::Full => self.full_width = self.size.x,
@@ -348,59 +351,72 @@ fn floating<R>(
         })
 }
 
-/// Clicks of the primary button, by where they really were. egui decides what was clicked by where the pointer is
-/// at the end of a frame. With a quick movement that can be a button of the bar, although the click was on the
-/// other computer's screen, or the other way around.
+/// Finds out which button of the bar was clicked. egui decides that by where the pointer is at the end of a
+/// frame. With a quick movement that can be a button of the bar, although the click was on the other computer's
+/// screen, or the other way around. This goes by the buttons that the user saw when it happened.
 #[derive(Clone, Default)]
-struct Click {
-    pressed: Option<Pos2>,
-    /// Where the button was pressed and let go, for each click in this frame.
-    complete: Vec<(Pos2, Pos2)>,
+struct Clicks {
+    /// The buttons that are visible, and those that will be with this frame.
+    visible: Vec<Button>,
+    next: Vec<Button>,
+    /// The one that is held down.
+    pressed: Option<egui::Id>,
+    /// Those that were clicked in this frame.
+    clicked: Vec<egui::Id>,
 }
 
-impl Click {
-    fn id() -> egui::Id {
-        egui::Id::unique("last click")
+#[derive(Clone)]
+struct Button {
+    /// Made from its name.
+    id: egui::Id,
+    layer: egui::LayerId,
+    area: Rect,
+}
+
+impl Clicks {
+    fn with<R>(ctx: &egui::Context, act: impl FnOnce(&mut Self) -> R) -> R {
+        ctx.data_mut(|data| act(data.get_temp_mut_or_default(egui::Id::unique("clicks of the bar"))))
     }
 
-    /// Has to be called once in each frame.
+    /// Has to be called once in each frame, before anything of the bar is shown or moved.
     fn follow(ctx: &egui::Context) {
-        let mut click: Self = ctx.data(|data| data.get_temp(Self::id())).unwrap_or_default();
-        click.complete.clear();
-        ctx.input(|i| i.events.iter().for_each(|event| click.add(event)));
-        ctx.data_mut(|data| data.insert_temp(Self::id(), click));
+        let events = ctx.input(|i| i.events.clone());
+        let mut clicks = Self::with(ctx, std::mem::take);
+        clicks.visible = std::mem::take(&mut clicks.next);
+        clicks.clicked.clear();
+        for event in &events {
+            clicks.add(event, |pos| ctx.layer_id_at(pos));
+        }
+        Self::with(ctx, |all| *all = clicks);
     }
 
-    fn add(&mut self, event: &egui::Event) {
+    fn add(&mut self, event: &egui::Event, front: impl Fn(Pos2) -> Option<egui::LayerId>) {
         match event {
-            egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed: true, ..
-            } => {
-                self.pressed = Some(*pos);
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                let is_there =
+                    |button: &&Button| button.area.contains(*pos) && front(*pos) == Some(button.layer);
+                let button = self.visible.iter().find(is_there).map(|button| button.id);
+                if *pressed {
+                    self.pressed = button;
+                } else if self.pressed.take().is_some_and(|pressed| Some(pressed) == button) {
+                    self.clicked.extend(button);
+                }
             }
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. } => {
-                self.complete.extend(self.pressed.take().map(|pressed| (pressed, *pos)));
-            }
+            // It can be let go somewhere else then, without us hearing of it.
+            egui::Event::WindowFocused(false) => self.pressed = None,
             _ => {}
         }
     }
 
-    fn is_in(&self, area: Rect) -> bool {
-        self.complete.iter().any(|(pressed, released)| area.contains(*pressed) && area.contains(*released))
+    /// Says where a button is now, and returns whether it was clicked. Each one needs its own name.
+    fn on(name: impl Hash + Debug, response: &Response) -> bool {
+        let id = egui::Id::unique(name);
+        let button = Button { id, layer: response.layer_id, area: response.rect };
+        Self::with(&response.ctx, |clicks| {
+            clicks.next.push(button);
+            clicks.clicked.contains(&id)
+        })
     }
-
-    /// Whether this was clicked in this frame.
-    fn on(ui: &Ui, response: &Response) -> bool {
-        let click: Self = ui.data(|data| data.get_temp(Self::id())).unwrap_or_default();
-        // An open list can be in front of it.
-        let in_front = |pos| ui.ctx().layer_id_at(pos) == Some(response.layer_id);
-        click.is_in(response.rect) && click.complete.iter().all(|(_, released)| in_front(*released))
-    }
-}
-
-fn clicked(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> bool {
-    let response = add(ui);
-    Click::on(ui, &response)
 }
 
 /// What to point and draw with.
@@ -428,7 +444,7 @@ fn shapes(ui: &mut Ui, pen: &mut Pen) {
         (Tool::Draw(Shape::Circle), icons::CIRCLE, "Circle"),
     ] {
         let look = if pen.tool == tool { Look::Chosen } else { Look::Plain };
-        if clicked(ui, |ui| button(ui, icon, look, tip)) {
+        if Clicks::on(tip, &button(ui, icon, look, tip)) {
             pen.tool = tool;
         }
     }
@@ -437,7 +453,7 @@ fn shapes(ui: &mut Ui, pen: &mut Pen) {
 /// And how, and what to do with what is there.
 fn colors(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
     for color in MarkColor::ALL {
-        if clicked(ui, |ui| color_button(ui, color, pen.color == color)) {
+        if Clicks::on(color.rgb(), &color_button(ui, color, pen.color == color)) {
             pen.color = color;
         }
     }
@@ -447,11 +463,11 @@ fn colors(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
     } else {
         (Look::Off, "Drawings stay until you clear them")
     };
-    if clicked(ui, |ui| button(ui, icons::FADE, look, tip)) {
+    if Clicks::on("fade", &button(ui, icons::FADE, look, tip)) {
         pen.fades = !pen.fades;
     }
-    let undo = clicked(ui, |ui| button(ui, icons::UNDO, Look::Plain, "Undo the last one"));
-    let clear = clicked(ui, |ui| button(ui, icons::CLEAR, Look::Plain, "Clear everything"));
+    let undo = Clicks::on("undo", &button(ui, icons::UNDO, Look::Plain, "Undo the last one"));
+    let clear = Clicks::on("clear", &button(ui, icons::CLEAR, Look::Plain, "Clear everything"));
     undo.then_some(Mark::Undo).or(clear.then_some(Mark::Clear)).map(Action::Mark)
 }
 
@@ -478,7 +494,7 @@ fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32) {
     painter.rect_filled(line, corners, color);
 }
 
-fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit) -> Option<Action> {
+fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit, room: f32) -> Option<Action> {
     if fit == Fit::Full {
         ui.add_space(8.0);
         ui.scope(|ui| {
@@ -497,7 +513,9 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit) -> Op
     if fit == Fit::TwoRows {
         let rows = ui.vertical(|ui| {
             let mode = ui.horizontal(|ui| mode_switch(ui, status.mode, true)).inner;
-            let action = ui.horizontal(|ui| buttons(ui, status, options)).inner;
+            // And more than one row for the rest, if it has to be.
+            ui.set_max_width(room);
+            let action = ui.horizontal_wrapped(|ui| buttons(ui, status, options)).inner;
             mode.map(Action::SetMode).or(action)
         });
         return rows.inner;
@@ -517,7 +535,7 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         {
             action = Some(Action::SelectScreen(screen));
         }
-        if clicked(ui, |ui| files_button(ui, status)) {
+        if Clicks::on("files", &files_button(ui, status)) {
             action = Some(Action::ToggleFiles);
         }
         toggles(ui, status.mode == Mode::Controlling, options);
@@ -525,7 +543,7 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
     }
     let tip = if options.pinned { "The bar stays open" } else { "Keep the bar open" };
     let look = if options.pinned { Look::On } else { Look::Dimmed };
-    if clicked(ui, |ui| button(ui, icons::PIN, look, tip)) {
+    if Clicks::on("pin", &button(ui, icons::PIN, look, tip)) {
         options.pinned = !options.pinned;
     }
     let (icon, tip) = if status.fullscreen {
@@ -533,10 +551,10 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
     } else {
         (icons::FULL_SCREEN, "Full screen")
     };
-    if clicked(ui, |ui| button(ui, icon, Look::Plain, tip)) {
+    if Clicks::on("full screen", &button(ui, icon, Look::Plain, tip)) {
         action = Some(Action::ToggleFullScreen);
     }
-    if clicked(ui, |ui| button(ui, icons::LEAVE, Look::Leave, "Disconnect")) {
+    if Clicks::on("leave", &button(ui, icons::LEAVE, Look::Leave, "Disconnect")) {
         action = Some(Action::Leave);
     }
     action
@@ -555,7 +573,7 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
     } else {
         "Clipboard: not shared".to_owned()
     };
-    if clicked(ui, |ui| button(ui, icons::CLIPBOARD, look(options.share_clipboard), &tip)) {
+    if Clicks::on("clipboard", &button(ui, icons::CLIPBOARD, look(options.share_clipboard), &tip)) {
         options.share_clipboard = !options.share_clipboard;
     }
     if !options.can_send_shortcuts {
@@ -574,7 +592,7 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
         let dot = keys.rect.right_top() + vec2(-8.0, 8.0);
         ui.painter().circle(dot, 4.0, PAUSED, Stroke::new(2.0, ON));
     }
-    if Click::on(ui, &keys) {
+    if Clicks::on("shortcuts", &keys) {
         options.send_shortcuts = !options.send_shortcuts;
     }
 }
@@ -605,13 +623,14 @@ fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {
     let font = egui::FontId::proportional(10.0);
     ui.painter().text(middle, Align2::CENTER_CENTER, screens.selected + 1, font, TEXT);
     let mut chosen = None;
-    let toggle = Click::on(ui, &button).then_some(egui::SetOpenCommand::Toggle);
+    let toggle = Clicks::on("screens", &button).then_some(egui::SetOpenCommand::Toggle);
     Popup::menu(&button).open_memory(toggle).gap(8.0).show(|ui| {
         for (index, screen) in screens.all.iter().enumerate() {
             let text = format!("Screen {} ({}x{})", index + 1, screen.width, screen.height);
             let entry = ui.selectable_label(index == screens.selected, text);
-            if Click::on(ui, &entry) && index != screens.selected {
-                chosen = Some(index);
+            if Clicks::on(("screen", index), &entry) {
+                chosen = (index != screens.selected).then_some(index);
+                ui.close();
             }
         }
     });
@@ -665,7 +684,7 @@ fn mode_button(ui: &mut Ui, mode: Mode, on: bool, compact: bool) -> bool {
         ui.painter().galley(at, label, Color32::WHITE);
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
-    let clicked = Click::on(ui, &response) && !on;
+    let clicked = Clicks::on(name, &response) && !on;
     response.on_hover_text(if on { tip_on } else { tip });
     clicked
 }
@@ -720,28 +739,53 @@ mod tests {
     const BAR: Rect = Rect { min: pos2(300.0, 0.0), max: pos2(700.0, 46.0) };
 
     #[test]
-    fn clicks_count_where_they_were() {
-        let button = Rect::from_min_size(pos2(100.0, 0.0), vec2(34.0, 34.0));
-        let (on, off) = (pos2(110.0, 10.0), pos2(140.0, 10.0));
+    fn clicks_count_for_the_visible_button() {
+        let layer = |name: &str| egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(name));
+        let button = |name: &str, left: f32| Button {
+            id: egui::Id::unique(name),
+            layer: layer("bar"),
+            area: Rect::from_min_size(pos2(left, 0.0), vec2(34.0, 34.0)),
+        };
+        let bar = [button("files", 100.0), button("leave", 140.0)];
+        let (files, leave, picture) = (pos2(110.0, 10.0), pos2(150.0, 10.0), pos2(110.0, 200.0));
         let event = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        for (pressed, released, counts) in [(on, on, true), (on, off, false), (off, on, false)] {
-            let mut click = Click::default();
-            click.add(&event(pressed, true));
-            assert!(!click.is_in(button));
-            click.add(&event(released, false));
-            // Where the pointer goes after that does not matter.
-            click.add(&egui::Event::PointerMoved(off));
-            assert_eq!(click.is_in(button), counts);
+        // What is visible at the press and at the release, and which click comes out of it.
+        let click = |at_press: &[Button], press, at_release: &[Button], release, name: Option<&str>| {
+            let mut clicks = Clicks { visible: at_press.to_vec(), ..Clicks::default() };
+            clicks.add(&event(press, true), |_| Some(layer("bar")));
+            assert!(clicks.clicked.is_empty());
+            clicks.visible = at_release.to_vec();
+            clicks.add(&event(release, false), |_| Some(layer("bar")));
+            // Where the pointer goes after that, or clicks elsewhere, do not matter.
+            clicks.add(&egui::Event::PointerMoved(picture), |_| None);
+            clicks.add(&event(picture, true), |_| None);
+            clicks.add(&event(picture, false), |_| None);
+            assert_eq!(clicks.clicked, name.map(egui::Id::unique).into_iter().collect::<Vec<_>>());
+        };
+        click(&bar, files, &bar, files, Some("files"));
+        click(&bar, files, &bar, leave, None);
+        click(&bar, files, &bar, picture, None);
+        click(&bar, picture, &bar, leave, None);
+        // The bar was not there yet.
+        click(&[], leave, &bar, leave, None);
+        // It has moved in the meantime.
+        click(&bar, files, &[button("leave", 100.0)], files, None);
+
+        // Something else is in front.
+        let mut clicks = Clicks { visible: bar.to_vec(), ..Clicks::default() };
+        for pressed in [true, false] {
+            clicks.add(&event(files, pressed), |_| Some(layer("list")));
         }
-        // Letting go of something else.
-        let mut click = Click::default();
-        click.add(&event(on, false));
-        assert!(!click.is_in(button));
+        // The window lost the focus while the button was held.
+        clicks.add(&event(leave, true), |_| Some(layer("bar")));
+        clicks.add(&egui::Event::WindowFocused(false), |_| None);
+        clicks.add(&event(leave, false), |_| Some(layer("bar")));
+        assert!(clicks.clicked.is_empty());
     }
 
     struct Test {
