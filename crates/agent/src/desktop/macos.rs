@@ -159,8 +159,10 @@ fn show_question(message: &str, cancelled: impl Fn() -> bool) -> Option<bool> {
         let mut error = 0;
         let question = CFUserNotification::new(None, ASK_SECONDS, 0, &mut error, Some(options.as_opaque()))?;
         let mut response = 0;
+        let asked = Instant::now();
         while question.receive_response(0.25, &mut response) != 0 {
-            if cancelled() {
+            // The question has a time limit of its own. This is in case its answer gets lost.
+            if cancelled() || asked.elapsed().as_secs_f64() > ASK_SECONDS + 2.0 {
                 question.cancel();
                 return Some(false);
             }
@@ -465,8 +467,10 @@ struct Injector {
     /// Keys rather than flags, because the left and right ones share a flag.
     held_modifiers: Vec<u16>,
     held_keys: Vec<u16>,
-    /// Whether the viewer has switched Caps Lock. A simulated press does not switch the real one.
-    caps_switched: bool,
+    /// Caps Lock on the Mac itself when the session started.
+    caps_before: bool,
+    /// Caps Lock as the viewer sees it. A simulated press does not switch the real one.
+    caps: bool,
     position: CGPoint,
     /// With the number of the press, in the order they were pressed. A drag belongs to the first.
     held_buttons: Vec<(MouseButton, i64)>,
@@ -485,10 +489,13 @@ struct Click {
 
 impl Injector {
     fn new() -> Self {
+        let state = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
+        let caps = state.contains(CGEventFlags::MaskAlphaShift);
         Self {
             held_modifiers: Vec::new(),
             held_keys: Vec::new(),
-            caps_switched: false,
+            caps_before: caps,
+            caps,
             position: CGPoint::ZERO,
             held_buttons: Vec::new(),
             last_click: None,
@@ -498,6 +505,7 @@ impl Injector {
     }
 
     fn inject(&mut self, event: InputEvent) {
+        let mut flags = CGEventFlags::empty();
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
         let source = source.as_deref();
         let event = match event {
@@ -565,11 +573,14 @@ impl Injector {
                 let repeat = pressed && self.held_keys.contains(&code);
                 set_held(&mut self.held_keys, code, pressed);
                 if code == keys::CAPS_LOCK {
-                    self.caps_switched ^= pressed && !repeat;
+                    self.caps ^= pressed && !repeat;
                     return;
                 }
                 let event = CGEvent::new_keyboard_event(source, key, pressed);
                 set_field(event.as_deref(), CGEventField::KeyboardEventAutorepeat, repeat.into());
+                if pressed {
+                    flags = own_flags(code);
+                }
                 event
             }
             InputEvent::ReleaseAll => return,
@@ -578,11 +589,9 @@ impl Injector {
             warn!("macOS did not create an input event");
             return;
         };
-        let mut other_flags = CGEvent::flags(Some(&event)) - ALL_MODIFIERS;
-        if self.caps_switched {
-            other_flags.toggle(CGEventFlags::MaskAlphaShift);
-        }
-        CGEvent::set_flags(Some(&event), other_flags | self.modifiers());
+        // Replaces the flags that macOS filled in. Those include leftovers of earlier events, such as
+        // the Fn flag of an arrow key, which would turn Command-A into something else.
+        CGEvent::set_flags(Some(&event), flags | self.modifiers());
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     }
 
@@ -593,6 +602,11 @@ impl Injector {
         }
         for (button, _) in self.held_buttons.clone() {
             self.inject(InputEvent::PointerButton { button, pressed: false });
+        }
+        if self.caps != self.caps_before {
+            // macOS remembers the flags of the last event. This release changes nothing else.
+            self.caps = self.caps_before;
+            self.inject(InputEvent::Key { code: keys::LEFT_META, pressed: false });
         }
     }
 
@@ -609,7 +623,8 @@ impl Injector {
     }
 
     fn modifiers(&self) -> CGEventFlags {
-        self.held_modifiers.iter().fold(CGEventFlags::empty(), |flags, code| flags | modifier(*code))
+        let caps = if self.caps { CGEventFlags::MaskAlphaShift } else { CGEventFlags::empty() };
+        self.held_modifiers.iter().fold(caps, |flags, code| flags | modifier(*code))
     }
 
     fn count_click(&mut self, button: MouseButton) {
@@ -645,10 +660,26 @@ fn number(button: Option<MouseButton>) -> CGMouseButton {
     })
 }
 
-const ALL_MODIFIERS: CGEventFlags = CGEventFlags::MaskShift
-    .union(CGEventFlags::MaskControl)
-    .union(CGEventFlags::MaskAlternate)
-    .union(CGEventFlags::MaskCommand);
+/// Flags that belong to the key itself, as on an Apple keyboard. Only for the press: macOS would keep
+/// those of a release for later events.
+fn own_flags(code: u16) -> CGEventFlags {
+    match code {
+        keys::UP | keys::DOWN | keys::LEFT | keys::RIGHT => {
+            CGEventFlags::MaskSecondaryFn | CGEventFlags::MaskNumericPad
+        }
+        keys::HOME | keys::END | keys::PAGE_UP | keys::PAGE_DOWN | keys::INSERT | keys::DELETE => {
+            CGEventFlags::MaskSecondaryFn
+        }
+        keys::F1..=keys::F10 | keys::F11 | keys::F12 | keys::F13..=keys::F20 => CGEventFlags::MaskSecondaryFn,
+        keys::KP_7..=keys::KP_DOT
+        | keys::KP_ASTERISK
+        | keys::KP_SLASH
+        | keys::KP_ENTER
+        | keys::KP_EQUAL
+        | keys::KP_COMMA => CGEventFlags::MaskNumericPad,
+        _ => CGEventFlags::empty(),
+    }
+}
 
 fn modifier(code: u16) -> CGEventFlags {
     match code {
@@ -729,9 +760,9 @@ mod tests {
         set_held(&mut injector.held_modifiers, keys::LEFT_SHIFT, true);
         set_held(&mut injector.held_modifiers, keys::RIGHT_SHIFT, true);
         set_held(&mut injector.held_modifiers, keys::LEFT_SHIFT, false);
-        assert_eq!(injector.modifiers(), CGEventFlags::MaskShift);
+        assert_eq!(injector.modifiers() - CGEventFlags::MaskAlphaShift, CGEventFlags::MaskShift);
         set_held(&mut injector.held_modifiers, keys::RIGHT_SHIFT, false);
-        assert!(injector.modifiers().is_empty());
+        assert!((injector.modifiers() - CGEventFlags::MaskAlphaShift).is_empty());
     }
 
     #[test]
