@@ -194,8 +194,9 @@ pub(crate) struct Bar {
     tools: Vec2,
     /// How wide the tools are in one row.
     full_tools: f32,
-    /// How wide it is with everything in it.
+    /// How wide it is with everything in it, and without the words.
     full_width: f32,
+    compact_width: f32,
     middle: f32,
     /// Open at least until then.
     introduced: Instant,
@@ -209,6 +210,7 @@ impl Bar {
             tools: Vec2::ZERO,
             full_tools: 0.0,
             full_width: 0.0,
+            compact_width: 0.0,
             middle: 0.0,
             introduced: Instant::now(),
         }
@@ -270,12 +272,19 @@ impl Bar {
         }
         let hidden = (1.0 - shown) * (self.size.y + self.tools.y + 8.0);
         let top = row(self.middle, self.size, picture.top() - hidden).center_top();
-        // Without the words, if there is no room for them.
-        let compact = self.full_width > window.width();
-        let area = floating(ctx, "session bar", top, |ui| contents(ui, status, options, compact));
+        let fit = if self.full_width <= window.width() {
+            Fit::Full
+        } else if self.compact_width <= window.width() {
+            Fit::Compact
+        } else {
+            Fit::TwoRows
+        };
+        let area = floating(ctx, "session bar", top, |ui| contents(ui, status, options, fit));
         self.size = area.response.rect.size();
-        if !compact {
-            self.full_width = self.size.x;
+        match fit {
+            Fit::Full => self.full_width = self.size.x,
+            Fit::Compact => self.compact_width = self.size.x,
+            Fit::TwoRows => {}
         }
         let mut action = area.inner;
         if status.active && status.mode == Mode::Pointing {
@@ -292,6 +301,16 @@ impl Bar {
         }
         action
     }
+}
+
+/// How the bar fits into the window.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    Full,
+    /// Without the words.
+    Compact,
+    /// Also with the modes in a row of their own.
+    TwoRows,
 }
 
 /// A row of buttons in front of everything, below `top` and centered on it.
@@ -329,13 +348,14 @@ fn floating<R>(
         })
 }
 
-/// Where the primary button was last pressed and let go. egui decides what was clicked by where the pointer is at
-/// the end of a frame. With a quick movement that can be a button of the bar, although the click was on the
-/// other computer's screen.
-#[derive(Clone, Copy, Default)]
+/// Clicks of the primary button, by where they really were. egui decides what was clicked by where the pointer is
+/// at the end of a frame. With a quick movement that can be a button of the bar, although the click was on the
+/// other computer's screen, or the other way around.
+#[derive(Clone, Default)]
 struct Click {
     pressed: Option<Pos2>,
-    released: Option<Pos2>,
+    /// Where the button was pressed and let go, for each click in this frame.
+    complete: Vec<(Pos2, Pos2)>,
 }
 
 impl Click {
@@ -346,25 +366,35 @@ impl Click {
     /// Has to be called once in each frame.
     fn follow(ctx: &egui::Context) {
         let mut click: Self = ctx.data(|data| data.get_temp(Self::id())).unwrap_or_default();
-        ctx.input(|i| {
-            for event in &i.events {
-                if let egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed, ..
-                } = event
-                {
-                    *(if *pressed { &mut click.pressed } else { &mut click.released }) = Some(*pos);
-                }
-            }
-        });
+        click.complete.clear();
+        ctx.input(|i| i.events.iter().for_each(|event| click.add(event)));
         ctx.data_mut(|data| data.insert_temp(Self::id(), click));
     }
 
-    /// Whether this was clicked, and the click really was on it.
+    fn add(&mut self, event: &egui::Event) {
+        match event {
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: true, ..
+            } => {
+                self.pressed = Some(*pos);
+            }
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. } => {
+                self.complete.extend(self.pressed.take().map(|pressed| (pressed, *pos)));
+            }
+            _ => {}
+        }
+    }
+
+    fn is_in(&self, area: Rect) -> bool {
+        self.complete.iter().any(|(pressed, released)| area.contains(*pressed) && area.contains(*released))
+    }
+
+    /// Whether this was clicked in this frame.
     fn on(ui: &Ui, response: &Response) -> bool {
         let click: Self = ui.data(|data| data.get_temp(Self::id())).unwrap_or_default();
-        // Not a little next to it, as egui does: that can be the other computer's screen.
-        let inside = |pos: Option<Pos2>| pos.is_some_and(|pos| response.rect.contains(pos));
-        response.clicked() && inside(click.pressed) && inside(click.released)
+        // An open list can be in front of it.
+        let in_front = |pos| ui.ctx().layer_id_at(pos) == Some(response.layer_id);
+        click.is_in(response.rect) && click.complete.iter().all(|(_, released)| in_front(*released))
     }
 }
 
@@ -448,9 +478,8 @@ fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32) {
     painter.rect_filled(line, corners, color);
 }
 
-fn contents(ui: &mut Ui, status: &Status, options: &mut Options, compact: bool) -> Option<Action> {
-    let mut action = None;
-    if !compact {
+fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit) -> Option<Action> {
+    if fit == Fit::Full {
         ui.add_space(8.0);
         ui.scope(|ui| {
             ui.set_max_width(170.0);
@@ -462,11 +491,27 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options, compact: bool) 
         });
         ui.add_space(8.0);
     }
+    if !status.active {
+        return buttons(ui, status, options);
+    }
+    if fit == Fit::TwoRows {
+        let rows = ui.vertical(|ui| {
+            let mode = ui.horizontal(|ui| mode_switch(ui, status.mode, true)).inner;
+            let action = ui.horizontal(|ui| buttons(ui, status, options)).inner;
+            mode.map(Action::SetMode).or(action)
+        });
+        return rows.inner;
+    }
+    let mode = mode_switch(ui, status.mode, fit == Fit::Compact);
+    separator(ui);
+    let action = buttons(ui, status, options);
+    mode.map(Action::SetMode).or(action)
+}
+
+/// Everything but the name and the modes.
+fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action> {
+    let mut action = None;
     if status.active {
-        if let Some(mode) = mode_switch(ui, status.mode, compact) {
-            action = Some(Action::SetMode(mode));
-        }
-        separator(ui);
         if status.screens.all.len() > 1
             && let Some(screen) = screen_list(ui, status.screens)
         {
@@ -673,6 +718,31 @@ mod tests {
     use super::*;
 
     const BAR: Rect = Rect { min: pos2(300.0, 0.0), max: pos2(700.0, 46.0) };
+
+    #[test]
+    fn clicks_count_where_they_were() {
+        let button = Rect::from_min_size(pos2(100.0, 0.0), vec2(34.0, 34.0));
+        let (on, off) = (pos2(110.0, 10.0), pos2(140.0, 10.0));
+        let event = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (pressed, released, counts) in [(on, on, true), (on, off, false), (off, on, false)] {
+            let mut click = Click::default();
+            click.add(&event(pressed, true));
+            assert!(!click.is_in(button));
+            click.add(&event(released, false));
+            // Where the pointer goes after that does not matter.
+            click.add(&egui::Event::PointerMoved(off));
+            assert_eq!(click.is_in(button), counts);
+        }
+        // Letting go of something else.
+        let mut click = Click::default();
+        click.add(&event(on, false));
+        assert!(!click.is_in(button));
+    }
 
     struct Test {
         visibility: Visibility,
