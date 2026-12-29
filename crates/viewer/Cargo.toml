@@ -21,3 +21,8 @@ winit = "0.30.13"
 [dev-dependencies]
 cleandesk-agent = { path = "../agent" }
 cleandesk-server = { path = "../server" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }

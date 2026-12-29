@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleandesk_proto::{Access, Device, InputEvent, MouseButton, Secret, ServerToViewer, ViewerToServer};
 use eframe::egui::{
@@ -14,7 +14,10 @@ use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
 use crate::keyboard::Grab;
 use crate::session::{Phase, Session};
+use crate::shortcuts::Shortcuts;
 use crate::{Settings, Wake};
+
+const FULL_SCREEN_INTRODUCTION: Duration = Duration::from_secs(4);
 
 pub struct App {
     wake: Wake,
@@ -35,6 +38,8 @@ pub struct App {
     dialog: Option<Dialog>,
     remote: Option<Remote>,
     clipboard: LocalClipboard,
+    /// `None` once the window is closing.
+    shortcuts: Option<Shortcuts>,
 }
 
 enum Link {
@@ -54,12 +59,21 @@ enum Dialog {
     Remove(Device),
 }
 
+/// What the session's bar shows and changes.
+struct Options {
+    share_clipboard: bool,
+    send_shortcuts: bool,
+    can_send_shortcuts: bool,
+    shortcuts_released: bool,
+}
+
 struct Remote {
     name: String,
     session: Session,
     texture: Option<TextureHandle>,
     last_pointer: Option<(u16, u16)>,
     fullscreen: bool,
+    fullscreen_since: Instant,
     show_bar: bool,
     fps: Fps,
     /// What the computer was last told about sharing the clipboard.
@@ -83,7 +97,9 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load(&settings_path);
         let wake: Wake = Arc::new(move || ctx.request_repaint());
+        grab.on_release(wake.clone());
         let mut app = Self {
+            shortcuts: Some(Shortcuts::new(cc)),
             clipboard: LocalClipboard::start(wake.clone()),
             wake,
             grab,
@@ -184,7 +200,8 @@ impl App {
                 if submit && let Some(token) = token {
                     let share_clipboard = self.settings.as_ref().is_none_or(|s| s.share_clipboard);
                     let server = self.form.server.trim().to_owned();
-                    let settings = Settings { server, token, share_clipboard };
+                    let send_shortcuts = self.settings.as_ref().is_none_or(|s| s.send_shortcuts);
+                    let settings = Settings { server, token, share_clipboard, send_shortcuts };
                     self.notice = settings
                         .save(&self.settings_path)
                         .err()
@@ -380,8 +397,15 @@ impl App {
         }
     }
 
+    fn capture_shortcuts(&mut self, on: bool) {
+        if let Some(shortcuts) = &mut self.shortcuts {
+            shortcuts.capture(on);
+        }
+    }
+
     fn leave_session(&mut self, ctx: &egui::Context) {
         self.grab.set(None);
+        self.capture_shortcuts(false);
         if self.remote.take().is_some_and(|remote| remote.fullscreen) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -396,21 +420,33 @@ impl eframe::App for App {
             let phase = remote.session.phase();
             // Dialog keys must keep working until there is something to control.
             self.grab.set((phase == Phase::Active).then(|| remote.session.input().clone()));
-            let mut share = self.settings.as_ref().is_some_and(|s| s.share_clipboard);
-            let leave = remote.show(ui, &phase, &mut share);
+            let saved = self.settings.as_ref();
+            let mut options = Options {
+                share_clipboard: saved.is_some_and(|s| s.share_clipboard),
+                send_shortcuts: saved.is_some_and(|s| s.send_shortcuts),
+                can_send_shortcuts: self.shortcuts.as_ref().is_some_and(Shortcuts::supported),
+                shortcuts_released: self.grab.released(),
+            };
+            let leave = remote.show(ui, &phase, &mut options);
             if phase == Phase::Active {
-                remote.sync_clipboard(&ctx, &mut self.clipboard, share);
+                remote.sync_clipboard(&ctx, &mut self.clipboard, options.share_clipboard);
             }
+            self.capture_shortcuts(
+                phase == Phase::Active && options.send_shortcuts && !options.shortcuts_released,
+            );
             if let Some(settings) = &mut self.settings
-                && settings.share_clipboard != share
+                && (settings.share_clipboard, settings.send_shortcuts)
+                    != (options.share_clipboard, options.send_shortcuts)
             {
-                settings.share_clipboard = share;
+                settings.share_clipboard = options.share_clipboard;
+                settings.send_shortcuts = options.send_shortcuts;
                 if let Err(e) = settings.save(&self.settings_path) {
                     tracing::warn!("settings were not saved: {e:#}");
                 }
             }
             if let Phase::Ended(reason) = phase {
-                self.notice = Some(format!("Disconnected from {}: {reason}", remote.name));
+                let name = self.remote.as_ref().map(|remote| remote.name.as_str()).unwrap_or_default();
+                self.notice = Some(format!("Disconnected from {name}: {reason}"));
                 self.leave_session(&ctx);
             } else if leave {
                 self.leave_session(&ctx);
@@ -422,7 +458,12 @@ impl eframe::App for App {
             .show(ui, |ui| if self.editing { self.show_settings(ui) } else { self.show_directory(ui) });
         self.show_dialog(&ctx);
         // Keeps "last seen" current.
-        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        ctx.request_repaint_after(Duration::from_secs(30));
+    }
+
+    fn on_exit(&mut self) {
+        // It uses the window's connection to the desktop, which is about to close.
+        self.shortcuts = None;
     }
 }
 
@@ -435,6 +476,7 @@ impl Remote {
             texture: None,
             last_pointer: None,
             fullscreen: false,
+            fullscreen_since: Instant::now(),
             show_bar: true,
             fps,
             sharing: None,
@@ -443,7 +485,7 @@ impl Remote {
     }
 
     /// Returns whether the user wants to disconnect.
-    fn show(&mut self, ui: &mut Ui, phase: &Phase, share_clipboard: &mut bool) -> bool {
+    fn show(&mut self, ui: &mut Ui, phase: &Phase, options: &mut Options) -> bool {
         let ctx = ui.ctx().clone();
         if let Some(picture) = self.session.take_picture() {
             let image = egui::ColorImage::from_rgba_premultiplied(picture.size, &picture.rgba);
@@ -458,19 +500,35 @@ impl Remote {
         if self.bar_visible(&ctx) {
             egui::Panel::top("session").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.name).strong());
-                    if *phase == Phase::Active {
-                        ui.weak(format!("{} fps", self.fps.value));
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         leave = ui.button("Disconnect").clicked();
                         let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
                         if ui.button(label).clicked() {
                             self.fullscreen = !self.fullscreen;
+                            self.fullscreen_since = Instant::now();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                         }
-                        ui.checkbox(share_clipboard, "Share clipboard")
+                        ui.checkbox(&mut options.share_clipboard, "Share clipboard")
                             .on_hover_text("Text copied on one computer can be pasted on the other");
+                        if options.can_send_shortcuts {
+                            // The way back has to be readable in a narrow window too.
+                            let label = if options.send_shortcuts && options.shortcuts_released {
+                                "Shortcuts paused (Right Ctrl)"
+                            } else {
+                                "Send shortcuts (Right Ctrl)"
+                            };
+                            ui.checkbox(&mut options.send_shortcuts, label).on_hover_text(
+                                "Alt+Tab and the like work on the other computer. \
+                                 Tap Right Ctrl to pause this and use them here.",
+                            );
+                        }
+                        // Whatever room is left.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&self.name).strong()).truncate());
+                            if *phase == Phase::Active && ui.available_width() > 60.0 {
+                                ui.weak(format!("{} fps", self.fps.value));
+                            }
+                        });
                     });
                 });
             });
@@ -525,7 +583,13 @@ impl Remote {
     /// In full screen the bar appears when the pointer touches the top edge.
     fn bar_visible(&mut self, ctx: &egui::Context) -> bool {
         let y = ctx.input(|i| i.pointer.latest_pos()).map_or(f32::MAX, |pos| pos.y);
-        self.show_bar = !self.fullscreen || y <= if self.show_bar { 48.0 } else { 2.0 };
+        // Also for a moment at first, so that the user knows it is there and how to get out.
+        let introduction = FULL_SCREEN_INTRODUCTION.saturating_sub(self.fullscreen_since.elapsed());
+        if self.fullscreen && !introduction.is_zero() {
+            ctx.request_repaint_after(introduction);
+        }
+        self.show_bar =
+            !self.fullscreen || !introduction.is_zero() || y <= if self.show_bar { 48.0 } else { 2.0 };
         self.show_bar
     }
 

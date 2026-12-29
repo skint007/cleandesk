@@ -6,6 +6,7 @@ pub mod directory;
 pub mod keyboard;
 pub mod session;
 mod settings;
+mod shortcuts;
 
 use std::sync::Arc;
 

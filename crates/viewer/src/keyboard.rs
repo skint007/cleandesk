@@ -4,7 +4,9 @@
 //! keyboard we take key events from winit before egui sees them.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cleandesk_proto::{InputEvent, keys};
 use eframe::{EframeWinitApplication, UserEvent};
@@ -15,9 +17,18 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::WindowId;
 
+use crate::Wake;
+
 /// Where key presses go. While empty, they go to the app's own interface.
 #[derive(Clone, Default)]
-pub struct Grab(Arc<Mutex<Option<UnboundedSender<InputEvent>>>>);
+pub struct Grab(Arc<Mutex<Option<UnboundedSender<InputEvent>>>>, Arc<Released>);
+
+/// Whether the user has given shortcuts back to this computer for now, by tapping Right Ctrl.
+#[derive(Default)]
+struct Released {
+    now: AtomicBool,
+    wake: OnceLock<Wake>,
+}
 
 impl Grab {
     pub fn set(&self, target: Option<UnboundedSender<InputEvent>>) {
@@ -26,8 +37,27 @@ impl Grab {
             && let Some(previous) = &*current
         {
             let _ = previous.send(InputEvent::ReleaseAll);
+            // The next session starts afresh.
+            self.1.now.store(false, Ordering::Relaxed);
         }
         *current = target;
+    }
+
+    /// `wake` is called when [`Self::released`] changes.
+    pub fn on_release(&self, wake: Wake) {
+        let _ = self.1.wake.set(wake);
+    }
+
+    pub fn released(&self) -> bool {
+        self.1.now.load(Ordering::Relaxed)
+    }
+
+    fn set_released(&self, released: bool) {
+        if self.1.now.swap(released, Ordering::Relaxed) != released
+            && let Some(wake) = self.1.wake.get()
+        {
+            wake();
+        }
     }
 
     fn is_active(&self) -> bool {
@@ -45,11 +75,37 @@ pub struct WithKeyboard<'a> {
     pub app: EframeWinitApplication<'a>,
     pub grab: Grab,
     keys: Keys,
+    tap: Tap,
 }
 
 impl<'a> WithKeyboard<'a> {
     pub fn new(app: EframeWinitApplication<'a>, grab: Grab) -> Self {
-        Self { app, grab, keys: Keys::default() }
+        Self { app, grab, keys: Keys::default(), tap: Tap::default() }
+    }
+}
+
+/// Recognises a tap on Right Ctrl: pressed and released quickly, with nothing else in between.
+#[derive(Default)]
+struct Tap(Option<Instant>);
+
+impl Tap {
+    const LONGEST: Duration = Duration::from_millis(400);
+
+    fn is_complete(&mut self, code: u16, pressed: bool, repeat: bool) -> bool {
+        let started = self.0.take();
+        if code != keys::RIGHT_CTRL || repeat {
+            return false;
+        }
+        if pressed {
+            self.0 = Some(Instant::now());
+            return false;
+        }
+        started.is_some_and(|started| started.elapsed() < Self::LONGEST)
+    }
+
+    /// Right Ctrl is being used together with the mouse.
+    fn cancel(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -98,12 +154,22 @@ impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
                     self.grab.send(InputEvent::Key { code, pressed });
                 }
                 if grabbed {
+                    if let Some(code) = code
+                        && !is_synthetic
+                        && self.tap.is_complete(code, pressed, key.repeat)
+                    {
+                        self.grab.set_released(!self.grab.released());
+                    }
                     return;
                 }
             }
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => self.tap.cancel(),
             WindowEvent::Focused(false) => {
                 self.keys = Keys::default();
+                self.tap = Tap::default();
                 self.grab.send(InputEvent::ReleaseAll);
+                // The user has got where they wanted. Coming back means working there again.
+                self.grab.set_released(false);
             }
             _ => {}
         }
@@ -187,6 +253,26 @@ fn evdev(code: KeyCode) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_tap_on_right_ctrl_counts() {
+        let mut tap = Tap::default();
+        let mut run = |events: &[(u16, bool, bool)]| {
+            events.iter().filter(|(code, pressed, repeat)| tap.is_complete(*code, *pressed, *repeat)).count()
+        };
+        let (ctrl, c) = (keys::RIGHT_CTRL, keys::C);
+        assert_eq!(run(&[(ctrl, true, false), (ctrl, false, false)]), 1);
+        assert_eq!(run(&[(ctrl, true, false), (c, true, false), (c, false, false), (ctrl, false, false)]), 0);
+        assert_eq!(run(&[(ctrl, true, false), (ctrl, true, true), (ctrl, false, false)]), 0);
+        assert_eq!(run(&[(keys::LEFT_CTRL, true, false), (keys::LEFT_CTRL, false, false)]), 0);
+
+        tap.is_complete(ctrl, true, false);
+        tap.cancel();
+        assert!(!tap.is_complete(ctrl, false, false));
+        tap.is_complete(ctrl, true, false);
+        std::thread::sleep(Tap::LONGEST);
+        assert!(!tap.is_complete(ctrl, false, false));
+    }
 
     #[test]
     fn only_repeats_what_was_pressed_here() {
