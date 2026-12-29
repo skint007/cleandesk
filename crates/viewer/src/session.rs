@@ -27,6 +27,8 @@ pub enum Phase {
 }
 
 pub struct Picture {
+    /// Which of the screens it shows.
+    pub screen: usize,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
 }
@@ -189,8 +191,8 @@ async fn run(
         loop {
             let phase = match read_live(&mut reader, VIDEO_LIMIT).await? {
                 AgentToViewer::Ping => continue,
-                AgentToViewer::Frame(data) => {
-                    video_tx.send(data).await.context("the video decoder stopped")?;
+                AgentToViewer::Frame { screen, data } => {
+                    video_tx.send((screen as usize, data)).await.context("the video decoder stopped")?;
                     continue;
                 }
                 AgentToViewer::Clipboard(text) => {
@@ -243,13 +245,13 @@ async fn run(
 
 /// Runs until the connection closes.
 fn decode(
-    mut video: mpsc::Receiver<Vec<u8>>,
+    mut video: mpsc::Receiver<(usize, Vec<u8>)>,
     tx: &mpsc::Sender<ViewerToAgent>,
     shared: &Mutex<Shared>,
     wake: &Wake,
 ) -> Result<()> {
     let mut decoder = Decoder::new()?;
-    while let Some(data) = video.blocking_recv() {
+    while let Some((screen, data)) = video.blocking_recv() {
         if let Some(yuv) = decoder.decode(&data)? {
             let (width, height) = yuv.dimensions();
             if width.max(height) > MAX_SIDE {
@@ -258,7 +260,7 @@ fn decode(
             let mut rgba = vec![0; width * height * 4];
             yuv.write_rgba8(&mut rgba);
             let mut shared = lock(shared);
-            shared.picture = Some(Picture { size: [width, height], rgba });
+            shared.picture = Some(Picture { screen, size: [width, height], rgba });
             shared.frames += 1;
         }
         let _ = tx.blocking_send(ViewerToAgent::Ack);

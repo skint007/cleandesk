@@ -153,8 +153,12 @@ pub enum AgentToViewer {
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
     Started,
-    /// One H.264 access unit. Its resolution is in the bitstream and can change at any time.
-    Frame(Vec<u8>),
+    /// One H.264 access unit, and which of the screens it shows. Its resolution is in the bitstream and
+    /// can change at any time.
+    Frame {
+        screen: u32,
+        data: Vec<u8>,
+    },
     /// Text that was copied on the computer.
     Clipboard(String),
     /// Sent at the start and after every change.

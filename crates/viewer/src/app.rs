@@ -78,6 +78,9 @@ struct Remote {
     view_only: bool,
     /// When the user last clicked or pressed a key while only viewing.
     refused: Option<Instant>,
+    /// The screen that the user just chose, and when. Until it is visible, clicks do not count: they
+    /// would be meant for the old picture, but land on the new screen.
+    awaited_screen: Option<(usize, Instant)>,
     last_pointer: Option<(u16, u16)>,
     /// Buttons that are down because of a press on the picture.
     held_buttons: Vec<egui::PointerButton>,
@@ -491,6 +494,7 @@ impl Remote {
             texture: None,
             view_only: true,
             refused: None,
+            awaited_screen: None,
             last_pointer: None,
             held_buttons: Vec::new(),
             fullscreen: false,
@@ -506,6 +510,7 @@ impl Remote {
     fn show(&mut self, ui: &mut Ui, phase: &Phase, options: &mut Options) -> bool {
         let ctx = ui.ctx().clone();
         if let Some(picture) = self.session.take_picture() {
+            self.awaited_screen = self.awaited_screen.filter(|(screen, _)| *screen != picture.screen);
             let image = egui::ColorImage::from_rgba_premultiplied(picture.size, &picture.rgba);
             match &mut self.texture {
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
@@ -570,7 +575,7 @@ impl Remote {
                     let picture =
                         ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
                     // Not if a list of the bar is open on top of it.
-                    let free = picture.contains_pointer();
+                    let free = picture.contains_pointer() && !self.is_switching_screen();
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);
@@ -603,6 +608,11 @@ impl Remote {
         leave
     }
 
+    /// Gives up waiting after a while, in case that screen cannot be shown.
+    fn is_switching_screen(&self) -> bool {
+        self.awaited_screen.is_some_and(|(_, since)| since.elapsed() < Duration::from_secs(3))
+    }
+
     fn show_screen_picker(&mut self, ui: &mut Ui, phase: &Phase) {
         let screens = self.session.screens();
         if screens.all.len() < 2 || *phase != Phase::Active {
@@ -618,6 +628,7 @@ impl Remote {
         });
         if selected != screens.selected {
             self.session.select_screen(selected);
+            self.awaited_screen = Some((selected, Instant::now()));
             // Where it was on the old screen says nothing about the new one.
             self.last_pointer = None;
         }
@@ -652,8 +663,10 @@ impl Remote {
         if self.fullscreen && !introduction.is_zero() {
             ctx.request_repaint_after(introduction);
         }
-        self.show_bar =
-            !self.fullscreen || !introduction.is_zero() || y <= if self.show_bar { 48.0 } else { 2.0 };
+        self.show_bar = !self.fullscreen
+            || egui::Popup::is_any_open(ctx)
+            || !introduction.is_zero()
+            || y <= if self.show_bar { 48.0 } else { 2.0 };
         self.show_bar
     }
 

@@ -243,7 +243,8 @@ fn capture(frames: &watch::Sender<Option<Arc<Frame>>>, screens: &ScreensBackend)
                 .map(|(width, height)| Screen { width: width as u32, height: height as u32 })
                 .collect(),
         );
-        let Some(area) = screens.pick(&areas).copied() else {
+        let index = screens.index(areas.len());
+        let Some(area) = areas.get(index).copied() else {
             std::thread::sleep(FRAME_TIME);
             continue;
         };
@@ -259,13 +260,16 @@ fn capture(frames: &watch::Sender<Option<Arc<Frame>>>, screens: &ScreensBackend)
                 screen.insert(opened)
             }),
         }
-        .and_then(ScreenCopy::grab);
+        .and_then(|screen| screen.grab(index));
         match result {
             Ok(frame) => {
                 failing = false;
-                let unchanged = frames.borrow().as_ref().is_some_and(|last| last.bgra == frame.bgra);
+                let unchanged = frames
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|last| last.screen == frame.screen && last.bgra == frame.bgra);
                 if !unchanged {
-                    frames.send_replace(Some(Arc::new(frame)));
+                    screens.publish(frames, frame);
                 }
             }
             Err(e) => {
@@ -323,7 +327,7 @@ impl ScreenCopy {
         }
     }
 
-    fn grab(&mut self) -> io::Result<Frame> {
+    fn grab(&mut self, index: usize) -> io::Result<Frame> {
         let (width, height) = size_of_area(&self.area);
         let pixels = unsafe {
             check(BitBlt(
@@ -341,7 +345,7 @@ impl ScreenCopy {
             // SAFETY: the bitmap is this large and lives as long as `self`; 32-bit rows have no padding.
             std::slice::from_raw_parts(self.pixels.cast::<u8>(), width as usize * height as usize * 4)
         };
-        Frame::from_rows(pixels, width as usize, height as usize, width as usize * 4)
+        Frame::from_rows(index, pixels, width as usize, height as usize, width as usize * 4)
             .ok_or_else(|| io::Error::other("the screen has no size"))
     }
 }

@@ -261,12 +261,12 @@ type FrameSender = watch::Sender<Option<Arc<Frame>>>;
 
 /// Publishes the screen until nobody is watching. Starts over when macOS ends the stream, which it
 /// does when displays change, but gives up if that keeps failing. Reports how the first start went.
-fn capture(frames: &FrameSender, mut screens: ScreensBackend, started: oneshot::Sender<Result<()>>) {
+fn capture(frames: &FrameSender, screens: ScreensBackend, started: oneshot::Sender<Result<()>>) {
     let mut started = Some(started);
     let mut failing_since = Instant::now();
     while !frames.is_closed() {
         let mut worked = false;
-        let result = stream(frames, &mut screens, || {
+        let result = stream(frames, &screens, || {
             worked = true;
             if let Some(started) = started.take() {
                 let _ = started.send(Ok(()));
@@ -305,13 +305,13 @@ enum End {
 }
 
 /// Calls `on_start` once the first picture has arrived.
-fn stream(frames: &FrameSender, screens: &mut ScreensBackend, on_start: impl FnOnce()) -> Result<End> {
-    screens.selected.mark_unchanged();
-    let wanted = displays();
-    let wanted = *screens.pick(&wanted).context("no display is available")?;
+fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce()) -> Result<End> {
+    let all = displays();
+    let index = screens.index(all.len());
+    let wanted = *all.get(index).context("no display is available")?;
     let display = find_display(wanted)?;
     let (events_tx, events) = channel();
-    let output = Output::new(frames.clone(), events_tx);
+    let output = Output::new(index, screens.clone(), frames.clone(), events_tx);
     let stream = unsafe {
         let mode = CGDisplayCopyDisplayMode(display.displayID());
         let (width, height) = match &mode {
@@ -369,7 +369,8 @@ fn stream(frames: &FrameSender, screens: &mut ScreensBackend, on_start: impl FnO
             Ok(StreamEvent::Stopped { by_user: true, .. }) => return Ok(End::StoppedByUser),
             Ok(StreamEvent::Stopped { reason, .. }) => bail!(reason),
             Err(RecvTimeoutError::Timeout) if frames.is_closed() => break Ok(End::NobodyWatching),
-            Err(RecvTimeoutError::Timeout) if screens.selected.has_changed().unwrap_or(false) => {
+            // Also when displays were connected or removed, and the position now means another one.
+            Err(RecvTimeoutError::Timeout) if screens.pick(&displays()) != Some(&wanted) => {
                 break Ok(End::OtherScreen);
             }
             Err(RecvTimeoutError::Timeout) if on_start.is_some() && started.elapsed() > FIRST_FRAME => {
@@ -438,6 +439,8 @@ enum StreamEvent {
 }
 
 struct OutputState {
+    index: usize,
+    screens: ScreensBackend,
     frames: FrameSender,
     events: Sender<StreamEvent>,
     has_frame: AtomicBool,
@@ -456,10 +459,10 @@ define_class!(
         fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, _kind: SCStreamOutputType) {
             // Samples without an image only say that nothing changed.
             if let Some(image) = unsafe { sample.image_buffer() }
-                && let Some(frame) = copy_frame(&image)
+                && let Some(frame) = copy_frame(self.ivars().index, &image)
             {
                 let state = self.ivars();
-                state.frames.send_replace(Some(Arc::new(frame)));
+                state.screens.publish(&state.frames, frame);
                 if !state.has_frame.swap(true, Ordering::Relaxed) {
                     let _ = state.events.send(StreamEvent::FirstFrame);
                 }
@@ -478,13 +481,24 @@ define_class!(
 );
 
 impl Output {
-    fn new(frames: FrameSender, events: Sender<StreamEvent>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputState { frames, events, has_frame: AtomicBool::new(false) });
+    fn new(
+        index: usize,
+        screens: ScreensBackend,
+        frames: FrameSender,
+        events: Sender<StreamEvent>,
+    ) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputState {
+            index,
+            screens,
+            frames,
+            events,
+            has_frame: AtomicBool::new(false),
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
 
-fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
+fn copy_frame(index: usize, image: &CVImageBuffer) -> Option<Frame> {
     unsafe {
         if CVPixelBufferLockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
             return None;
@@ -494,7 +508,7 @@ fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
         let frame = NonNull::new(CVPixelBufferGetBaseAddress(image)).and_then(|base| {
             // SAFETY: the buffer is locked, and has this many rows of `stride` bytes.
             let bytes = std::slice::from_raw_parts(base.cast::<u8>().as_ptr(), stride * height);
-            Frame::from_rows(bytes, width, height, stride)
+            Frame::from_rows(index, bytes, width, height, stride)
         });
         CVPixelBufferUnlockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly);
         frame

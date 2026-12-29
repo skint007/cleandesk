@@ -60,6 +60,7 @@ fn encode_loop(
     let started = Instant::now();
     let mut yuv: Option<YUVBuffer> = None;
     let mut refinements_left = 0;
+    let mut screen = 0;
 
     loop {
         // Wait for the viewer first and take the newest frame after, so what we send is current.
@@ -76,6 +77,7 @@ fn encode_loop(
             Next::Changed => {
                 let Some(frame) = frames.borrow_and_update().clone() else { continue };
                 convert(&frame, &mut yuv);
+                screen = frame.screen as u32;
                 refinements_left = REFINEMENTS;
             }
             Next::Stop => return Ok(()),
@@ -94,7 +96,7 @@ fn encode_loop(
             continue;
         }
         permit.sent();
-        if tx.blocking_send(AgentToViewer::Frame(data)).is_err() {
+        if tx.blocking_send(AgentToViewer::Frame { screen, data }).is_err() {
             return Ok(());
         }
     }
@@ -126,7 +128,7 @@ mod tests {
     use super::*;
 
     fn gray(width: usize, height: usize) -> Frame {
-        Frame { width, height, bgra: vec![128; width * height * 4] }
+        Frame { screen: 0, width, height, bgra: vec![128; width * height * 4] }
     }
 
     #[tokio::test]
@@ -138,7 +140,7 @@ mod tests {
         frame_tx.send_replace(Some(Arc::new(gray(64, 64))));
         // The picture itself and its refinements. After that the encoder waits for a change.
         for _ in 0..=REFINEMENTS {
-            assert!(matches!(rx.recv().await, Some(AgentToViewer::Frame(_))));
+            assert!(matches!(rx.recv().await, Some(AgentToViewer::Frame { .. })));
             flow.acknowledged();
         }
         flow.close();

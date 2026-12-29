@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use cleandesk_proto::{InputEvent, Screen};
@@ -25,8 +24,9 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>) -> Desktop {
         loop {
             tokio::select! {
                 _ = ticks.tick() => {
-                    let (width, height) = *screens.pick(&SIZES).expect("there are some");
-                    let _ = frame_tx.send(Some(Arc::new(draw(width, height, step))));
+                    let screen = screens.index(SIZES.len());
+                    let (width, height) = SIZES[screen];
+                    screens.publish(&frame_tx, draw(screen, width, height, step));
                     let pointer = (square(width, step) as f64, 300.0);
                     screens.report_pointer(Some(pointer), (width as f64, height as f64));
                     step += 1;
@@ -55,7 +55,7 @@ fn square(width: usize, step: usize) -> usize {
     (step * 8) % (width - 100)
 }
 
-fn draw(width: usize, height: usize, step: usize) -> Frame {
+fn draw(screen: usize, width: usize, height: usize, step: usize) -> Frame {
     const BARS: [[u8; 4]; 4] = [[0, 0, 200, 255], [0, 200, 0, 255], [200, 0, 0, 255], [40, 40, 40, 255]];
     let left = square(width, step);
     let mut bgra = Vec::with_capacity(width * height * 4);
@@ -65,5 +65,5 @@ fn draw(width: usize, height: usize, step: usize) -> Frame {
             bgra.extend(if in_square { [255; 4] } else { BARS[x * BARS.len() / width] });
         }
     }
-    Frame { width, height, bgra }
+    Frame { screen, width, height, bgra }
 }

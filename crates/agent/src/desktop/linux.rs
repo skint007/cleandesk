@@ -160,9 +160,10 @@ struct Capture {
 impl Capture {
     /// Captures the selected screen until the result is dropped.
     async fn start(&self, targets: &[Target]) -> Result<capture::Running> {
-        let target = self.screens.pick(targets).context("there is no screen")?;
+        let index = self.screens.index(targets.len());
+        let target = targets.get(index).context("there is no screen")?;
         let fd = self.screencast.open_pipe_wire_remote(&self.session, Default::default()).await?;
-        capture::start(fd, target.node, self.frames.clone(), self.screens.clone())
+        capture::start(fd, target.node, index, self.frames.clone(), self.screens.clone())
     }
 }
 
@@ -221,17 +222,25 @@ async fn run(
             }
         }
     };
-    let mut selected = capture.screens.selected.clone();
-    selected.mark_unchanged();
+    let mut selected = capture.screens.selected.subscribe();
     let show_selected = async {
+        // Screens whose capture ended by itself, most likely because they were unplugged.
+        let mut gone = HashSet::new();
         loop {
             tokio::select! {
-                Ok(()) = selected.changed() => match capture.start(targets).await {
-                    // Also ends the capture of the screen before.
-                    Ok(running) => shown = running,
-                    Err(e) => return warn!("could not show the other screen: {e:#}"),
-                },
-                () = shown.ended() => return,
+                Ok(()) = selected.changed() => {}
+                () = shown.ended() => {
+                    gone.insert(capture.screens.index(targets.len()));
+                    let Some(other) = (0..targets.len()).find(|index| !gone.contains(index)) else { return };
+                    info!("the screen is gone, showing another one");
+                    capture.screens.fall_back_to(other);
+                    selected.mark_unchanged();
+                }
+            }
+            match capture.start(targets).await {
+                // Also ends the capture of the screen before.
+                Ok(running) => shown = running,
+                Err(e) => return warn!("could not show the other screen: {e:#}"),
             }
         }
     };
@@ -441,6 +450,7 @@ mod capture {
 
     struct State {
         format: VideoInfoRaw,
+        index: usize,
         frames: watch::Sender<Option<Arc<Frame>>>,
         screens: ScreensBackend,
     }
@@ -468,13 +478,14 @@ mod capture {
     pub fn start(
         fd: OwnedFd,
         node: u32,
+        index: usize,
         frames: watch::Sender<Option<Arc<Frame>>>,
         screens: ScreensBackend,
     ) -> Result<Running> {
         let (stop, stopped) = pw::channel::channel();
         let (ended_tx, ended) = oneshot::channel();
         std::thread::Builder::new().name("capture".into()).spawn(move || {
-            let state = State { format: VideoInfoRaw::default(), frames, screens };
+            let state = State { format: VideoInfoRaw::default(), index, frames, screens };
             if let Err(e) = run(fd, node, state, stopped) {
                 warn!("screen capture failed: {e:#}");
             }
@@ -552,10 +563,10 @@ mod capture {
                 let (offset, stride) = (chunk.offset() as usize, chunk.stride().max(0) as usize);
                 let size = state.format.size();
                 let frame = data.data().and_then(|bytes| bytes.get(offset..)).and_then(|bytes| {
-                    Frame::from_rows(bytes, size.width as usize, size.height as usize, stride)
+                    Frame::from_rows(state.index, bytes, size.width as usize, size.height as usize, stride)
                 });
                 if let Some(frame) = frame {
-                    state.frames.send_replace(Some(Arc::new(frame)));
+                    state.screens.publish(&state.frames, frame);
                 }
             })
             .register()?;
@@ -613,6 +624,9 @@ mod capture {
         let (position, size) = (cursor.position(), state.format.size());
         // An invalid one stands for a pointer that is hidden or on another screen.
         let position = cursor.is_valid().then_some((position.x.into(), position.y.into()));
+        if state.index != state.screens.index(state.screens.all.borrow().len()) {
+            return;
+        }
         state.screens.report_pointer(position, (size.width.into(), size.height.into()));
     }
 
