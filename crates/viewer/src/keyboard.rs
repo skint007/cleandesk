@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cleandesk_proto::{InputEvent, keys};
 use eframe::{EframeWinitApplication, UserEvent};
@@ -36,6 +37,8 @@ impl Grab {
             && let Some(previous) = &*current
         {
             let _ = previous.send(InputEvent::ReleaseAll);
+            // The next session starts afresh.
+            self.1.now.store(false, Ordering::Relaxed);
         }
         *current = target;
     }
@@ -81,16 +84,28 @@ impl<'a> WithKeyboard<'a> {
     }
 }
 
-/// Recognises a tap on Right Ctrl: pressed and released with no other key in between.
+/// Recognises a tap on Right Ctrl: pressed and released quickly, with nothing else in between.
 #[derive(Default)]
-struct Tap(bool);
+struct Tap(Option<Instant>);
 
 impl Tap {
+    const LONGEST: Duration = Duration::from_millis(400);
+
     fn is_complete(&mut self, code: u16, pressed: bool, repeat: bool) -> bool {
-        let complete = self.0 && code == keys::RIGHT_CTRL && !pressed;
-        // Holding it long enough to repeat is not a tap.
-        self.0 = code == keys::RIGHT_CTRL && pressed && !repeat;
-        complete
+        let started = self.0.take();
+        if code != keys::RIGHT_CTRL || repeat {
+            return false;
+        }
+        if pressed {
+            self.0 = Some(Instant::now());
+            return false;
+        }
+        started.is_some_and(|started| started.elapsed() < Self::LONGEST)
+    }
+
+    /// Right Ctrl is being used together with the mouse.
+    fn cancel(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -148,6 +163,7 @@ impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
                     return;
                 }
             }
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => self.tap.cancel(),
             WindowEvent::Focused(false) => {
                 self.keys = Keys::default();
                 self.tap = Tap::default();
@@ -249,6 +265,13 @@ mod tests {
         assert_eq!(run(&[(ctrl, true, false), (c, true, false), (c, false, false), (ctrl, false, false)]), 0);
         assert_eq!(run(&[(ctrl, true, false), (ctrl, true, true), (ctrl, false, false)]), 0);
         assert_eq!(run(&[(keys::LEFT_CTRL, true, false), (keys::LEFT_CTRL, false, false)]), 0);
+
+        tap.is_complete(ctrl, true, false);
+        tap.cancel();
+        assert!(!tap.is_complete(ctrl, false, false));
+        tap.is_complete(ctrl, true, false);
+        std::thread::sleep(Tap::LONGEST);
+        assert!(!tap.is_complete(ctrl, false, false));
     }
 
     #[test]

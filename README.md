@@ -90,8 +90,8 @@ to the directory and to new connections; it does not cut off a session that is a
 ## Shortcuts
 
 While you control a computer, shortcuts such as Alt+Tab go there instead of to your own desktop. Tap Right
-Ctrl on its own to get them back, for example to switch to another window, and tap it again to send them.
-"Send shortcuts" in the session's bar turns this off for good. It needs a viewer on Wayland. A few
+Ctrl on its own to pause that, for example to switch to another window. Tap it again, or come back to the
+window, to send them again. "Send shortcuts" in the session's bar turns this off for good. It needs a viewer on Wayland. A few
 shortcuts never reach any program, such as Ctrl+Alt+F1.
 
 ## Clipboard

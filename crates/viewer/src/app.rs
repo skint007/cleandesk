@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleandesk_proto::{Access, Device, InputEvent, MouseButton, Secret, ServerToViewer, ViewerToServer};
 use eframe::egui::{
@@ -16,6 +16,8 @@ use crate::keyboard::Grab;
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::{Settings, Wake};
+
+const FULL_SCREEN_INTRODUCTION: Duration = Duration::from_secs(4);
 
 pub struct App {
     wake: Wake,
@@ -71,6 +73,7 @@ struct Remote {
     texture: Option<TextureHandle>,
     last_pointer: Option<(u16, u16)>,
     fullscreen: bool,
+    fullscreen_since: Instant,
     show_bar: bool,
     fps: Fps,
     /// What the computer was last told about sharing the clipboard.
@@ -455,7 +458,7 @@ impl eframe::App for App {
             .show(ui, |ui| if self.editing { self.show_settings(ui) } else { self.show_directory(ui) });
         self.show_dialog(&ctx);
         // Keeps "last seen" current.
-        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        ctx.request_repaint_after(Duration::from_secs(30));
     }
 
     fn on_exit(&mut self) {
@@ -473,6 +476,7 @@ impl Remote {
             texture: None,
             last_pointer: None,
             fullscreen: false,
+            fullscreen_since: Instant::now(),
             show_bar: true,
             fps,
             sharing: None,
@@ -496,30 +500,35 @@ impl Remote {
         if self.bar_visible(&ctx) {
             egui::Panel::top("session").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.name).strong());
-                    if *phase == Phase::Active {
-                        ui.weak(format!("{} fps", self.fps.value));
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         leave = ui.button("Disconnect").clicked();
                         let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
                         if ui.button(label).clicked() {
                             self.fullscreen = !self.fullscreen;
+                            self.fullscreen_since = Instant::now();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                         }
                         ui.checkbox(&mut options.share_clipboard, "Share clipboard")
                             .on_hover_text("Text copied on one computer can be pasted on the other");
                         if options.can_send_shortcuts {
-                            ui.checkbox(&mut options.send_shortcuts, "Send shortcuts")
-                                .on_hover_text("Alt+Tab and the like work on the other computer");
-                            if options.send_shortcuts && *phase == Phase::Active {
-                                ui.weak(if options.shortcuts_released {
-                                    "Shortcuts stay here. Tap Right Ctrl to send them again"
-                                } else {
-                                    "Tap Right Ctrl to use shortcuts here"
-                                });
-                            }
+                            // The way back has to be readable in a narrow window too.
+                            let label = if options.send_shortcuts && options.shortcuts_released {
+                                "Shortcuts paused (Right Ctrl)"
+                            } else {
+                                "Send shortcuts (Right Ctrl)"
+                            };
+                            ui.checkbox(&mut options.send_shortcuts, label).on_hover_text(
+                                "Alt+Tab and the like work on the other computer. \
+                                 Tap Right Ctrl to pause this and use them here.",
+                            );
                         }
+                        // Whatever room is left.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&self.name).strong()).truncate());
+                            if *phase == Phase::Active && ui.available_width() > 60.0 {
+                                ui.weak(format!("{} fps", self.fps.value));
+                            }
+                        });
                     });
                 });
             });
@@ -574,7 +583,13 @@ impl Remote {
     /// In full screen the bar appears when the pointer touches the top edge.
     fn bar_visible(&mut self, ctx: &egui::Context) -> bool {
         let y = ctx.input(|i| i.pointer.latest_pos()).map_or(f32::MAX, |pos| pos.y);
-        self.show_bar = !self.fullscreen || y <= if self.show_bar { 48.0 } else { 2.0 };
+        // Also for a moment at first, so that the user knows it is there and how to get out.
+        let introduction = FULL_SCREEN_INTRODUCTION.saturating_sub(self.fullscreen_since.elapsed());
+        if self.fullscreen && !introduction.is_zero() {
+            ctx.request_repaint_after(introduction);
+        }
+        self.show_bar =
+            !self.fullscreen || !introduction.is_zero() || y <= if self.show_bar { 48.0 } else { 2.0 };
         self.show_bar
     }
 
