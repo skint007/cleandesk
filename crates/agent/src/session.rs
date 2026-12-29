@@ -139,69 +139,76 @@ async fn session(
     let flow = Arc::new(Flow::new());
     let mut encoder = video::spawn(desktop.frames, flow.clone(), tx.clone());
     let mut held = Held::default();
-    let reason = loop {
-        tokio::select! {
-            msg = incoming.recv() => match msg {
-                Some(ViewerToAgent::Input(event)) => {
-                    for event in held.track(event) {
-                        if desktop.input.send(event).await.is_err() {
-                            break;
+    let work = async {
+        loop {
+            tokio::select! {
+                msg = incoming.recv() => match msg {
+                    Some(ViewerToAgent::Input(event)) => {
+                        for event in held.track(event) {
+                            if desktop.input.send(event).await.is_err() {
+                                break;
+                            }
                         }
                     }
-                }
-                Some(ViewerToAgent::Ack) => flow.acknowledged(),
-                Some(ViewerToAgent::ShareClipboard(share)) => {
-                    desktop.clipboard.watch.send_replace(share);
-                }
-                Some(ViewerToAgent::Clipboard(text)) => {
-                    if text.len() <= CLIPBOARD_LIMIT && *desktop.clipboard.watch.borrow() {
-                        // Only the newest matters, so there is no point in waiting for a busy clipboard.
-                        let _ = desktop.clipboard.set.try_send(text);
+                    Some(ViewerToAgent::Ack) => flow.acknowledged(),
+                    Some(ViewerToAgent::ShareClipboard(share)) => {
+                        desktop.clipboard.watch.send_replace(share);
+                    }
+                    Some(ViewerToAgent::Clipboard(text)) => {
+                        if text.len() <= CLIPBOARD_LIMIT && *desktop.clipboard.watch.borrow() {
+                            // Only the newest matters, so there is no point in waiting for a busy clipboard.
+                            let _ = desktop.clipboard.set.try_send(text);
+                        }
+                    }
+                    Some(ViewerToAgent::SelectScreen(screen)) => {
+                        // What is held belongs to the old screen.
+                        for event in held.track(InputEvent::ReleaseAll) {
+                            let _ = desktop.input.send(event).await;
+                        }
+                        desktop.screens.selected.send_replace(screen as usize);
+                        desktop.screens.all.mark_changed();
+                    }
+                    Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
+                    Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
+                    None => break Ok("the viewer left"),
+                },
+                Some(text) = desktop.clipboard.copied.recv() => {
+                    if *desktop.clipboard.watch.borrow() {
+                        let _ = tx.send(AgentToViewer::Clipboard(text)).await;
                     }
                 }
-                Some(ViewerToAgent::SelectScreen(screen)) => {
-                    // What is held belongs to the old screen.
-                    for event in held.track(InputEvent::ReleaseAll) {
-                        let _ = desktop.input.send(event).await;
+                Ok(()) = desktop.screens.all.changed() => {
+                    let all = desktop.screens.all.borrow_and_update().clone();
+                    let selected = *desktop.screens.selected.borrow();
+                    let selected = if selected < all.len() { selected as u32 } else { 0 };
+                    let _ = tx.send(AgentToViewer::Screens { all, selected }).await;
+                    // The viewer forgets where the pointer was, because that was on the screen before.
+                    desktop.screens.pointer.mark_changed();
+                }
+                moved = pointer_moved(&mut desktop.screens.pointer, next_pointer) => {
+                    next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
+                    match (moved, tx.try_reserve()) {
+                        (Some(pointer), Ok(slot)) => slot.send(AgentToViewer::Pointer(pointer)),
+                        // The connection is busy. Try again with the position it has by then.
+                        (Some(_), Err(_)) => desktop.screens.pointer.mark_changed(),
+                        (None, _) => {}
                     }
-                    desktop.screens.selected.send_replace(screen as usize);
-                    desktop.screens.all.mark_changed();
                 }
-                Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
-                Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
-                None => break Ok("the viewer left"),
-            },
-            Some(text) = desktop.clipboard.copied.recv() => {
-                if *desktop.clipboard.watch.borrow() {
-                    let _ = tx.send(AgentToViewer::Clipboard(text)).await;
-                }
+                // The encoder may be waiting for the viewer and not notice either of these.
+                () = tx.closed() => break Ok("the viewer stopped receiving"),
+                () = desktop.input.closed() => break Ok("screen sharing was stopped at the computer"),
+                result = &mut encoder => break match result {
+                    Ok(Err(e)) => Err(e),
+                    _ => Ok("screen sharing was stopped at the computer"),
+                },
             }
-            Ok(()) = desktop.screens.all.changed() => {
-                let all = desktop.screens.all.borrow_and_update().clone();
-                let selected = *desktop.screens.selected.borrow();
-                let selected = if selected < all.len() { selected as u32 } else { 0 };
-                let _ = tx.send(AgentToViewer::Screens { all, selected }).await;
-                // The viewer forgets where the pointer was, because that was on the screen before.
-                desktop.screens.pointer.mark_changed();
-            }
-            moved = pointer_moved(&mut desktop.screens.pointer, next_pointer) => {
-                next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
-                match (moved, tx.try_reserve()) {
-                    (Some(pointer), Ok(slot)) => slot.send(AgentToViewer::Pointer(pointer)),
-                    // The connection is busy. Try again with the position it has by then.
-                    (Some(_), Err(_)) => desktop.screens.pointer.mark_changed(),
-                    (None, _) => {}
-                }
-            }
-            () = &mut ended => break Ok("the session was ended at the computer"),
-            // The encoder may be waiting for the viewer and not notice either of these.
-            () = tx.closed() => break Ok("the viewer stopped receiving"),
-            () = desktop.input.closed() => break Ok("screen sharing was stopped at the computer"),
-            result = &mut encoder => break match result {
-                Ok(Err(e)) => Err(e),
-                _ => Ok("screen sharing was stopped at the computer"),
-            },
         }
+    };
+    let reason = tokio::select! {
+        biased;
+        // On its own, because the work can be waiting for a viewer that does not respond.
+        () = &mut ended => Ok("the session was ended at the computer"),
+        reason = work => reason,
     };
     flow.close();
     for event in held.track(InputEvent::ReleaseAll) {

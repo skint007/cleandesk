@@ -83,9 +83,13 @@ impl Agent {
                     }
                 }
                 info!(?access, "chosen at the computer");
-                self.show_access(access);
+                // Being asked is in effect now. The other only once the server confirms it.
+                if access == Access::Ask {
+                    self.show_access(access);
+                }
                 if let Some(server) = server {
-                    // If this fails, the connection is about to end. The next login says it again.
+                    // If this fails, the connection is about to end. The next login says it again, or shows that
+                    // it is still as before.
                     let _ = server.try_send(AgentToServer::SetAccess(access));
                 }
             }
@@ -107,7 +111,12 @@ impl Agent {
         let mut offers = lock(&self.offers);
         offers.retain(|offer| offer.expires > Instant::now());
         let index = offers.iter().position(|offer| offer.ticket == *ticket)?;
-        Some(offers.swap_remove(index))
+        let mut offer = offers.swap_remove(index);
+        // Whatever the server says, and also if it was chosen after the offer came.
+        if self.asks_first() {
+            offer.access = Access::Ask;
+        }
+        Some(offer)
     }
 }
 
@@ -232,8 +241,6 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
             }
             ServerToAgent::Offer { offer, ticket, viewer, access } => {
                 let expires = Instant::now() + TICKET_LIFETIME;
-                // Whatever the server says.
-                let access = if agent.asks_first() { Access::Ask } else { access };
                 agent.add_offer(Offer { ticket, viewer, access, expires });
                 tx.send(AgentToServer::OfferReady { offer }).await.context("connection closed")?;
             }

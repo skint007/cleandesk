@@ -60,7 +60,7 @@ pub enum Login {
         key: Secret,
         os: String,
         address: String,
-        /// The same as [`Device::locked`].
+        /// Someone at the computer chose [`Access::Ask`], as in [`Device::locked`].
         locked: bool,
     },
     Viewer {

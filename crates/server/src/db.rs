@@ -106,10 +106,11 @@ impl Db {
         Ok(Some((id, key)))
     }
 
-    /// Checks a device's key and records that it is here now, and whether someone there chose to be asked.
+    /// Checks a device's key and records that it is here now. `locked` says that someone there chose to be asked.
+    /// The opposite changes nothing: the computer could have lost what they chose.
     pub fn login_device(&self, id: &str, key: &Secret, os: &str, locked: bool) -> Result<bool> {
         let updated = self.conn().execute(
-            "UPDATE devices SET os = ?3, last_seen = ?4, locked = ?5, unattended = unattended AND NOT ?5
+            "UPDATE devices SET os = ?3, last_seen = ?4, locked = locked OR ?5, unattended = unattended AND NOT ?5
              WHERE id = ?1 AND key_hash = ?2",
             params![id, hash(key), os, now(), locked],
         )?;
@@ -253,8 +254,9 @@ mod tests {
         // Chosen while the server could not be reached.
         assert!(db.login_device(&id, &key, "Linux", true).unwrap());
         assert_eq!(now(), (Access::Ask, true));
+        // The computer has forgotten it.
         assert!(db.login_device(&id, &key, "Linux", false).unwrap());
-        assert_eq!(now(), (Access::Ask, false));
+        assert_eq!(now(), (Access::Ask, true));
     }
 
     #[test]

@@ -389,8 +389,14 @@ async fn the_person_at_the_computer_decides() {
     assert!(ended(&session).await.contains("ended at the computer"));
     until("nobody", || status().connected.is_none()).await;
 
-    // An admin cannot take back that they want to be asked.
+    // It also counts for someone who is just about to connect.
+    let (address, waiting) = ticket(&mut directory, &device).await;
     choose(Choice::Access(Access::Ask));
+    until("the choice", || status().access == Some(Access::Ask)).await;
+    let session = Session::open(address, waiting, String::new(), wake());
+    assert!(ended(&session).await.contains("declined"));
+
+    // An admin cannot take it back.
     device_where(&mut directory, |d| d.locked && d.access == Access::Ask).await;
     let id = device.id.clone();
     directory.send(ViewerToServer::SetAccess { device: id.clone(), access: Access::Unattended });
