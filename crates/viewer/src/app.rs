@@ -17,6 +17,8 @@ use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::{Settings, Wake};
 
+/// How long the explanation stays after a click that does nothing.
+const HINT_TIME: Duration = Duration::from_secs(3);
 const FULL_SCREEN_INTRODUCTION: Duration = Duration::from_secs(4);
 
 pub struct App {
@@ -71,6 +73,11 @@ struct Remote {
     name: String,
     session: Session,
     texture: Option<TextureHandle>,
+    /// Watching without touching anything. Every session starts like this, so that connecting does not
+    /// interrupt someone who is using the computer.
+    view_only: bool,
+    /// When the user last tried to click while only viewing.
+    refused_click: Option<Instant>,
     last_pointer: Option<(u16, u16)>,
     fullscreen: bool,
     fullscreen_since: Instant,
@@ -419,7 +426,8 @@ impl eframe::App for App {
         if let Some(remote) = &mut self.remote {
             let phase = remote.session.phase();
             // Dialog keys must keep working until there is something to control.
-            self.grab.set((phase == Phase::Active).then(|| remote.session.input().clone()));
+            let controlling = phase == Phase::Active && !remote.view_only;
+            self.grab.set(controlling.then(|| remote.session.input().clone()));
             let saved = self.settings.as_ref();
             let mut options = Options {
                 share_clipboard: saved.is_some_and(|s| s.share_clipboard),
@@ -428,12 +436,11 @@ impl eframe::App for App {
                 shortcuts_released: self.grab.released(),
             };
             let leave = remote.show(ui, &phase, &mut options);
+            let controlling = phase == Phase::Active && !remote.view_only;
             if phase == Phase::Active {
-                remote.sync_clipboard(&ctx, &mut self.clipboard, options.share_clipboard);
+                remote.sync_clipboard(&ctx, &mut self.clipboard, controlling && options.share_clipboard);
             }
-            self.capture_shortcuts(
-                phase == Phase::Active && options.send_shortcuts && !options.shortcuts_released,
-            );
+            self.capture_shortcuts(controlling && options.send_shortcuts && !options.shortcuts_released);
             if let Some(settings) = &mut self.settings
                 && (settings.share_clipboard, settings.send_shortcuts)
                     != (options.share_clipboard, options.send_shortcuts)
@@ -474,6 +481,8 @@ impl Remote {
             name,
             session,
             texture: None,
+            view_only: true,
+            refused_click: None,
             last_pointer: None,
             fullscreen: false,
             fullscreen_since: Instant::now(),
@@ -508,9 +517,14 @@ impl Remote {
                             self.fullscreen_since = Instant::now();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                         }
-                        ui.checkbox(&mut options.share_clipboard, "Share clipboard")
-                            .on_hover_text("Text copied on one computer can be pasted on the other");
-                        if options.can_send_shortcuts {
+                        ui.checkbox(&mut self.view_only, "View only")
+                            .on_hover_text("Untick this to use the other computer's mouse and keyboard");
+                        // The rest does nothing while viewing.
+                        if !self.view_only {
+                            ui.checkbox(&mut options.share_clipboard, "Share clipboard")
+                                .on_hover_text("Text copied on one computer can be pasted on the other");
+                        }
+                        if !self.view_only && options.can_send_shortcuts {
                             // The way back has to be readable in a narrow window too.
                             let label = if options.send_shortcuts && options.shortcuts_released {
                                 "Shortcuts paused (Right Ctrl)"
@@ -542,7 +556,11 @@ impl Remote {
                     let rect = Rect::from_center_size(area.center(), size * scale);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-                    self.send_pointer(ui, rect);
+                    if self.view_only {
+                        self.explain_view_only(ui, rect);
+                    } else {
+                        self.send_pointer(ui, rect);
+                    }
                 }
                 _ => {
                     ui.centered_and_justified(|ui| {
@@ -591,6 +609,28 @@ impl Remote {
         self.show_bar =
             !self.fullscreen || !introduction.is_zero() || y <= if self.show_bar { 48.0 } else { 2.0 };
         self.show_bar
+    }
+
+    /// Tells a user who clicks on the picture why nothing happens.
+    fn explain_view_only(&mut self, ui: &Ui, rect: Rect) {
+        // The first movement after taking control always counts.
+        self.last_pointer = None;
+        let clicked = ui.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
+        });
+        if clicked {
+            self.refused_click = Some(Instant::now());
+        }
+        let Some(left) = self.refused_click.and_then(|at| HINT_TIME.checked_sub(at.elapsed())) else {
+            return;
+        };
+        ui.ctx().request_repaint_after(left);
+        let text = "You are only viewing. Untick \"View only\" at the top to take control.";
+        let font = egui::FontId::proportional(16.0);
+        let text = ui.painter().layout(text.to_owned(), font, Color32::WHITE, rect.width() - 48.0);
+        let area = Rect::from_center_size(rect.center_top() + vec2(0.0, 40.0), text.size());
+        ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
+        ui.painter().galley(area.min, text, Color32::WHITE);
     }
 
     fn send_pointer(&mut self, ui: &Ui, rect: Rect) {

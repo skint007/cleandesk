@@ -87,6 +87,12 @@ Admin viewers can switch between the two in the directory, and rename or remove 
 an admin can turn off approval for any computer. `cleandesk-server remove-viewer NAME` revokes access
 to the directory and to new connections; it does not cut off a session that is already open.
 
+## Viewing and controlling
+
+Every session starts in "View only": you see the screen, but nothing you do reaches the other computer, so
+you do not get in the way of someone who is using it. Untick it in the session's bar to take control, and
+tick it again to only watch. The pointer of the other computer is not visible yet.
+
 ## Shortcuts
 
 While you control a computer, shortcuts such as Alt+Tab go there instead of to your own desktop. Tap Right
