@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cleandesk_proto::net::{read_live, spawn_writer};
+use cleandesk_proto::net::{Handshake, Handshakes, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToServer, CONTROL_LIMIT, Device, DeviceId, Hello, Login, LoginReply, Secret, ServerToAgent,
     ServerToViewer, ViewerToServer, read_msg, write_msg,
@@ -28,8 +28,8 @@ const MAX_NAME_CHARS: usize = 64;
 struct Server {
     db: Db,
     agents: Mutex<HashMap<DeviceId, OnlineAgent>>,
-    /// Offers waiting for the agent to confirm.
-    offers: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    /// Offers waiting for that device to confirm.
+    offers: Mutex<HashMap<u64, (DeviceId, oneshot::Sender<()>)>>,
     next_id: AtomicU64,
     /// Ticks whenever the directory changes.
     changed: watch::Sender<()>,
@@ -51,6 +51,7 @@ pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
         next_id: AtomicU64::new(1),
         changed: watch::Sender::new(()),
     });
+    let handshakes = Handshakes::default();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -61,9 +62,10 @@ pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
                 continue;
             }
         };
+        let Some(handshake) = handshakes.admit(peer.ip()) else { continue };
         let server = server.clone();
         tokio::spawn(async move {
-            if let Err(e) = server.handle(stream).await {
+            if let Err(e) = server.handle(stream, handshake).await {
                 info!(%peer, "connection ended: {e:#}");
             }
         });
@@ -71,7 +73,7 @@ pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
 }
 
 impl Server {
-    async fn handle(self: Arc<Self>, stream: TcpStream) -> Result<()> {
+    async fn handle(&self, stream: TcpStream, handshake: Handshake) -> Result<()> {
         stream.set_nodelay(true)?;
         let (mut reader, mut writer) = stream.into_split();
         let login = tokio::time::timeout(LOGIN_TIMEOUT, async {
@@ -85,6 +87,8 @@ impl Server {
         .await
         .context("no login within the time limit")??;
 
+        // Sending the reply cannot take long, and what follows needs a valid login.
+        drop(handshake);
         match login {
             Login::Enroll { code, name, os, access } => {
                 let reply = match clean_name(&name) {
@@ -143,7 +147,10 @@ impl Server {
                 match read_live(&mut reader, CONTROL_LIMIT).await? {
                     AgentToServer::Ping => {}
                     AgentToServer::OfferReady { offer } => {
-                        if let Some(ready) = lock(&self.offers).remove(&offer) {
+                        let mut offers = lock(&self.offers);
+                        if offers.get(&offer).is_some_and(|(device, _)| *device == id)
+                            && let Some((_, ready)) = offers.remove(&offer)
+                        {
                             let _ = ready.send(());
                         }
                     }
@@ -168,7 +175,7 @@ impl Server {
     }
 
     async fn run_viewer(
-        self: &Arc<Self>,
+        &self,
         token: Secret,
         mut reader: OwnedReadHalf,
         writer: OwnedWriteHalf,
@@ -199,7 +206,7 @@ impl Server {
     }
 
     async fn viewer_message(
-        self: &Arc<Self>,
+        &self,
         msg: ViewerToServer,
         viewer: Viewer,
         tx: &mpsc::Sender<ServerToViewer>,
@@ -207,14 +214,12 @@ impl Server {
         let change = match msg {
             ViewerToServer::Ping => return Ok(()),
             ViewerToServer::Connect { device } => {
-                let (server, tx) = (self.clone(), tx.clone());
-                tokio::spawn(async move {
-                    let reply = match server.introduce(&device, viewer.name).await {
-                        Ok((address, ticket)) => ServerToViewer::ConnectReady { device, address, ticket },
-                        Err(e) => ServerToViewer::ConnectFailed { device, reason: e.to_string() },
-                    };
-                    let _ = tx.send(reply).await;
-                });
+                // One at a time, so that a viewer cannot pile up requests.
+                let reply = match self.introduce(&device, viewer.name).await {
+                    Ok((address, ticket)) => ServerToViewer::ConnectReady { device, address, ticket },
+                    Err(e) => ServerToViewer::ConnectFailed { device, reason: e.to_string() },
+                };
+                tx.send(reply).await?;
                 return Ok(());
             }
             change if !viewer.admin => {
@@ -255,13 +260,13 @@ impl Server {
         let offer = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ticket = Secret::generate();
         let (ready_tx, ready_rx) = oneshot::channel();
-        lock(&self.offers).insert(offer, ready_tx);
+        lock(&self.offers).insert(offer, (device.to_owned(), ready_tx));
+        let _pending = PendingOffer { server: self, offer };
         let delivered = tokio::time::timeout(OFFER_TIMEOUT, async {
             agent.send(ServerToAgent::Offer { offer, ticket: ticket.clone(), viewer, access }).await.ok()?;
             ready_rx.await.ok()
         })
         .await;
-        lock(&self.offers).remove(&offer);
         delivered.ok().flatten().context("this computer is not responding")?;
         Ok((address, ticket))
     }
@@ -273,6 +278,18 @@ impl Server {
             device.online = agents.contains_key(&device.id);
         }
         Ok(devices)
+    }
+}
+
+/// Forgets the offer when dropped, including when the viewer disconnects while waiting.
+struct PendingOffer<'a> {
+    server: &'a Server,
+    offer: u64,
+}
+
+impl Drop for PendingOffer<'_> {
+    fn drop(&mut self) {
+        lock(&self.server.offers).remove(&self.offer);
     }
 }
 

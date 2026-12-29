@@ -5,14 +5,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::PathBuf;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::AGENT_PORT;
+use cleandesk_proto::{AGENT_PORT, Secret};
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo,
     ServiceStartType, ServiceState, ServiceStatus, ServiceType,
@@ -21,9 +22,12 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::Authorization::*;
 use windows_sys::Win32::Security::*;
+use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 
 use crate::config;
@@ -37,6 +41,9 @@ pub fn install() -> Result<()> {
     let data = config::data_dir()?;
     if !data.join("agent.json").exists() {
         bail!("enrol this computer first: cleandesk-agent enroll --server SERVER --code CODE");
+    }
+    if !is_private(&data) {
+        bail!("{} is not protected from other users; enrol this computer again", data.display());
     }
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -70,23 +77,18 @@ pub fn install() -> Result<()> {
 
     // Only the tailnet can reach the agent.
     let rule = format!("name={NAME}");
-    quiet("netsh", ["advfirewall", "firewall", "delete", "rule", &rule]).ok();
+    firewall(&["delete", "rule", &rule]).ok();
     let port = format!("localport={AGENT_PORT}");
-    quiet(
-        "netsh",
-        [
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &rule,
-            "dir=in",
-            "action=allow",
-            "protocol=TCP",
-            &port,
-            "remoteip=100.64.0.0/10",
-        ],
-    )
+    firewall(&[
+        "add",
+        "rule",
+        &rule,
+        "dir=in",
+        "action=allow",
+        "protocol=TCP",
+        &port,
+        "remoteip=100.64.0.0/10",
+    ])
     .context("adding the firewall rule")?;
     service.start::<&OsStr>(&[])?;
     Ok(())
@@ -97,7 +99,7 @@ pub fn uninstall() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("run this as an administrator")?;
     remove(&manager)?;
-    quiet("netsh", ["advfirewall", "firewall", "delete", "rule", &format!("name={NAME}")]).ok();
+    firewall(&["delete", "rule", &format!("name={NAME}")]).ok();
     Ok(())
 }
 
@@ -117,24 +119,118 @@ fn remove(manager: &ServiceManager) -> Result<()> {
     Ok(())
 }
 
-/// Lets only SYSTEM and administrators into the directory that holds this computer's key.
-pub fn restrict(dir: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    // Well-known ids for SYSTEM and Administrators, whose names depend on the Windows language.
-    let args = [
-        dir.as_os_str(),
-        OsStr::new("/inheritance:r"),
-        OsStr::new("/grant:r"),
-        OsStr::new("*S-1-5-18:(OI)(CI)F"),
-        OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
-    ];
-    quiet("icacls", args).context("protecting the configuration; run this as an administrator")
+/// Full access for SYSTEM and Administrators, also for everything inside, and nothing for others.
+const PRIVATE_ACCESS: [&str; 2] = ["(A;OICI;FA;;;SY)", "(A;OICI;FA;;;BA)"];
+
+/// Makes sure that only SYSTEM and administrators can use the directory with this computer's key.
+///
+/// Any user may create directories in ProgramData. One that someone else made is moved aside rather
+/// than repaired, because they could still have files in it open.
+pub fn prepare_data_dir() -> Result<()> {
+    let dir = config::data_dir()?;
+    if is_private(&dir) {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        let aside = dir.with_extension(format!("untrusted-{}", &Secret::generate().expose()[..8]));
+        std::fs::rename(&dir, &aside)
+            .with_context(|| format!("{} belongs to someone else and could not be moved", dir.display()))?;
+        println!("Moved a directory that others could change to {}", aside.display());
+    }
+    // Fails if someone creates it again in the meantime.
+    create_private(&dir).with_context(|| format!("creating {}; run this as an administrator", dir.display()))
 }
 
-fn quiet<S: AsRef<OsStr>>(program: &str, args: impl IntoIterator<Item = S>) -> Result<()> {
-    let output = Command::new(program).args(args).output()?;
+fn create_private(dir: &Path) -> io::Result<()> {
+    let sddl = wide(&format!("O:BAD:P{}", PRIVATE_ACCESS.concat()));
+    let path = wide(&dir.to_string_lossy());
+    unsafe {
+        let mut descriptor = null_mut();
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: FALSE,
+        };
+        let created = check(CreateDirectoryW(path.as_ptr(), &attributes));
+        LocalFree(descriptor);
+        created
+    }
+}
+
+/// Whether this is a real directory that belongs to administrators and that only they and SYSTEM can
+/// use.
+fn is_private(dir: &Path) -> bool {
+    // Links and junctions do not count as directories here.
+    let real = std::fs::symlink_metadata(dir).is_ok_and(|data| data.is_dir());
+    real && access_description(dir).is_some_and(|text| describes_private(&text))
+}
+
+/// `P` means that nothing is inherited. Windows does not keep the entries in any particular order.
+fn describes_private(description: &str) -> bool {
+    let entries = ["O:BAD:PAI", "O:BAD:P"].iter().find_map(|start| description.strip_prefix(start));
+    let [system, administrators] = PRIVATE_ACCESS;
+    entries.is_some_and(|entries| {
+        entries == [system, administrators].concat() || entries == [administrators, system].concat()
+    })
+}
+
+/// Owner and permissions, in Windows' text format.
+fn access_description(path: &Path) -> Option<String> {
+    let path = wide(&path.to_string_lossy());
+    let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    unsafe {
+        let mut descriptor = null_mut();
+        let error = GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            parts,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if error != ERROR_SUCCESS {
+            return None;
+        }
+        let (mut text, mut length) = (null_mut(), 0);
+        let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            parts,
+            &mut text,
+            &mut length,
+        );
+        LocalFree(descriptor);
+        if converted == 0 {
+            return None;
+        }
+        // The length may count the terminator.
+        let description = String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize));
+        LocalFree(text.cast());
+        Some(description.trim_end_matches('\0').to_owned())
+    }
+}
+
+/// Runs `netsh advfirewall firewall`.
+fn firewall(args: &[&str]) -> Result<()> {
+    let mut buffer = [0u16; 260];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length > buffer.len() {
+        bail!("Windows did not say where its system directory is");
+    }
+    // Without the full path, Windows would first look next to this program, where anyone might have
+    // put a file with that name.
+    let netsh = PathBuf::from(OsString::from_wide(&buffer[..length])).join("netsh.exe");
+    let output = Command::new(netsh).args(["advfirewall", "firewall"]).args(args).output()?;
     if !output.status.success() {
-        bail!("{program} failed: {}", String::from_utf8_lossy(&output.stdout).trim());
+        bail!("netsh failed: {}", String::from_utf8_lossy(&output.stdout).trim());
     }
     Ok(())
 }
@@ -303,5 +399,47 @@ impl Drop for Process {
                 CloseHandle(self.handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs an administrator"]
+    fn private_directories_are_recognised() {
+        let dir = std::env::temp_dir().join(format!("cleandesk-{}", Secret::generate().expose()));
+        assert!(!is_private(&dir));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!is_private(&dir), "{:?}", access_description(&dir));
+        std::fs::remove_dir(&dir).unwrap();
+        create_private(&dir).unwrap();
+        assert!(is_private(&dir), "{:?}", access_description(&dir));
+        assert!(create_private(&dir).is_err());
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_descriptions() {
+        for private in
+            ["O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", "O:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"]
+        {
+            assert!(describes_private(private), "{private}");
+        }
+        for open in [
+            "O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "O:BAD:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)",
+            "O:BAD:P(A;OICI;FA;;;SY)",
+            "O:BAD:NO_ACCESS_CONTROL",
+        ] {
+            assert!(!describes_private(open), "{open}");
+        }
+    }
+
+    #[test]
+    fn firewall_tool_is_found() {
+        firewall(&["show", "rule", "name=all", "dir=in", "profile=domain"]).unwrap();
     }
 }

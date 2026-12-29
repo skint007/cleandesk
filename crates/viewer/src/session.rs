@@ -14,6 +14,9 @@ use tokio::sync::mpsc;
 
 use crate::Wake;
 
+/// Agents send at most 3840. Graphics cards have a limit too, and going over it is fatal.
+const MAX_SIDE: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Connecting,
@@ -160,6 +163,9 @@ fn decode(
     while let Some(data) = video.blocking_recv() {
         if let Some(yuv) = decoder.decode(&data)? {
             let (width, height) = yuv.dimensions();
+            if width.max(height) > MAX_SIDE {
+                bail!("the picture is too large ({width}x{height})");
+            }
             let mut rgba = vec![0; width * height * 4];
             yuv.write_rgba8(&mut rgba);
             let mut shared = lock(shared);
