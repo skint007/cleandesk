@@ -59,17 +59,29 @@ pub async fn open() -> Result<Desktop> {
     let awake = Awake::start();
     let (frame_tx, frames) = frame_channel();
     let (started_tx, started) = oneshot::channel();
+    let (capturing, capture_ended) = oneshot::channel::<()>();
     std::thread::Builder::new().name("capture".into()).spawn(move || {
         let _awake = awake;
+        let _capturing = capturing;
         capture(&frame_tx, started_tx);
     })?;
     started.await.context("screen capture stopped")??;
     let (input, mut events) = mpsc::channel(256);
+    let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new().name("input".into()).spawn(move || {
         let mut injector = Injector::new();
-        while let Some(event) = events.blocking_recv() {
+        let mut capture_ended = capture_ended;
+        // When the user stops sharing, control has to end right away too, whatever the viewer does.
+        while let Some(event) = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut capture_ended => None,
+                event = events.recv() => event,
+            }
+        }) {
             injector.inject(event);
         }
+        injector.release_all();
     })?;
     Ok(Desktop { frames, input })
 }
@@ -452,9 +464,10 @@ fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
 struct Injector {
     /// Keys rather than flags, because the left and right ones share a flag.
     held_modifiers: Vec<u16>,
+    held_keys: Vec<u16>,
     position: CGPoint,
-    /// In the order they were pressed. A drag belongs to the first.
-    held_buttons: Vec<MouseButton>,
+    /// With the number of the press, in the order they were pressed. A drag belongs to the first.
+    held_buttons: Vec<(MouseButton, i64)>,
     last_click: Option<Click>,
     clicks: i64,
     /// Goes up with every press. macOS uses it to tell that a press, a drag and a release belong
@@ -472,6 +485,7 @@ impl Injector {
     fn new() -> Self {
         Self {
             held_modifiers: Vec::new(),
+            held_keys: Vec::new(),
             position: CGPoint::ZERO,
             held_buttons: Vec::new(),
             last_click: None,
@@ -492,24 +506,28 @@ impl Injector {
                     screen.origin.y + scale(y, screen.size.height),
                 );
                 let dragging = self.held_buttons.first().copied();
-                let kind = match dragging {
+                let kind = match dragging.map(|(button, _)| button) {
                     None => CGEventType::MouseMoved,
                     Some(MouseButton::Left) => CGEventType::LeftMouseDragged,
                     Some(MouseButton::Right) => CGEventType::RightMouseDragged,
                     Some(_) => CGEventType::OtherMouseDragged,
                 };
-                let event = CGEvent::new_mouse_event(source, kind, self.position, number(dragging));
-                if dragging.is_some() {
-                    set_field(event.as_deref(), CGEventField::MouseEventNumber, self.press);
+                let event = CGEvent::new_mouse_event(
+                    source,
+                    kind,
+                    self.position,
+                    number(dragging.map(|(button, _)| button)),
+                );
+                if let Some((_, press)) = dragging {
+                    set_field(event.as_deref(), CGEventField::MouseEventNumber, press);
                 }
                 event
             }
             InputEvent::PointerButton { button, pressed } => {
                 if pressed {
                     self.count_click(button);
-                    self.press += 1;
                 }
-                set_held(&mut self.held_buttons, button, pressed);
+                let press = self.press_number(button, pressed);
                 let kind = match (button, pressed) {
                     (MouseButton::Left, true) => CGEventType::LeftMouseDown,
                     (MouseButton::Left, false) => CGEventType::LeftMouseUp,
@@ -520,7 +538,7 @@ impl Injector {
                 };
                 let event = CGEvent::new_mouse_event(source, kind, self.position, number(Some(button)));
                 set_field(event.as_deref(), CGEventField::MouseEventClickState, self.clicks);
-                set_field(event.as_deref(), CGEventField::MouseEventNumber, self.press);
+                set_field(event.as_deref(), CGEventField::MouseEventNumber, press);
                 event
             }
             InputEvent::Scroll { dx, dy } => {
@@ -540,7 +558,12 @@ impl Injector {
                 if !modifier(code).is_empty() {
                     set_held(&mut self.held_modifiers, code, pressed);
                 }
-                CGEvent::new_keyboard_event(source, key, pressed)
+                // macOS does not repeat keys for us. The viewer sends a press again instead.
+                let repeat = pressed && self.held_keys.contains(&code);
+                set_held(&mut self.held_keys, code, pressed);
+                let event = CGEvent::new_keyboard_event(source, key, pressed);
+                set_field(event.as_deref(), CGEventField::KeyboardEventAutorepeat, repeat.into());
+                event
             }
             InputEvent::ReleaseAll => return,
         };
@@ -551,6 +574,28 @@ impl Injector {
         let other_flags = CGEvent::flags(Some(&event)) - ALL_MODIFIERS;
         CGEvent::set_flags(Some(&event), other_flags | self.modifiers());
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    }
+
+    /// Lets go of whatever is still down.
+    fn release_all(&mut self) {
+        for code in self.held_keys.clone() {
+            self.inject(InputEvent::Key { code, pressed: false });
+        }
+        for (button, _) in self.held_buttons.clone() {
+            self.inject(InputEvent::PointerButton { button, pressed: false });
+        }
+    }
+
+    /// Updates which buttons are held. A release gets the number of its own press.
+    fn press_number(&mut self, button: MouseButton, pressed: bool) -> i64 {
+        let earlier = self.held_buttons.iter().position(|(held, _)| *held == button);
+        let earlier = earlier.map(|index| self.held_buttons.remove(index).1);
+        if pressed {
+            self.press += 1;
+            self.held_buttons.push((button, self.press));
+            return self.press;
+        }
+        earlier.unwrap_or(self.press)
     }
 
     fn modifiers(&self) -> CGEventFlags {
@@ -655,6 +700,17 @@ mod tests {
         assert_eq!(virtual_key(0), None);
         assert_eq!(modifier(keys::LEFT_META), CGEventFlags::MaskCommand);
         assert!(modifier(keys::A).is_empty());
+    }
+
+    #[test]
+    fn a_click_during_a_drag_does_not_change_its_number() {
+        let mut injector = Injector::new();
+        let drag = injector.press_number(MouseButton::Left, true);
+        let click = injector.press_number(MouseButton::Right, true);
+        assert_ne!(drag, click);
+        assert_eq!(injector.press_number(MouseButton::Right, false), click);
+        assert_eq!(injector.held_buttons, [(MouseButton::Left, drag)]);
+        assert_eq!(injector.press_number(MouseButton::Left, false), drag);
     }
 
     #[test]

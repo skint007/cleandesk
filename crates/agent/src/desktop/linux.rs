@@ -2,6 +2,7 @@
 //! input. The user approves once and the portal gives us a token to skip the dialog after that.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -118,6 +119,7 @@ async fn run(
     };
     let inject_all = async {
         let mut waiting = None;
+        let mut held = HashSet::new();
         loop {
             let Some(mut event) = (match waiting.take() {
                 Some(event) => Some(event),
@@ -135,6 +137,12 @@ async fn run(
                     }
                     Err(_) => break,
                 }
+            }
+            // Programs here repeat held keys by themselves.
+            match event {
+                InputEvent::Key { code, pressed: true } if !held.insert(code) => continue,
+                InputEvent::Key { code, pressed: false } => _ = held.remove(&code),
+                _ => {}
             }
             if let Err(e) = inject(remote, session, target, event).await {
                 warn!("could not inject input: {e:#}");

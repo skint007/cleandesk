@@ -15,7 +15,7 @@ if [ ! -f "$data/agent.json" ]; then
     echo "Enrol this Mac first: cargo run --release -p cleandesk-agent -- enroll --server SERVER --code CODE" >&2
     exit 1
 fi
-cargo build --release -p cleandesk-agent
+cargo build --release --target-dir target -p cleandesk-agent
 
 # macOS ties its permissions to the signature. A certificate of our own keeps it the same across
 # updates. It lives in its own keychain, so signing does not need the login password.

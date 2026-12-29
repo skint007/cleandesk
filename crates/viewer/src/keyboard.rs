@@ -46,9 +46,9 @@ impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
         match &event {
             WindowEvent::KeyboardInput { event: key, is_synthetic, .. } => {
                 let pressed = key.state == ElementState::Pressed;
-                // The remote computer does its own key repeat. Synthetic presses are keys that were
-                // already down when the window got focus, usually from switching to it.
-                let ignore = key.repeat || (*is_synthetic && pressed);
+                // Synthetic presses are keys that were already down when the window got focus, usually
+                // from switching to it.
+                let ignore = *is_synthetic && pressed;
                 let code = match key.physical_key {
                     PhysicalKey::Code(code) => evdev(code),
                     PhysicalKey::Unidentified(_) => None,
