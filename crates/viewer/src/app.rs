@@ -746,6 +746,9 @@ impl Remote {
         let mut pointer = self.pointer;
         let mut last_pointer = self.last_pointer;
         let mut held_buttons = std::mem::take(&mut self.held_buttons);
+        // Something in front was clicked. Until that has had its effect, which can be that the user gives up
+        // control, only what is held can still be let go.
+        let mut over = false;
         let mut move_to = |pos| {
             let target = normalize(pos, rect);
             if last_pointer.replace(target) != Some(target) {
@@ -761,7 +764,7 @@ impl Remote {
                 _ => {}
             }
             match event {
-                egui::Event::PointerMoved(pos) if free(*pos) || !held_buttons.is_empty() => {
+                egui::Event::PointerMoved(pos) if !over && (free(*pos) || !held_buttons.is_empty()) => {
                     move_to(*pos);
                 }
                 egui::Event::PointerButton { pos, button, pressed, .. } => {
@@ -771,10 +774,11 @@ impl Remote {
                     if let Some(index) = held {
                         held_buttons.remove(index);
                     }
-                    if *pressed && free(*pos) {
+                    let counts = if *pressed { !over && free(*pos) } else { held.is_some() };
+                    if *pressed && counts {
                         held_buttons.push(*button);
                     }
-                    let counts = if *pressed { free(*pos) } else { held.is_some() };
+                    over |= !*pressed && held.is_none();
                     if counts {
                         move_to(*pos);
                         let button = match button {
@@ -787,7 +791,7 @@ impl Remote {
                         send(InputEvent::PointerButton { button, pressed: *pressed });
                     }
                 }
-                egui::Event::MouseWheel { unit, delta, .. } if pointer.is_some_and(free) => {
+                egui::Event::MouseWheel { unit, delta, .. } if !over && pointer.is_some_and(free) => {
                     let notches = match unit {
                         egui::MouseWheelUnit::Line => *delta,
                         egui::MouseWheelUnit::Point => *delta / 40.0,

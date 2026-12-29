@@ -427,7 +427,7 @@ impl Scene {
         let shift = Transform::from_translate(-(damage.left as f32), -(damage.top as f32));
         for item in self.items.iter().chain(&self.pointer) {
             if item.drawn.is_some_and(|drawn| drawn.touches(&damage)) {
-                item.paint(&mut piece, shift, place_on(canvas), scale, now, label.as_ref());
+                item.paint(&mut piece, shift, canvas, scale, now, label.as_ref());
             }
         }
         let (row, width) = (canvas.width() as usize * 4, damage.width() as usize * 4);
@@ -491,6 +491,25 @@ fn label(font: &FontRef<'static>, name: &str, scale: f32) -> (Option<Path>, f32)
     (path.finish(), x)
 }
 
+fn size_of(canvas: &Pixmap) -> (f32, f32) {
+    (canvas.width() as f32, canvas.height() as f32)
+}
+
+/// Left, top, width and height of the label with a name of this width: below and to the right of the pointer, or
+/// on the other side where the screen ends.
+fn label_place(
+    (x, y): (f32, f32),
+    name: f32,
+    scale: f32,
+    (canvas_width, canvas_height): (f32, f32),
+) -> (f32, f32, f32, f32) {
+    let (width, height) = (name + 2.0 * LABEL_PADDING * scale, LABEL_HEIGHT * scale);
+    let (right, below) = (x + 14.0 * scale, y + 18.0 * scale);
+    let left = if right + width <= canvas_width { right } else { x - 4.0 * scale - width };
+    let top = if below + height <= canvas_height { below } else { y - 4.0 * scale - height };
+    (left.max(0.0), top.max(0.0), width, height)
+}
+
 const LABEL_HEIGHT: f32 = 24.0;
 const LABEL_PADDING: f32 = 8.0;
 
@@ -525,9 +544,10 @@ impl Item {
         match self.kind {
             Kind::Pointer => {
                 let (x, y) = points[0];
-                let far =
-                    (x + (14.0 + 2.0 * LABEL_PADDING) * scale + label, y + (18.0 + LABEL_HEIGHT) * scale);
-                Area::around(&[(x, y), far], 3.0 * scale, canvas)
+                let (left, top, width, height) = label_place(points[0], label, scale, size_of(canvas));
+                let arrow = (x + 12.0 * scale, y + 17.0 * scale);
+                let corners = [(x, y), arrow, (left, top), (left + width, top + height)];
+                Area::around(&corners, 3.0 * scale, canvas)
             }
             Kind::Ping => Area::around(&points, 46.0 * scale, canvas),
             // The head of an arrow sticks out.
@@ -539,12 +559,12 @@ impl Item {
         &self,
         piece: &mut Pixmap,
         shift: Transform,
-        place: impl Fn(&Point) -> (f32, f32),
+        canvas: &Pixmap,
         scale: f32,
         now: Instant,
         label: Option<&(Option<Path>, f32)>,
     ) {
-        let points: Vec<_> = self.points.iter().map(place).collect();
+        let points: Vec<_> = self.points.iter().map(place_on(canvas)).collect();
         let [r, g, b] = self.color.rgb();
         let color = |opacity: f32| Color::from_rgba8(r, g, b, (opacity * 255.0) as u8);
         let mut line = |path: &Path, width: f32, color: Color| {
@@ -557,7 +577,7 @@ impl Item {
             piece.stroke_path(path, &paint(color), &stroke, shift, None);
         };
         match self.kind {
-            Kind::Pointer => self.paint_pointer(piece, shift, points[0], scale, label),
+            Kind::Pointer => self.paint_pointer(piece, shift, points[0], scale, label, size_of(canvas)),
             Kind::Ping => {
                 let progress = self.age(now).div_duration_f32(PING);
                 for delay in [0.0, 0.25] {
@@ -589,6 +609,7 @@ impl Item {
         (x, y): (f32, f32),
         scale: f32,
         label: Option<&(Option<Path>, f32)>,
+        canvas: (f32, f32),
     ) {
         let [r, g, b] = self.color.rgb();
         let fill = paint(Color::from_rgba8(r, g, b, 255));
@@ -604,8 +625,7 @@ impl Item {
             piece.fill_path(&arrow, &fill, FillRule::Winding, shift, None);
         }
         let Some((Some(name), width)) = label else { return };
-        let (left, top) = (x + 14.0 * scale, y + 18.0 * scale);
-        let (width, height) = (width + 2.0 * LABEL_PADDING * scale, LABEL_HEIGHT * scale);
+        let (left, top, width, height) = label_place((x, y), *width, scale, canvas);
         // A thick outline rounds the corners.
         let radius = 6.0 * scale;
         if let Some(inner) = tiny_skia::Rect::from_xywh(
@@ -779,6 +799,18 @@ mod tests {
             test.apply(Mark::Pointer { at, color: RED }).draw();
         }
         assert_eq!(test.alpha(210, 160), 0);
+    }
+
+    #[test]
+    fn the_name_is_visible_at_every_edge() {
+        let mut test = Test::new();
+        for x in [0, u16::MAX / 2, u16::MAX] {
+            for y in [0, u16::MAX / 2, u16::MAX] {
+                test.apply(Mark::Pointer { at: Some((x, y)), color: RED }).draw();
+                let solid = test.canvas.pixels().iter().filter(|pixel| pixel.alpha() == 255).count();
+                assert!(solid > 1000, "{solid} at {x} {y}");
+            }
+        }
     }
 
     #[test]

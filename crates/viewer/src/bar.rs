@@ -189,8 +189,11 @@ pub(crate) enum Action {
 
 pub(crate) struct Bar {
     visibility: Visibility,
-    /// From the last time it was shown.
+    /// From the last time it was shown, each row for itself.
     size: Vec2,
+    tools: Vec2,
+    /// How wide the tools are in one row.
+    full_tools: f32,
     /// How wide it is with everything in it.
     full_width: f32,
     middle: f32,
@@ -203,6 +206,8 @@ impl Bar {
         Self {
             visibility: Visibility::default(),
             size: vec2(420.0, 46.0),
+            tools: Vec2::ZERO,
+            full_tools: 0.0,
             full_width: 0.0,
             middle: 0.0,
             introduced: Instant::now(),
@@ -229,8 +234,16 @@ impl Bar {
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos());
         Click::follow(ctx);
-        let place =
-            |middle: f32| Rect::from_min_size(pos2(middle - self.size.x / 2.0, picture.top()), self.size);
+        let window = ctx.content_rect();
+        // Each row fits into the window for itself.
+        let row = |middle: f32, size: Vec2, top: f32| {
+            Align2::CENTER_TOP.anchor_size(pos2(within(window, middle, size.x), top), size)
+        };
+        let (size, tools_size) = (self.size, self.tools);
+        let place = |middle: f32| {
+            let bar = row(middle, size, picture.top());
+            if tools_size == Vec2::ZERO { bar } else { bar.union(row(middle, tools_size, bar.bottom())) }
+        };
         // Stays where it is while it is used. Opening the files makes the picture narrower, and moving the bar
         // then would put another button under the pointer: the one that disconnects.
         let in_use = self.visibility.open
@@ -238,7 +251,6 @@ impl Bar {
         if !in_use {
             self.middle = picture.center().x;
         }
-        self.middle = within(ctx.content_rect(), self.middle, self.size.x);
         let around = Surroundings {
             pointer,
             dragging: ctx.input(|i| i.pointer.any_down()) || pen.is_drawing(),
@@ -256,9 +268,10 @@ impl Bar {
         if shown == 0.0 {
             return None;
         }
-        let top = pos2(self.middle, picture.top() - (1.0 - shown) * (self.size.y + 8.0));
+        let hidden = (1.0 - shown) * (self.size.y + self.tools.y + 8.0);
+        let top = row(self.middle, self.size, picture.top() - hidden).center_top();
         // Without the words, if there is no room for them.
-        let compact = self.full_width > ctx.content_rect().width();
+        let compact = self.full_width > window.width();
         let area = floating(ctx, "session bar", top, |ui| contents(ui, status, options, compact));
         self.size = area.response.rect.size();
         if !compact {
@@ -266,11 +279,16 @@ impl Bar {
         }
         let mut action = area.inner;
         if status.active && status.mode == Mode::Pointing {
-            let below = top + vec2(0.0, self.size.y);
-            let tools = floating(ctx, "session tools", below, |ui| tools(ui, pen));
+            let two_rows = self.full_tools > window.width();
+            let below = row(self.middle, self.tools, top.y + self.size.y).center_top();
+            let tools = floating(ctx, "session tools", below, |ui| tools(ui, pen, two_rows));
             action = action.or(tools.inner);
-            let size = tools.response.rect.size();
-            self.size = vec2(self.size.x.max(size.x), self.size.y + size.y);
+            self.tools = tools.response.rect.size();
+            if !two_rows {
+                self.full_tools = self.tools.x;
+            }
+        } else {
+            self.tools = Vec2::ZERO;
         }
         action
     }
@@ -344,10 +362,9 @@ impl Click {
     /// Whether this was clicked, and the click really was on it.
     fn on(ui: &Ui, response: &Response) -> bool {
         let click: Self = ui.data(|data| data.get_temp(Self::id())).unwrap_or_default();
-        // egui also accepts clicks a little next to a button.
-        let area = response.rect.expand(6.0);
-        response.clicked()
-            && [click.pressed, click.released].iter().all(|pos| pos.is_some_and(|pos| area.contains(pos)))
+        // Not a little next to it, as egui does: that can be the other computer's screen.
+        let inside = |pos: Option<Pos2>| pos.is_some_and(|pos| response.rect.contains(pos));
+        response.clicked() && inside(click.pressed) && inside(click.released)
     }
 }
 
@@ -357,7 +374,21 @@ fn clicked(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> bool {
 }
 
 /// What to point and draw with.
-fn tools(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
+fn tools(ui: &mut Ui, pen: &mut Pen, two_rows: bool) -> Option<Action> {
+    if two_rows {
+        return ui
+            .vertical(|ui| {
+                ui.horizontal(|ui| shapes(ui, pen));
+                ui.horizontal(|ui| colors(ui, pen)).inner
+            })
+            .inner;
+    }
+    shapes(ui, pen);
+    separator(ui);
+    colors(ui, pen)
+}
+
+fn shapes(ui: &mut Ui, pen: &mut Pen) {
     for (tool, icon, tip) in [
         (Tool::Ping, icons::HERE, "Point. Click to say \"here\"."),
         (Tool::Draw(Shape::Pen), icons::PEN, "Draw freely"),
@@ -371,7 +402,10 @@ fn tools(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
             pen.tool = tool;
         }
     }
-    separator(ui);
+}
+
+/// And how, and what to do with what is there.
+fn colors(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
     for color in MarkColor::ALL {
         if clicked(ui, |ui| color_button(ui, color, pen.color == color)) {
             pen.color = color;
@@ -526,10 +560,12 @@ fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {
     let font = egui::FontId::proportional(10.0);
     ui.painter().text(middle, Align2::CENTER_CENTER, screens.selected + 1, font, TEXT);
     let mut chosen = None;
-    Popup::menu(&button).gap(8.0).show(|ui| {
+    let toggle = Click::on(ui, &button).then_some(egui::SetOpenCommand::Toggle);
+    Popup::menu(&button).open_memory(toggle).gap(8.0).show(|ui| {
         for (index, screen) in screens.all.iter().enumerate() {
             let text = format!("Screen {} ({}x{})", index + 1, screen.width, screen.height);
-            if ui.selectable_label(index == screens.selected, text).clicked() && index != screens.selected {
+            let entry = ui.selectable_label(index == screens.selected, text);
+            if Click::on(ui, &entry) && index != screens.selected {
                 chosen = Some(index);
             }
         }
