@@ -69,7 +69,8 @@ Then allow CleanDesk Agent in System Settings under Privacy & Security, in both 
   System Protections. macOS 27.0 to 27.2 call this Device Control and Data Access, and older versions
   Accessibility.
 
-macOS sometimes asks again whether the app may record the screen directly. Run `install.sh` again to update. It signs the app with a certificate it creates on that
+macOS sometimes asks again whether the app may record the screen directly. Connecting wakes the
+display. If the Mac is set to unlock with an Apple Watch, that can unlock it. Run `install.sh` again to update. It signs the app with a certificate it creates on that
 Mac, so the permissions carry over. Anyone who can read `~/Library/Application Support/cleandesk` could
 sign a program that inherits them.
 

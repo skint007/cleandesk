@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::process::{Child, Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,8 @@ const MAX_SIDE: usize = 2560;
 const ASK_SECONDS: f64 = 30.0;
 /// How long to keep trying when capture does not work. Covers a display that is waking up.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
+/// macOS sends the first picture right away, even if nothing on the screen moves.
+const FIRST_FRAME: Duration = Duration::from_secs(5);
 
 pub async fn open() -> Result<Desktop> {
     if !CGPreflightScreenCaptureAccess() {
@@ -249,7 +252,15 @@ fn capture(frames: &FrameSender, started: oneshot::Sender<Result<()>>) {
                 let _ = started.send(Ok(()));
             }
         });
-        let Err(e) = result else { return };
+        let e = match result {
+            Ok(End::NobodyWatching) => return,
+            // From the menu bar. Starting again would ignore what they just decided.
+            Ok(End::StoppedByUser) => {
+                info!("the user stopped screen sharing");
+                return;
+            }
+            Err(e) => e,
+        };
         warn!("screen capture stopped: {e:#}");
         if worked {
             failing_since = Instant::now();
@@ -263,11 +274,16 @@ fn capture(frames: &FrameSender, started: oneshot::Sender<Result<()>>) {
     }
 }
 
-/// Calls `on_start` once capture is running. Returns `Ok` when nobody is watching any more.
-fn stream(frames: &FrameSender, on_start: impl FnOnce()) -> Result<()> {
+enum End {
+    NobodyWatching,
+    StoppedByUser,
+}
+
+/// Calls `on_start` once the first picture has arrived.
+fn stream(frames: &FrameSender, on_start: impl FnOnce()) -> Result<End> {
     let display = main_display()?;
-    let (stopped_tx, stopped) = channel();
-    let output = Output::new(frames.clone(), stopped_tx);
+    let (events_tx, events) = channel();
+    let output = Output::new(frames.clone(), events_tx);
     let stream = unsafe {
         let mode = CGDisplayCopyDisplayMode(display.displayID());
         let (width, height) = match &mode {
@@ -316,17 +332,23 @@ fn stream(frames: &FrameSender, on_start: impl FnOnce()) -> Result<()> {
     if let Some(error) = started.recv_timeout(Duration::from_secs(10)).context("capture did not start")? {
         bail!(error);
     }
-    on_start();
-    loop {
-        match stopped.recv_timeout(Duration::from_millis(200)) {
-            Err(RecvTimeoutError::Timeout) if frames.is_closed() => break,
+    let mut on_start = Some(on_start);
+    let started = Instant::now();
+    let end = loop {
+        match events.recv_timeout(Duration::from_millis(200)) {
+            Ok(StreamEvent::FirstFrame) => _ = on_start.take().map(|on_start| on_start()),
+            Ok(StreamEvent::Stopped { by_user: true, .. }) => return Ok(End::StoppedByUser),
+            Ok(StreamEvent::Stopped { reason, .. }) => bail!(reason),
+            Err(RecvTimeoutError::Timeout) if frames.is_closed() => break Ok(End::NobodyWatching),
+            Err(RecvTimeoutError::Timeout) if on_start.is_some() && started.elapsed() > FIRST_FRAME => {
+                break Err(anyhow!("macOS did not send a picture"));
+            }
             Err(RecvTimeoutError::Timeout) => {}
-            Ok(reason) => bail!("{reason}"),
-            Err(RecvTimeoutError::Disconnected) => bail!("the stream ended"),
+            Err(RecvTimeoutError::Disconnected) => break Err(anyhow!("the stream ended")),
         }
-    }
+    };
     unsafe { stream.stopCaptureWithCompletionHandler(None) };
-    Ok(())
+    end
 }
 
 fn main_display() -> Result<Retained<SCDisplay>> {
@@ -356,9 +378,15 @@ fn main_display() -> Result<Retained<SCDisplay>> {
         .context("no display is available")
 }
 
+enum StreamEvent {
+    FirstFrame,
+    Stopped { by_user: bool, reason: String },
+}
+
 struct OutputState {
     frames: FrameSender,
-    stopped: Sender<String>,
+    events: Sender<StreamEvent>,
+    has_frame: AtomicBool,
 }
 
 define_class!(
@@ -376,7 +404,11 @@ define_class!(
             if let Some(image) = unsafe { sample.image_buffer() }
                 && let Some(frame) = copy_frame(&image)
             {
-                self.ivars().frames.send_replace(Some(Arc::new(frame)));
+                let state = self.ivars();
+                state.frames.send_replace(Some(Arc::new(frame)));
+                if !state.has_frame.swap(true, Ordering::Relaxed) {
+                    let _ = state.events.send(StreamEvent::FirstFrame);
+                }
             }
         }
     }
@@ -384,14 +416,16 @@ define_class!(
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _stream: &SCStream, error: &NSError) {
-            let _ = self.ivars().stopped.send(error.localizedDescription().to_string());
+            let by_user = error.code() == SCStreamErrorCode::UserStopped.0;
+            let reason = error.localizedDescription().to_string();
+            let _ = self.ivars().events.send(StreamEvent::Stopped { by_user, reason });
         }
     }
 );
 
 impl Output {
-    fn new(frames: FrameSender, stopped: Sender<String>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputState { frames, stopped });
+    fn new(frames: FrameSender, events: Sender<StreamEvent>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputState { frames, events, has_frame: AtomicBool::new(false) });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -423,6 +457,9 @@ struct Injector {
     held_buttons: Vec<MouseButton>,
     last_click: Option<Click>,
     clicks: i64,
+    /// Goes up with every press. macOS uses it to tell that a press, a drag and a release belong
+    /// together.
+    press: i64,
 }
 
 struct Click {
@@ -439,6 +476,7 @@ impl Injector {
             held_buttons: Vec::new(),
             last_click: None,
             clicks: 1,
+            press: 0,
         }
     }
 
@@ -460,11 +498,16 @@ impl Injector {
                     Some(MouseButton::Right) => CGEventType::RightMouseDragged,
                     Some(_) => CGEventType::OtherMouseDragged,
                 };
-                CGEvent::new_mouse_event(source, kind, self.position, number(dragging))
+                let event = CGEvent::new_mouse_event(source, kind, self.position, number(dragging));
+                if dragging.is_some() {
+                    set_field(event.as_deref(), CGEventField::MouseEventNumber, self.press);
+                }
+                event
             }
             InputEvent::PointerButton { button, pressed } => {
                 if pressed {
                     self.count_click(button);
+                    self.press += 1;
                 }
                 set_held(&mut self.held_buttons, button, pressed);
                 let kind = match (button, pressed) {
@@ -476,11 +519,8 @@ impl Injector {
                     (_, false) => CGEventType::OtherMouseUp,
                 };
                 let event = CGEvent::new_mouse_event(source, kind, self.position, number(Some(button)));
-                CGEvent::set_integer_value_field(
-                    event.as_deref(),
-                    CGEventField::MouseEventClickState,
-                    self.clicks,
-                );
+                set_field(event.as_deref(), CGEventField::MouseEventClickState, self.clicks);
+                set_field(event.as_deref(), CGEventField::MouseEventNumber, self.press);
                 event
             }
             InputEvent::Scroll { dx, dy } => {
@@ -527,6 +567,10 @@ impl Injector {
         self.clicks = if repeated { self.clicks + 1 } else { 1 };
         self.last_click = Some(Click { button, position: self.position, time: Instant::now() });
     }
+}
+
+fn set_field(event: Option<&CGEvent>, field: CGEventField, value: i64) {
+    CGEvent::set_integer_value_field(event, field, value);
 }
 
 fn set_held<T: PartialEq>(held: &mut Vec<T>, item: T, pressed: bool) {

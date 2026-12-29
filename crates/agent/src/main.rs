@@ -136,6 +136,8 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Added to the directory.");
             if cfg!(windows) {
                 println!("Next: cleandesk-agent install");
+            } else if cfg!(target_os = "macos") {
+                println!("Next: packaging/macos/install.sh");
             } else {
                 println!("Next: cleandesk-agent authorize, then cleandesk-agent run");
             }
