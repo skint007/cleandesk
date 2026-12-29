@@ -514,6 +514,7 @@ impl Remote {
         }
         self.fps.update(self.session.frames());
 
+        let was_viewing = self.view_only;
         let mut leave = false;
         if self.bar_visible(&ctx) {
             egui::Panel::top("session").show(ui, |ui| {
@@ -526,8 +527,11 @@ impl Remote {
                             self.fullscreen_since = Instant::now();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                         }
-                        ui.checkbox(&mut self.view_only, "View only")
-                            .on_hover_text("Untick this to use the other computer's mouse and keyboard");
+                        // Not before there is something to see, so that nobody takes control by accident.
+                        if *phase == Phase::Active {
+                            ui.checkbox(&mut self.view_only, "View only")
+                                .on_hover_text("Untick this to use the other computer's mouse and keyboard");
+                        }
                         // The rest does nothing while viewing.
                         if !self.view_only {
                             ui.checkbox(&mut options.share_clipboard, "Share clipboard")
@@ -565,7 +569,8 @@ impl Remote {
                     let rect = Rect::from_center_size(area.center(), size * scale);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-                    if self.view_only {
+                    // Pointer events since the last frame are from before the user took control.
+                    if self.view_only || was_viewing {
                         self.explain_view_only(ui, rect);
                     } else {
                         self.send_pointer(ui, rect);
@@ -625,9 +630,10 @@ impl Remote {
         // The first movement after taking control always counts, and buttons were let go.
         self.last_pointer = None;
         self.held_buttons.clear();
-        let clicked = ui.input(|i| {
-            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
-        });
+        let clicked = self.view_only
+            && ui.input(|i| {
+                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
+            });
         if clicked {
             self.refused = Some(Instant::now());
         }
