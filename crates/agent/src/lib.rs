@@ -10,6 +10,7 @@ pub mod service;
 mod session;
 mod video;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,12 @@ use cleandesk_proto::{
 };
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{info, warn};
 
 pub use config::Config;
 use desktop::Backend;
+use desktop::tray::{Choice, Status, Tray};
 
 /// How long a viewer has to use a ticket.
 const TICKET_LIFETIME: Duration = Duration::from_secs(30);
@@ -42,6 +44,14 @@ pub(crate) struct Agent {
     offers: Mutex<Vec<Offer>>,
     /// Name of the connected viewer. Only one can connect at a time.
     pub active: Mutex<Option<String>>,
+    config: Mutex<Config>,
+    config_path: PathBuf,
+    /// What the tray icon shows.
+    status: watch::Sender<Status>,
+    /// Set while there is a connection to the server.
+    server: Mutex<Option<mpsc::Sender<AgentToServer>>>,
+    /// Someone at the computer wants the session to end.
+    pub ended: Notify,
     pub files: files::Files,
 }
 
@@ -50,6 +60,46 @@ impl Agent {
         let mut offers = lock(&self.offers);
         offers.retain(|offer| offer.expires > Instant::now());
         offers.push(offer);
+    }
+
+    fn asks_first(&self) -> bool {
+        lock(&self.config).ask_first
+    }
+
+    /// Does what someone at the computer has chosen.
+    fn choose(&self, choice: Choice) {
+        match choice {
+            Choice::Disconnect => self.ended.notify_waiters(),
+            Choice::Access(access) => {
+                let server = lock(&self.server).clone();
+                if access == Access::Unattended && server.is_none() {
+                    return warn!("not letting people in without asking: the server cannot be reached");
+                }
+                {
+                    let mut config = lock(&self.config);
+                    config.ask_first = access == Access::Ask;
+                    if let Err(e) = config.save(&self.config_path) {
+                        warn!("the choice is lost when the agent restarts: {e:#}");
+                    }
+                }
+                info!(?access, "chosen at the computer");
+                self.show_access(access);
+                if let Some(server) = server {
+                    // If this fails, the connection is about to end. The next login says it again.
+                    let _ = server.try_send(AgentToServer::SetAccess(access));
+                }
+            }
+        }
+    }
+
+    fn show_access(&self, access: Access) {
+        self.status.send_modify(|status| status.access = Some(access));
+    }
+
+    /// Shows in the tray that someone is connected until the result is dropped.
+    pub fn show_connected(&self, name: &str) -> Connected<'_> {
+        self.status.send_modify(|status| status.connected = Some(name.to_owned()));
+        Connected(self)
     }
 
     /// Tickets work once, and only until they expire.
@@ -61,41 +111,86 @@ impl Agent {
     }
 }
 
+pub(crate) struct Connected<'a>(&'a Agent);
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.0.status.send_modify(|status| status.connected = None);
+    }
+}
+
+/// Marks the connection to the server as usable until dropped.
+struct Online<'a>(&'a Agent);
+
+impl<'a> Online<'a> {
+    fn new(agent: &'a Agent, server: mpsc::Sender<AgentToServer>) -> Self {
+        *lock(&agent.server) = Some(server);
+        agent.status.send_modify(|status| status.online = true);
+        Self(agent)
+    }
+}
+
+impl Drop for Online<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.server) = None;
+        self.0.status.send_modify(|status| status.online = false);
+    }
+}
+
 /// Adds this computer to the directory using a one-time code from the server.
 pub async fn enroll(server: &str, code: Secret, name: String, access: Access) -> Result<Config> {
     let login = Login::Enroll { code, name, os: os_name(), access };
     match log_in(server, login).await?.0 {
-        LoginReply::Enrolled { id, key } => Ok(Config { server: server.to_owned(), id, key }),
+        LoginReply::Enrolled { id, key } => {
+            Ok(Config { server: server.to_owned(), id, key, ask_first: false })
+        }
         LoginReply::Refused(reason) => bail!(reason),
         other => bail!("unexpected reply from the server: {other:?}"),
     }
 }
 
-/// Runs until the listener fails.
-pub async fn run(config: Config, listener: TcpListener, backend: Backend) -> Result<()> {
+/// Runs until the listener fails. `path` is where the configuration comes from.
+pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: Backend) -> Result<()> {
     let mut address = listener.local_addr()?;
     if address.ip().is_unspecified() {
         // Listening on every address, but viewers need one they can use.
         address.set_ip(tailnet_ip().context("Tailscale is not running; use --bind with a specific address")?);
     }
     let address = address.to_string();
+    let access = config.ask_first.then_some(Access::Ask);
+    let (status_tx, status) = watch::channel(Status { access, ..Status::default() });
+    let (choices_tx, mut choices) = mpsc::unbounded_channel();
+    backend.show_tray(Tray { status, choices: choices_tx });
     let agent = Arc::new(Agent {
+        config: Mutex::new(config),
+        config_path: path,
+        status: status_tx,
+        server: Mutex::default(),
+        ended: Notify::new(),
         backend,
         offers: Mutex::default(),
         active: Mutex::default(),
         files: files::Files::default(),
     });
+    let choose = async {
+        while let Some(choice) = choices.recv().await {
+            agent.choose(choice);
+        }
+        // There is no icon.
+        std::future::pending().await
+    };
     tokio::select! {
         result = session::accept(agent.clone(), listener) => result,
-        () = stay_connected(&agent, &config, &address) => unreachable!("reconnects forever"),
+        () = stay_connected(&agent, &address) => unreachable!("reconnects forever"),
+        () = choose => unreachable!("never ends"),
     }
 }
 
-async fn stay_connected(agent: &Agent, config: &Config, address: &str) {
+async fn stay_connected(agent: &Agent, address: &str) {
     let mut delay = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        let Err(e) = serve_directory(agent, config, address).await;
+        let Err(e) = serve_directory(agent, address).await;
         // A connection that lasted a while means the server is fine, so start over quickly.
         if started.elapsed() > Duration::from_secs(60) {
             delay = Duration::from_secs(1);
@@ -106,12 +201,14 @@ async fn stay_connected(agent: &Agent, config: &Config, address: &str) {
     }
 }
 
-async fn serve_directory(agent: &Agent, config: &Config, address: &str) -> Result<std::convert::Infallible> {
+async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::Infallible> {
+    let config = lock(&agent.config).clone();
     let login = Login::Agent {
-        id: config.id.clone(),
-        key: config.key.clone(),
+        id: config.id,
+        key: config.key,
         os: os_name(),
         address: address.to_owned(),
+        locked: config.ask_first,
     };
     let (reply, mut reader, writer) = log_in(&config.server, login).await?;
     match reply {
@@ -122,11 +219,21 @@ async fn serve_directory(agent: &Agent, config: &Config, address: &str) -> Resul
 
     let (tx, rx) = mpsc::channel(16);
     spawn_writer(writer, rx, AgentToServer::Ping);
+    let _online = Online::new(agent, tx.clone());
+    // Again, because it can have been chosen while we were logging in.
+    if agent.asks_first() {
+        tx.send(AgentToServer::SetAccess(Access::Ask)).await?;
+    }
     loop {
         match read_live(&mut reader, CONTROL_LIMIT).await? {
             ServerToAgent::Ping => {}
+            ServerToAgent::Access(access) => {
+                agent.show_access(if agent.asks_first() { Access::Ask } else { access });
+            }
             ServerToAgent::Offer { offer, ticket, viewer, access } => {
                 let expires = Instant::now() + TICKET_LIFETIME;
+                // Whatever the server says.
+                let access = if agent.asks_first() { Access::Ask } else { access };
                 agent.add_offer(Offer { ticket, viewer, access, expires });
                 tx.send(AgentToServer::OfferReady { offer }).await.context("connection closed")?;
             }

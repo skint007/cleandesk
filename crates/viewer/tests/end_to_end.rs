@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cleandesk_agent::desktop::Backend;
+use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_proto::{
     Access, CLIPBOARD_LIMIT, Device, InputEvent, Mark, MarkColor, Secret, ServerToViewer, Shape,
     ViewerToServer, keys,
@@ -23,6 +24,9 @@ struct World {
     guest: Secret,
     agent: AbortHandle,
     input: mpsc::UnboundedReceiver<InputEvent>,
+    /// What the person at the computer sees and can do.
+    tray: Tray,
+    config: tempfile::TempDir,
 }
 
 async fn world(access: Access, approve: bool) -> World {
@@ -36,10 +40,14 @@ async fn world(access: Access, approve: bool) -> World {
 
     let config = cleandesk_agent::enroll(&server, code, "test pc".into(), access).await.unwrap();
     let (input_tx, input) = mpsc::unbounded_channel();
-    let backend = Backend::TestPattern { approve, input: input_tx };
+    let (tray_tx, mut trays) = mpsc::unbounded_channel();
+    let backend = Backend::TestPattern { approve, input: input_tx, tray: tray_tx };
+    let config_dir = tempfile::tempdir().unwrap();
+    let path = config_dir.path().join("agent.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let agent = tokio::spawn(cleandesk_agent::run(config, listener, backend)).abort_handle();
-    World { server, admin, guest, agent, input }
+    let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
+    let tray = trays.recv().await.unwrap();
+    World { server, admin, guest, agent, input, tray, config: config_dir }
 }
 
 fn wake() -> Wake {
@@ -361,4 +369,48 @@ async fn drawing_on_the_screen() {
     until("the line", || is_blue() == Some(true)).await;
     session.mark(Mark::Clear);
     until("no line", || is_blue() == Some(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_at_the_computer_decides() {
+    let world = world(Access::Unattended, false).await;
+    let status = || world.tray.status.borrow().clone();
+    let choose = |choice| world.tray.choices.send(choice).unwrap();
+    let mut directory = viewer(&world, &world.admin);
+    let device = device_where(&mut directory, |d| d.online && !d.locked).await;
+    until("the status", || status().online && status().access == Some(Access::Unattended)).await;
+
+    // They see who is connected and can end it.
+    let (address, first) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, first, "Anna".into(), wake());
+    until("a frame", || session.frames() > 0).await;
+    assert_eq!(status().connected.as_deref(), Some("Anna"));
+    choose(Choice::Disconnect);
+    assert!(ended(&session).await.contains("ended at the computer"));
+    until("nobody", || status().connected.is_none()).await;
+
+    // An admin cannot take back that they want to be asked.
+    choose(Choice::Access(Access::Ask));
+    device_where(&mut directory, |d| d.locked && d.access == Access::Ask).await;
+    let id = device.id.clone();
+    directory.send(ViewerToServer::SetAccess { device: id.clone(), access: Access::Unattended });
+    let reason = next(&mut directory, |event| match event {
+        Event::Message(ServerToViewer::Rejected(reason)) => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert!(reason.contains("only they"), "{reason}");
+    let (address, second) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, second, String::new(), wake());
+    assert!(ended(&session).await.contains("declined"));
+    // It is kept on the computer itself.
+    let saved = std::fs::read_to_string(world.config.path().join("agent.json")).unwrap();
+    assert!(saved.contains("\"ask_first\": true"), "{saved}");
+
+    // They can give it back, and then an admin can change it.
+    choose(Choice::Access(Access::Unattended));
+    device_where(&mut directory, |d| !d.locked && d.access == Access::Unattended).await;
+    directory.send(ViewerToServer::SetAccess { device: id, access: Access::Ask });
+    device_where(&mut directory, |d| !d.locked && d.access == Access::Ask).await;
+    until("the change", || status().access == Some(Access::Ask)).await;
 }

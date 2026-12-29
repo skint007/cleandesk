@@ -36,6 +36,8 @@ pub struct Device {
     pub name: String,
     pub os: String,
     pub access: Access,
+    /// Someone at the computer chose [`Access::Ask`]. Only they can change that.
+    pub locked: bool,
     pub online: bool,
     /// Unix seconds. `None` if the computer has never connected.
     pub last_seen: Option<i64>,
@@ -58,6 +60,8 @@ pub enum Login {
         key: Secret,
         os: String,
         address: String,
+        /// The same as [`Device::locked`].
+        locked: bool,
     },
     Viewer {
         token: Secret,
@@ -84,6 +88,8 @@ pub enum ServerToAgent {
         viewer: String,
         access: Access,
     },
+    /// What is set now. Sent at login and after every change.
+    Access(Access),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,6 +99,8 @@ pub enum AgentToServer {
     OfferReady {
         offer: u64,
     },
+    /// Someone at the computer chose this.
+    SetAccess(Access),
 }
 
 // ---- Viewer <-> server ----

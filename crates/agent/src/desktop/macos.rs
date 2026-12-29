@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use super::macos_overlay::Overlay;
+use super::tray::Tray;
 use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, marks, polled_clipboard};
 use crate::video::frame_channel;
 
@@ -139,6 +140,10 @@ pub fn run_main_loop() {
     // No Dock icon or menu bar.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.run();
+}
+
+pub fn show_tray(tray: Tray) {
+    super::macos_tray::show(tray);
 }
 
 pub async fn ask(caller: &Caller) -> Result<bool> {

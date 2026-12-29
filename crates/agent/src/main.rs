@@ -164,7 +164,7 @@ async fn run(cli: Cli) -> Result<()> {
             let config = Config::load(&path)?;
             let listener = listen(bind, port).await;
             let backend = if test_pattern { test_backend() } else { Backend::Native };
-            cleandesk_agent::run(config, listener, backend).await?;
+            cleandesk_agent::run(config, path, listener, backend).await?;
         }
         #[cfg(windows)]
         Command::Clipboard => cleandesk_agent::desktop::clipboard_helper::run().await?,
@@ -201,5 +201,5 @@ fn test_backend() -> Backend {
             info!("input: {event:?}");
         }
     });
-    Backend::TestPattern { approve: true, input }
+    Backend::TestPattern { approve: true, input, tray: tokio::sync::mpsc::unbounded_channel().0 }
 }

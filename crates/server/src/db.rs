@@ -55,6 +55,12 @@ impl Db {
                  expires INTEGER NOT NULL
              );",
         )?;
+        // Added later.
+        let known =
+            conn.prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'locked'")?.exists([])?;
+        if !known {
+            conn.execute("ALTER TABLE devices ADD COLUMN locked INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -100,11 +106,12 @@ impl Db {
         Ok(Some((id, key)))
     }
 
-    /// Checks a device's key and records that it is here now.
-    pub fn login_device(&self, id: &str, key: &Secret, os: &str) -> Result<bool> {
+    /// Checks a device's key and records that it is here now, and whether someone there chose to be asked.
+    pub fn login_device(&self, id: &str, key: &Secret, os: &str, locked: bool) -> Result<bool> {
         let updated = self.conn().execute(
-            "UPDATE devices SET os = ?3, last_seen = ?4 WHERE id = ?1 AND key_hash = ?2",
-            params![id, hash(key), os, now()],
+            "UPDATE devices SET os = ?3, last_seen = ?4, locked = ?5, unattended = unattended AND NOT ?5
+             WHERE id = ?1 AND key_hash = ?2",
+            params![id, hash(key), os, now(), locked],
         )?;
         Ok(updated == 1)
     }
@@ -118,7 +125,7 @@ impl Db {
     pub fn devices(&self) -> Result<Vec<Device>> {
         let conn = self.conn();
         let mut query = conn.prepare(
-            "SELECT id, name, os, unattended, last_seen FROM devices ORDER BY name COLLATE NOCASE, id",
+            "SELECT id, name, os, unattended, last_seen, locked FROM devices ORDER BY name COLLATE NOCASE, id",
         )?;
         let rows = query.query_map([], |row| {
             Ok(Device {
@@ -128,6 +135,7 @@ impl Db {
                 access: if row.get(3)? { Access::Unattended } else { Access::Ask },
                 online: false,
                 last_seen: row.get(4)?,
+                locked: row.get(5)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -141,10 +149,22 @@ impl Db {
         Ok(unattended.map(|u: bool| if u { Access::Unattended } else { Access::Ask }))
     }
 
-    pub fn set_access(&self, id: &str, access: Access) -> Result<()> {
+    /// For an admin. Returns whether it was allowed: not if someone at the computer chose to be asked.
+    pub fn set_access(&self, id: &str, access: Access) -> Result<bool> {
+        let unattended = access == Access::Unattended;
+        let updated = self.conn().execute(
+            "UPDATE devices SET unattended = ?2 WHERE id = ?1 AND NOT (locked AND ?2)",
+            params![id, unattended],
+        )?;
+        Ok(updated == 1)
+    }
+
+    /// For someone at the computer.
+    pub fn choose_access(&self, id: &str, access: Access) -> Result<()> {
+        let unattended = access == Access::Unattended;
         self.conn().execute(
-            "UPDATE devices SET unattended = ?2 WHERE id = ?1",
-            params![id, access == Access::Unattended],
+            "UPDATE devices SET unattended = ?2, locked = NOT ?2 WHERE id = ?1",
+            params![id, unattended],
         )?;
         Ok(())
     }
@@ -210,9 +230,47 @@ mod tests {
         let code = db.create_enroll_code().unwrap();
         let (id, key) = db.enroll(&code, "pc", "Linux", Access::Ask).unwrap().unwrap();
         assert!(db.enroll(&code, "other", "Linux", Access::Ask).unwrap().is_none());
-        assert!(db.login_device(&id, &key, "Linux").unwrap());
-        assert!(!db.login_device(&id, &Secret::generate(), "Linux").unwrap());
+        assert!(db.login_device(&id, &key, "Linux", false).unwrap());
+        assert!(!db.login_device(&id, &Secret::generate(), "Linux", false).unwrap());
         assert_eq!(db.device_access(&id).unwrap(), Some(Access::Ask));
+    }
+
+    #[test]
+    fn someone_at_the_computer_has_the_last_word() {
+        let db = Db::in_memory().unwrap();
+        let code = db.create_enroll_code().unwrap();
+        let (id, key) = db.enroll(&code, "pc", "Linux", Access::Unattended).unwrap().unwrap();
+        let now = || (db.devices().unwrap()[0].access, db.devices().unwrap()[0].locked);
+        // An admin can change it either way at first.
+        assert!(db.set_access(&id, Access::Ask).unwrap());
+        assert!(db.set_access(&id, Access::Unattended).unwrap());
+        db.choose_access(&id, Access::Ask).unwrap();
+        assert!(!db.set_access(&id, Access::Unattended).unwrap());
+        assert_eq!(now(), (Access::Ask, true));
+        // Given back.
+        db.choose_access(&id, Access::Unattended).unwrap();
+        assert_eq!(now(), (Access::Unattended, false));
+        // Chosen while the server could not be reached.
+        assert!(db.login_device(&id, &key, "Linux", true).unwrap());
+        assert_eq!(now(), (Access::Ask, true));
+        assert!(db.login_device(&id, &key, "Linux", false).unwrap());
+        assert_eq!(now(), (Access::Ask, false));
+    }
+
+    #[test]
+    fn databases_from_before_are_updated() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE devices (id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, name TEXT NOT NULL,
+                 os TEXT NOT NULL, unattended INTEGER NOT NULL, last_seen INTEGER);
+             INSERT INTO devices VALUES ('a', 'h', 'pc', 'Linux', 1, NULL);",
+        )
+        .unwrap();
+        let db = Db::init(Db::init(conn).unwrap().0.into_inner().unwrap()).unwrap();
+        assert_eq!(
+            (db.devices().unwrap()[0].access, db.devices().unwrap()[0].locked),
+            (Access::Unattended, false)
+        );
     }
 
     #[test]

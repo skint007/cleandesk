@@ -125,6 +125,10 @@ async fn session(
         desktop = prepare => desktop?,
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
+    let ended = agent.ended.notified();
+    tokio::pin!(ended);
+    ended.as_mut().enable();
+    let _connected = agent.show_connected(caller.who());
     let _notice = agent.backend.announce(caller).await;
     let (files, _allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
@@ -189,6 +193,7 @@ async fn session(
                     (None, _) => {}
                 }
             }
+            () = &mut ended => break Ok("the session was ended at the computer"),
             // The encoder may be waiting for the viewer and not notice either of these.
             () = tx.closed() => break Ok("the viewer stopped receiving"),
             () = desktop.input.closed() => break Ok("screen sharing was stopped at the computer"),

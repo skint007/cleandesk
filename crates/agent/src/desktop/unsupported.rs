@@ -8,6 +8,8 @@ pub async fn open(_caller: &Caller) -> Result<Desktop> {
     bail!("controlling this operating system is not supported yet")
 }
 
+pub fn show_tray(_tray: super::tray::Tray) {}
+
 pub async fn ask(_caller: &Caller) -> Result<bool> {
     bail!("controlling this operating system is not supported yet")
 }
