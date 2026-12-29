@@ -3,6 +3,7 @@
 //! egui only reports keys it knows and folds modifiers together, so while a session has the
 //! keyboard we take key events from winit before egui sees them.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use cleandesk_proto::{InputEvent, keys};
@@ -39,6 +40,27 @@ impl Grab {
 pub struct WithKeyboard<'a> {
     pub app: EframeWinitApplication<'a>,
     pub grab: Grab,
+    /// Keys whose press was sent. Others may already be down when the window gets focus, and must not
+    /// start repeating on the remote computer.
+    sent: HashSet<u16>,
+}
+
+impl<'a> WithKeyboard<'a> {
+    pub fn new(app: EframeWinitApplication<'a>, grab: Grab) -> Self {
+        Self { app, grab, sent: HashSet::new() }
+    }
+}
+
+/// Whether to pass on a key event, given the keys that are down as far as the remote computer knows.
+fn should_send(sent: &mut HashSet<u16>, code: u16, pressed: bool, repeat: bool, synthetic: bool) -> bool {
+    match (pressed, repeat || synthetic) {
+        (true, false) => {
+            sent.insert(code);
+            true
+        }
+        (true, true) => repeat && sent.contains(&code),
+        (false, _) => sent.remove(&code),
+    }
 }
 
 impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
@@ -46,22 +68,24 @@ impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
         match &event {
             WindowEvent::KeyboardInput { event: key, is_synthetic, .. } => {
                 let pressed = key.state == ElementState::Pressed;
-                // Synthetic presses are keys that were already down when the window got focus, usually
-                // from switching to it.
-                let ignore = *is_synthetic && pressed;
                 let code = match key.physical_key {
                     PhysicalKey::Code(code) => evdev(code),
                     PhysicalKey::Unidentified(_) => None,
                 };
                 let grabbed = match code {
-                    Some(code) if !ignore => self.grab.send(InputEvent::Key { code, pressed }),
+                    Some(code) if should_send(&mut self.sent, code, pressed, key.repeat, *is_synthetic) => {
+                        self.grab.send(InputEvent::Key { code, pressed })
+                    }
                     _ => self.grab.0.lock().is_ok_and(|target| target.is_some()),
                 };
                 if grabbed {
                     return;
                 }
             }
-            WindowEvent::Focused(false) => _ = self.grab.send(InputEvent::ReleaseAll),
+            WindowEvent::Focused(false) => {
+                self.sent.clear();
+                self.grab.send(InputEvent::ReleaseAll);
+            }
             _ => {}
         }
         self.app.window_event(event_loop, id, event);
@@ -139,4 +163,24 @@ fn evdev(code: KeyCode) -> Option<u16> {
         MediaTrackNext => NEXT_TRACK, MediaTrackPrevious => PREV_TRACK,
         MediaPlayPause => PLAY_PAUSE, MediaStop => STOP_TRACK,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_repeats_what_was_pressed_here() {
+        let mut sent = HashSet::new();
+        let mut send =
+            |pressed, repeat, synthetic| should_send(&mut sent, keys::BACKSPACE, pressed, repeat, synthetic);
+        // Held down in another window, then switched to ours.
+        assert!(!send(true, false, true));
+        assert!(!send(true, true, false));
+        assert!(!send(false, false, false));
+        // Pressed, held and released here.
+        assert!(send(true, false, false));
+        assert!(send(true, true, false));
+        assert!(send(false, false, false));
+    }
 }

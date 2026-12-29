@@ -465,6 +465,8 @@ struct Injector {
     /// Keys rather than flags, because the left and right ones share a flag.
     held_modifiers: Vec<u16>,
     held_keys: Vec<u16>,
+    /// Whether the viewer has switched Caps Lock. A simulated press does not switch the real one.
+    caps_switched: bool,
     position: CGPoint,
     /// With the number of the press, in the order they were pressed. A drag belongs to the first.
     held_buttons: Vec<(MouseButton, i64)>,
@@ -486,6 +488,7 @@ impl Injector {
         Self {
             held_modifiers: Vec::new(),
             held_keys: Vec::new(),
+            caps_switched: false,
             position: CGPoint::ZERO,
             held_buttons: Vec::new(),
             last_click: None,
@@ -561,6 +564,10 @@ impl Injector {
                 // macOS does not repeat keys for us. The viewer sends a press again instead.
                 let repeat = pressed && self.held_keys.contains(&code);
                 set_held(&mut self.held_keys, code, pressed);
+                if code == keys::CAPS_LOCK {
+                    self.caps_switched ^= pressed && !repeat;
+                    return;
+                }
                 let event = CGEvent::new_keyboard_event(source, key, pressed);
                 set_field(event.as_deref(), CGEventField::KeyboardEventAutorepeat, repeat.into());
                 event
@@ -571,7 +578,10 @@ impl Injector {
             warn!("macOS did not create an input event");
             return;
         };
-        let other_flags = CGEvent::flags(Some(&event)) - ALL_MODIFIERS;
+        let mut other_flags = CGEvent::flags(Some(&event)) - ALL_MODIFIERS;
+        if self.caps_switched {
+            other_flags.toggle(CGEventFlags::MaskAlphaShift);
+        }
         CGEvent::set_flags(Some(&event), other_flags | self.modifiers());
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     }
