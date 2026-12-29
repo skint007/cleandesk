@@ -84,7 +84,20 @@ fn main() -> Result<()> {
         }
         _ => tracing_subscriber::fmt().init(),
     }
-    tokio::runtime::Runtime::new()?.block_on(run(cli))
+    let runtime = tokio::runtime::Runtime::new()?;
+    #[cfg(target_os = "macos")]
+    if matches!(cli.command, Command::Run { test_pattern: false, .. }) {
+        runtime.spawn(async {
+            if let Err(e) = run(cli).await {
+                tracing::error!("{e:#}");
+            }
+            std::process::exit(1);
+        });
+        cleandesk_agent::desktop::native::request_permissions();
+        cleandesk_agent::desktop::native::run_main_loop();
+        return Ok(());
+    }
+    runtime.block_on(run(cli))
 }
 
 /// Appends, but starts over once the file is large.
@@ -108,7 +121,11 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Command::Enroll { server, code, name, unattended } => {
-            let name = name.unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
+            let name = name.unwrap_or_else(|| {
+                let host = gethostname::gethostname().to_string_lossy().into_owned();
+                // macOS adds this.
+                host.strip_suffix(".local").map(str::to_owned).unwrap_or(host)
+            });
             let access = if unattended { Access::Unattended } else { Access::Ask };
             let server = net::server_address(&server);
             // Before using up the code, so that a failure here can be retried.
@@ -121,6 +138,8 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Added to the directory.");
             if cfg!(windows) {
                 println!("Next: cleandesk-agent install");
+            } else if cfg!(target_os = "macos") {
+                println!("Next: packaging/macos/install.sh");
             } else {
                 println!("Next: cleandesk-agent authorize, then cleandesk-agent run");
             }

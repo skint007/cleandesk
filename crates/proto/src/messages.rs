@@ -174,7 +174,8 @@ pub enum InputEvent {
         dy: f32,
     },
     /// A physical key as a Linux evdev code (see [`crate::keys`]). The remote computer applies its
-    /// own keyboard layout.
+    /// own keyboard layout. While a key is held, the viewer sends the press again at its own repeat
+    /// rate.
     Key {
         code: u16,
         pressed: bool,

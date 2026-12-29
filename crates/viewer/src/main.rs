@@ -48,6 +48,6 @@ fn main() -> Result<()> {
         }),
         &event_loop,
     );
-    event_loop.run_app(&mut WithKeyboard { app, grab })?;
+    event_loop.run_app(&mut WithKeyboard::new(app, grab))?;
     Ok(())
 }

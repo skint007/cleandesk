@@ -3,6 +3,7 @@
 //! egui only reports keys it knows and folds modifiers together, so while a session has the
 //! keyboard we take key events from winit before egui sees them.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use cleandesk_proto::{InputEvent, keys};
@@ -29,6 +30,10 @@ impl Grab {
         *current = target;
     }
 
+    fn is_active(&self) -> bool {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
+    }
+
     fn send(&self, event: InputEvent) -> bool {
         let current = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         current.as_ref().is_some_and(|target| target.send(event).is_ok())
@@ -39,6 +44,40 @@ impl Grab {
 pub struct WithKeyboard<'a> {
     pub app: EframeWinitApplication<'a>,
     pub grab: Grab,
+    keys: Keys,
+}
+
+impl<'a> WithKeyboard<'a> {
+    pub fn new(app: EframeWinitApplication<'a>, grab: Grab) -> Self {
+        Self { app, grab, keys: Keys::default() }
+    }
+}
+
+/// Keeps track of where a key was pressed. One that was pressed elsewhere, before a session had the
+/// keyboard, must not start repeating on the remote computer.
+#[derive(Default)]
+struct Keys {
+    sent: HashSet<u16>,
+    elsewhere: HashSet<u16>,
+}
+
+impl Keys {
+    fn should_send(&mut self, code: u16, pressed: bool, repeat: bool, elsewhere: bool) -> bool {
+        if !pressed {
+            self.elsewhere.remove(&code);
+            return self.sent.remove(&code);
+        }
+        if !elsewhere && self.sent.contains(&code) {
+            return true;
+        }
+        if repeat || elsewhere || self.elsewhere.contains(&code) {
+            // It may have been sent to a session that is over by now.
+            self.sent.remove(&code);
+            self.elsewhere.insert(code);
+            return false;
+        }
+        self.sent.insert(code)
+    }
 }
 
 impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
@@ -46,22 +85,26 @@ impl ApplicationHandler<UserEvent> for WithKeyboard<'_> {
         match &event {
             WindowEvent::KeyboardInput { event: key, is_synthetic, .. } => {
                 let pressed = key.state == ElementState::Pressed;
-                // The remote computer does its own key repeat. Synthetic presses are keys that were
-                // already down when the window got focus, usually from switching to it.
-                let ignore = key.repeat || (*is_synthetic && pressed);
                 let code = match key.physical_key {
                     PhysicalKey::Code(code) => evdev(code),
                     PhysicalKey::Unidentified(_) => None,
                 };
-                let grabbed = match code {
-                    Some(code) if !ignore => self.grab.send(InputEvent::Key { code, pressed }),
-                    _ => self.grab.0.lock().is_ok_and(|target| target.is_some()),
-                };
+                let grabbed = self.grab.is_active();
+                // Synthetic presses are keys that were already down when the window got focus.
+                let elsewhere = *is_synthetic || !grabbed;
+                if let Some(code) = code
+                    && self.keys.should_send(code, pressed, key.repeat, elsewhere)
+                {
+                    self.grab.send(InputEvent::Key { code, pressed });
+                }
                 if grabbed {
                     return;
                 }
             }
-            WindowEvent::Focused(false) => _ = self.grab.send(InputEvent::ReleaseAll),
+            WindowEvent::Focused(false) => {
+                self.keys = Keys::default();
+                self.grab.send(InputEvent::ReleaseAll);
+            }
             _ => {}
         }
         self.app.window_event(event_loop, id, event);
@@ -139,4 +182,29 @@ fn evdev(code: KeyCode) -> Option<u16> {
         MediaTrackNext => NEXT_TRACK, MediaTrackPrevious => PREV_TRACK,
         MediaPlayPause => PLAY_PAUSE, MediaStop => STOP_TRACK,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_repeats_what_was_pressed_here() {
+        let mut held = Keys::default();
+        let mut press = |repeat, elsewhere| held.should_send(keys::BACKSPACE, true, repeat, elsewhere);
+        // Held down in another window or before the session started. X11 reports the first repeat
+        // after that as a new press.
+        assert!(!press(false, true));
+        assert!(!press(false, false));
+        assert!(!press(true, false));
+        assert!(!held.should_send(keys::BACKSPACE, false, false, false));
+        // Pressed, held and released here.
+        assert!(held.should_send(keys::BACKSPACE, true, false, false));
+        assert!(held.should_send(keys::BACKSPACE, true, true, false));
+        assert!(held.should_send(keys::BACKSPACE, false, false, false));
+        // Still held when the session ends and another one starts.
+        assert!(held.should_send(keys::BACKSPACE, true, false, false));
+        assert!(!held.should_send(keys::BACKSPACE, true, true, true));
+        assert!(!held.should_send(keys::BACKSPACE, true, true, false));
+    }
 }

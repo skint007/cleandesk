@@ -152,6 +152,10 @@ fn os_name() -> String {
             return name.trim_matches('"').to_owned();
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output() {
+        return format!("macOS {}", String::from_utf8_lossy(&output.stdout).trim());
+    }
     match std::env::consts::OS {
         "windows" => "Windows",
         "macos" => "macOS",

@@ -17,9 +17,7 @@ encryption, so the server and agent listen only on the Tailscale address unless 
 |---|---|---|
 | Linux, Wayland (tested on KDE Plasma 6) | yes | yes |
 | Windows 11 | yes, including the login screen | not tested |
-| macOS | not yet | not tested |
-
-Not tested yet: Windows administrator prompts.
+| macOS 27 | yes, while someone is signed in | not tested |
 
 Not there yet: choosing between several monitors, clipboard, file transfer, sound, the Linux
 login screen, and catching shortcuts such as Alt+Tab before the local desktop does.
@@ -57,6 +55,24 @@ On each Windows computer, as an administrator:
 
 This installs a service that runs as SYSTEM, which it needs to show the login screen. It accepts
 connections only from Tailscale addresses. Its key and log are in `C:\ProgramData\CleanDesk`.
+
+On each Mac to control, from a copy of this repository and with Rust and the Xcode command line tools
+installed:
+
+    cargo run --release -p cleandesk-agent -- enroll --server SERVER --code CODE
+    packaging/macos/install.sh
+
+Then allow CleanDesk Agent in System Settings under Privacy & Security, in both of these sections:
+
+- Screen & System Audio Recording
+- System & App Protection Override, for the mouse and keyboard. Add the app with +, then choose Override
+  System Protections. macOS 27.0 to 27.2 call this Device Control and Data Access, and older versions
+  Accessibility.
+
+macOS sometimes asks again whether the app may record the screen directly. Connecting wakes the
+display. If the Mac is set to unlock with an Apple Watch, that can unlock it. Run `install.sh` again to update. It signs the app with a certificate it creates on that
+Mac, so the permissions carry over. Anyone who can read `~/Library/Application Support/cleandesk` could
+sign a program that inherits them.
 
 Then start `cleandesk-viewer` and enter the server and the access token.
 
