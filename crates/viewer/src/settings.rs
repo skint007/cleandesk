@@ -10,6 +10,8 @@ pub struct Settings {
     pub token: Secret,
     #[serde(default = "yes")]
     pub share_clipboard: bool,
+    #[serde(default = "yes")]
+    pub send_shortcuts: bool,
 }
 
 fn yes() -> bool {
@@ -18,7 +20,7 @@ fn yes() -> bool {
 
 impl Settings {
     pub fn new(server: String, token: Secret) -> Self {
-        Self { server, token, share_clipboard: true }
+        Self { server, token, share_clipboard: true, send_shortcuts: true }
     }
 
     pub fn default_path() -> Result<PathBuf> {

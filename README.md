@@ -19,8 +19,8 @@ encryption, so the server and agent listen only on the Tailscale address unless 
 | Windows 11 | yes, including the login screen | not tested |
 | macOS 27 | yes, while someone is signed in | not tested |
 
-Not there yet: choosing between several monitors, copying anything but text, file transfer, sound, the Linux
-login screen, and catching shortcuts such as Alt+Tab before the local desktop does.
+Not there yet: choosing between several monitors, copying anything but text, file transfer, sound, the
+Linux login screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
 
 ## Set up
 
@@ -86,6 +86,13 @@ Then start `cleandesk-viewer` and enter the server and the access token.
 Admin viewers can switch between the two in the directory, and rename or remove computers. This means
 an admin can turn off approval for any computer. `cleandesk-server remove-viewer NAME` revokes access
 to the directory and to new connections; it does not cut off a session that is already open.
+
+## Shortcuts
+
+While you control a computer, shortcuts such as Alt+Tab go there instead of to your own desktop. Tap Right
+Ctrl on its own to get them back, for example to switch to another window, and tap it again to send them.
+"Send shortcuts" in the session's bar turns this off for good. It needs a viewer on Wayland. A few
+shortcuts never reach any program, such as Ctrl+Alt+F1.
 
 ## Clipboard
 
