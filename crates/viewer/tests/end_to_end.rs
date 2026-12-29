@@ -6,8 +6,9 @@ use std::time::Duration;
 use cleandesk_agent::desktop::Backend;
 use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_proto::{
-    Access, CLIPBOARD_LIMIT, Device, InputEvent, Mark, MarkColor, Secret, ServerToViewer, Shape,
-    ViewerToServer, keys,
+    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, Hello, InputEvent,
+    Login, LoginReply, Mark, MarkColor, Secret, ServerToAgent, ServerToViewer, Shape, ViewerToServer, keys,
+    read_msg, write_msg,
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event};
@@ -20,6 +21,8 @@ use tokio::task::AbortHandle;
 
 struct World {
     server: String,
+    /// The server's database, opened a second time like the command line does. "guest" may use the computer.
+    db: Db,
     admin: Secret,
     guest: Secret,
     agent: AbortHandle,
@@ -30,7 +33,9 @@ struct World {
 }
 
 async fn world(access: Access, approve: bool) -> World {
-    let db = Db::in_memory().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let db_path = config_dir.path().join("server.db");
+    let db = Db::open(&db_path).unwrap();
     let code = db.create_enroll_code().unwrap();
     let admin = db.add_viewer("admin", true).unwrap();
     let guest = db.add_viewer("guest", false).unwrap();
@@ -39,15 +44,16 @@ async fn world(access: Access, approve: bool) -> World {
     tokio::spawn(cleandesk_server::serve(listener, db));
 
     let config = cleandesk_agent::enroll(&server, code, "test pc".into(), access).await.unwrap();
+    let db = Db::open(&db_path).unwrap();
+    db.share("guest", "test pc", true).unwrap();
     let (input_tx, input) = mpsc::unbounded_channel();
     let (tray_tx, mut trays) = mpsc::unbounded_channel();
     let backend = Backend::TestPattern { approve, input: input_tx, tray: tray_tx };
-    let config_dir = tempfile::tempdir().unwrap();
     let path = config_dir.path().join("agent.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
     let tray = trays.recv().await.unwrap();
-    World { server, admin, guest, agent, input, tray, config: config_dir }
+    World { server, db, admin, guest, agent, input, tray, config: config_dir }
 }
 
 fn wake() -> Wake {
@@ -201,6 +207,68 @@ async fn directory_follows_the_computer() {
         _ => None,
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_only_reach_what_is_shared_with_them() {
+    let world = world(Access::Unattended, true).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+
+    // While they are connected.
+    world.db.share("guest", "test pc", false).unwrap();
+    next(&mut directory, |event| match event {
+        Event::Message(ServerToViewer::Directory(devices)) => devices.is_empty().then_some(()),
+        _ => None,
+    })
+    .await;
+    // They still know its ID.
+    directory.send(ViewerToServer::Connect { device: device.id.clone() });
+    let reason = next(&mut directory, |event| match event {
+        Event::Message(ServerToViewer::ConnectFailed { reason, .. }) => Some(reason),
+        Event::Message(ServerToViewer::ConnectReady { .. }) => panic!("introduced anyway"),
+        _ => None,
+    })
+    .await;
+    assert!(reason.contains("no longer in the directory"), "{reason}");
+
+    world.db.share("guest", "test pc", true).unwrap();
+    device_where(&mut directory, |d| d.id == device.id).await;
+    ticket(&mut directory, &device).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsharing_stops_a_connection_that_is_being_prepared() {
+    let world = world(Access::Ask, false).await;
+    let code = world.db.create_enroll_code().unwrap();
+    let config = cleandesk_agent::enroll(&world.server, code, "slow pc".into(), Access::Ask).await.unwrap();
+    world.db.share("guest", "slow pc", true).unwrap();
+    // A computer that takes its time to confirm.
+    let mut agent = tokio::net::TcpStream::connect(&world.server).await.unwrap();
+    write_msg(&mut agent, &Hello { version: DIRECTORY_VERSION }).await.unwrap();
+    read_msg::<Hello>(&mut agent, CONTROL_LIMIT).await.unwrap();
+    let address = "127.0.0.1:1".into();
+    let login = Login::Agent { id: config.id, key: config.key, os: "Linux".into(), address, locked: false };
+    write_msg(&mut agent, &login).await.unwrap();
+    read_msg::<LoginReply>(&mut agent, CONTROL_LIMIT).await.unwrap();
+
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.name == "slow pc" && d.online).await;
+    directory.send(ViewerToServer::Connect { device: device.id });
+    let offer = loop {
+        if let ServerToAgent::Offer { offer, .. } = read_msg(&mut agent, CONTROL_LIMIT).await.unwrap() {
+            break offer;
+        }
+    };
+    world.db.share("guest", "slow pc", false).unwrap();
+    write_msg(&mut agent, &AgentToServer::OfferReady { offer }).await.unwrap();
+    let refused = next(&mut directory, |event| match event {
+        Event::Message(ServerToViewer::ConnectFailed { reason, .. }) => Some(reason),
+        Event::Message(ServerToViewer::ConnectReady { .. }) => panic!("introduced anyway"),
+        _ => None,
+    })
+    .await;
+    assert!(refused.contains("no longer in the directory"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

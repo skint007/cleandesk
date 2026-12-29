@@ -36,7 +36,7 @@ On the server:
     cleandesk-server add-viewer NAME --admin  # prints an access token for the viewer
     cleandesk-server enroll-code              # prints a code for one computer, valid for an hour
 
-The last two must use the same database as the running server. With the packaged service, that means
+These two, and the commands under [Access](#access), must use the same database as the running server. With the packaged service, that means
 running them as root with `--db /var/lib/cleandesk/server.db`.
 
 On Arch Linux, install the package from the [paw](https://github.com/skint007/paw) repository. The first line
@@ -120,8 +120,15 @@ The icon turns orange while someone is connected, and its menu can end the sessi
 behind the arrow next to the clock. Drag it from there to the taskbar to keep it visible. On Linux the icon
 needs a desktop that shows StatusNotifierItem icons, such as KDE.
 
-`cleandesk-server remove-viewer NAME` revokes access to the directory and to new connections; it does not cut
-off a session that is already open.
+Viewers who are not admins see only the computers that you share with them, and can connect only to those:
+
+    cleandesk-server add-viewer NAME          # prints their access token
+    cleandesk-server share NAME COMPUTER      # and "unshare" to take it back
+    cleandesk-server list-viewers             # shows who can connect to what
+
+`cleandesk-server remove-viewer NAME` revokes access to the directory and to new connections. Neither that nor
+`unshare` cuts off a session that is already open. If the viewer was just about to connect, it can still do so
+for up to 30 seconds. To be sure, end the session from the CleanDesk icon at that computer afterwards.
 
 ## Viewing and controlling
 
