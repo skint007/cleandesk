@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{read_live, spawn_writer};
+use cleandesk_proto::net::{Handshake, Handshakes, read_live, spawn_writer};
 use cleandesk_proto::{
     Access, AgentToViewer, CONTROL_LIMIT, Hello, InputEvent, MouseButton, ViewerToAgent, keys, read_msg,
     write_msg,
@@ -19,6 +19,7 @@ use crate::{Agent, Offer, lock, video};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) async fn accept(agent: Arc<Agent>, listener: TcpListener) -> Result<()> {
+    let handshakes = Handshakes::default();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -28,16 +29,17 @@ pub(crate) async fn accept(agent: Arc<Agent>, listener: TcpListener) -> Result<(
                 continue;
             }
         };
+        let Some(handshake) = handshakes.admit(peer.ip()) else { continue };
         let agent = agent.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(&agent, stream).await {
+            if let Err(e) = handle(&agent, stream, handshake).await {
                 info!(%peer, "session connection ended: {e:#}");
             }
         });
     }
 }
 
-async fn handle(agent: &Agent, stream: TcpStream) -> Result<()> {
+async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
     let ticket = tokio::time::timeout(Duration::from_secs(10), async {
@@ -58,15 +60,21 @@ async fn handle(agent: &Agent, stream: TcpStream) -> Result<()> {
         return write_msg(&mut writer, &AgentToViewer::Ended("this ticket is not valid".into())).await;
     };
 
+    drop(handshake);
+
     let (tx, queue) = mpsc::channel(2);
     spawn_writer(writer, queue, AgentToViewer::Ping);
     let (incoming_tx, mut incoming) = mpsc::channel(256);
     tokio::spawn(async move {
-        // Keeps reading after the session is over. Closing a socket that has unread data resets the
-        // connection, and the viewer would miss the reason it ended.
         while let Ok(msg) = read_live::<ViewerToAgent>(&mut reader, CONTROL_LIMIT).await {
-            let _ = incoming_tx.send(msg).await;
+            if incoming_tx.send(msg).await.is_err() {
+                break;
+            }
         }
+        // Keep reading for a moment after the session is over. Closing a socket that has unread data
+        // resets the connection, and the viewer would miss the reason it ended.
+        let drain = async { while read_live::<ViewerToAgent>(&mut reader, CONTROL_LIMIT).await.is_ok() {} };
+        let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
     });
 
     let reason = match Active::claim(agent, &offer.viewer) {
@@ -127,6 +135,9 @@ async fn session(
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. }) => {}
                 None => break Ok("the viewer left"),
             },
+            // The encoder may be waiting for the viewer and not notice either of these.
+            () = tx.closed() => break Ok("the viewer stopped receiving"),
+            () = desktop.input.closed() => break Ok("screen sharing was stopped at the computer"),
             result = &mut encoder => break match result {
                 Ok(Err(e)) => Err(e),
                 _ => Ok("screen sharing was stopped at the computer"),
@@ -187,6 +198,10 @@ impl Held {
                 return vec![];
             }
             InputEvent::Scroll { dx, dy } if !dx.is_finite() || !dy.is_finite() => return vec![],
+            InputEvent::Scroll { dx, dy } => {
+                // Far more than one movement of a wheel, and safe to convert to any platform's units.
+                return vec![InputEvent::Scroll { dx: dx.clamp(-100.0, 100.0), dy: dy.clamp(-100.0, 100.0) }];
+            }
             InputEvent::ReleaseAll => {
                 let keys = self.keys.drain().map(|code| InputEvent::Key { code, pressed: false });
                 let buttons =
@@ -220,5 +235,7 @@ mod tests {
         let mut held = Held::default();
         assert_eq!(held.track(InputEvent::Key { code: 0x110, pressed: true }), []);
         assert_eq!(held.track(InputEvent::Scroll { dx: f32::NAN, dy: 0.0 }), []);
+        let limited = InputEvent::Scroll { dx: 0.0, dy: 100.0 };
+        assert_eq!(held.track(InputEvent::Scroll { dx: 0.0, dy: f32::MAX }), [limited]);
     }
 }

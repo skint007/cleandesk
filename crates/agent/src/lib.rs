@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{connect, read_live, spawn_writer};
+use cleandesk_proto::net::{connect, read_live, spawn_writer, tailnet_ip};
 use cleandesk_proto::{
     Access, AgentToServer, CONTROL_LIMIT, Hello, Login, LoginReply, Secret, ServerToAgent, read_msg,
     write_msg,
@@ -44,6 +44,12 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
+    fn add_offer(&self, offer: Offer) {
+        let mut offers = lock(&self.offers);
+        offers.retain(|offer| offer.expires > Instant::now());
+        offers.push(offer);
+    }
+
     /// Tickets work once, and only until they expire.
     pub fn redeem(&self, ticket: &Secret) -> Option<Offer> {
         let mut offers = lock(&self.offers);
@@ -65,7 +71,12 @@ pub async fn enroll(server: &str, code: Secret, name: String, access: Access) ->
 
 /// Runs until the listener fails.
 pub async fn run(config: Config, listener: TcpListener, backend: Backend) -> Result<()> {
-    let address = listener.local_addr()?.to_string();
+    let mut address = listener.local_addr()?;
+    if address.ip().is_unspecified() {
+        // Listening on every address, but viewers need one they can use.
+        address.set_ip(tailnet_ip().context("Tailscale is not running; use --bind with a specific address")?);
+    }
+    let address = address.to_string();
     let agent = Arc::new(Agent { backend, offers: Mutex::default(), active: Mutex::default() });
     tokio::select! {
         result = session::accept(agent.clone(), listener) => result,
@@ -109,7 +120,7 @@ async fn serve_directory(agent: &Agent, config: &Config, address: &str) -> Resul
             ServerToAgent::Ping => {}
             ServerToAgent::Offer { offer, ticket, viewer, access } => {
                 let expires = Instant::now() + TICKET_LIFETIME;
-                lock(&agent.offers).push(Offer { ticket, viewer, access, expires });
+                agent.add_offer(Offer { ticket, viewer, access, expires });
                 tx.send(AgentToServer::OfferReady { offer }).await.context("connection closed")?;
             }
         }
