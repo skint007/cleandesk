@@ -224,7 +224,11 @@ async fn run(
                     continue;
                 }
                 AgentToViewer::Screens { all, selected } => {
-                    lock(shared).screens = Screens { all, selected: selected as usize };
+                    let mut shared = lock(shared);
+                    shared.screens = Screens { all, selected: selected as usize };
+                    // That was on the screen before. A new position follows.
+                    shared.pointer = None;
+                    drop(shared);
                     wake();
                     continue;
                 }

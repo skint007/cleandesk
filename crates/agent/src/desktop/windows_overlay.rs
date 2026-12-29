@@ -4,22 +4,22 @@ use std::io;
 use std::ptr::{null, null_mut};
 
 use tiny_skia::Pixmap;
-use tracing::warn;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::marks::{Area, Place, Surface};
-use super::native::{check, wide};
+use super::marks::{Area, Attempts, Place, Surface};
+use super::native::wide;
 
 pub(super) struct Overlay<F> {
     /// Where the selected screen is.
     selected: F,
     window: Option<Window>,
-    /// The place where it did not work. Not tried again there.
-    failed: Option<RECT>,
+    /// Counts them.
+    windows: u32,
+    attempts: Attempts,
 }
 
 struct Window {
@@ -31,29 +31,35 @@ struct Window {
     before: HGDIOBJ,
     /// The bitmap's contents, 4 bytes per pixel from the top left.
     pixels: *mut u8,
+    /// What Windows did not show yet, because it did not let us.
+    owed: Option<Area>,
 }
 
 impl<F: FnMut() -> Option<RECT>> Overlay<F> {
     pub fn new(selected: F) -> Self {
-        Self { selected, window: None, failed: None }
+        Self { selected, window: None, windows: 0, attempts: Attempts::default() }
     }
 }
 
 impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {
     fn prepare(&mut self) -> Option<Place> {
-        let area = (self.selected)()?;
+        let Some(area) = (self.selected)() else {
+            self.hide();
+            return None;
+        };
         let same =
             |a: &RECT| (a.left, a.top, a.right, a.bottom) == (area.left, area.top, area.right, area.bottom);
         if self.window.as_ref().is_some_and(|window| !same(&window.area)) {
             self.window = None;
         }
-        if self.window.is_none() && !self.failed.as_ref().is_some_and(same) {
-            match Window::new(area) {
-                Ok(window) => self.window = Some(window),
-                Err(e) => {
-                    warn!("cannot show anything on top of the screen: {e}");
-                    self.failed = Some(area);
+        if self.window.is_none() && self.attempts.allowed() {
+            self.windows += 1;
+            match Window::new(area, self.windows) {
+                Ok(window) => {
+                    self.attempts.worked();
+                    self.window = Some(window);
                 }
+                Err(e) => self.attempts.failed(&e),
             }
         }
         self.window.as_ref().map(|window| window.place)
@@ -62,12 +68,16 @@ impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {
     fn present(&mut self, canvas: &Pixmap, changed: Area) {
         if let Some(window) = &mut self.window {
             window.copy(canvas, changed);
-            // Fails for a moment while Windows shows something of its own, such as the login screen.
-            let _ = window.update(changed);
+            window.update(changed);
         }
     }
 
     fn poll(&mut self, _canvas: &Pixmap) {
+        if let Some(window) = &mut self.window
+            && let Some(owed) = window.owed
+        {
+            window.update(owed);
+        }
         // Other programs that send something to all windows would have to wait for ours.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
@@ -83,7 +93,7 @@ impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {
 }
 
 impl Window {
-    fn new(area: RECT) -> io::Result<Self> {
+    fn new(area: RECT, number: u32) -> io::Result<Self> {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         unsafe {
             let class = wide("CleanDeskOverlay");
@@ -111,15 +121,24 @@ impl Window {
                 return Err(io::Error::last_os_error());
             }
             let place = Place {
-                position: (area.left, area.top),
+                screen: (area.left, area.top),
+                window: number,
                 width: width as u32,
                 height: height as u32,
                 scale: GetDpiForWindow(handle).max(96) as f32 / 96.0,
             };
             let dc = CreateCompatibleDC(null_mut());
             // From here on, dropping it cleans up.
-            let mut window =
-                Self { handle, area, place, dc, bitmap: null_mut(), before: null_mut(), pixels: null_mut() };
+            let mut window = Self {
+                handle,
+                area,
+                place,
+                dc,
+                bitmap: null_mut(),
+                before: null_mut(),
+                pixels: null_mut(),
+                owed: None,
+            };
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader = BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -139,7 +158,7 @@ impl Window {
             window.pixels = pixels.cast();
             window.before = SelectObject(dc, window.bitmap);
             // All of it is transparent so far.
-            window.update(Area { left: 0, top: 0, right: width as u32, bottom: height as u32 })?;
+            window.update(Area { left: 0, top: 0, right: width as u32, bottom: height as u32 });
             ShowWindow(handle, SW_SHOWNOACTIVATE);
             Ok(window)
         }
@@ -162,7 +181,9 @@ impl Window {
         }
     }
 
-    fn update(&self, changed: Area) -> io::Result<()> {
+    /// Fails for a moment while Windows shows something of its own, such as the question for an administrator.
+    fn update(&mut self, changed: Area) {
+        let changed = self.owed.map_or(changed, |owed| owed.union(changed));
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -189,7 +210,8 @@ impl Window {
             dwFlags: ULW_ALPHA,
             prcDirty: &dirty,
         };
-        check(unsafe { UpdateLayeredWindowIndirect(self.handle, &info) })
+        let shown = unsafe { UpdateLayeredWindowIndirect(self.handle, &info) } != 0;
+        self.owed = (!shown).then_some(changed);
     }
 }
 

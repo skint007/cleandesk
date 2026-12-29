@@ -87,8 +87,9 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     let (frame_tx, frames) = frame_channel();
     let marks = marks::start(caller.who().to_owned(), {
         let screens = screens_backend.clone();
+        let count = targets.len();
         let all: Vec<_> = targets.iter().map(|target| target.position).collect();
-        move || Overlay::open(move || screens.pick(&all).copied())
+        move || Overlay::open(&all, move || screens.index(count))
     });
     let capture =
         Capture { screencast, session: session.clone(), frames: frame_tx, screens: screens_backend };
@@ -236,9 +237,12 @@ async fn run(
         loop {
             tokio::select! {
                 Ok(()) = selected.changed() => {}
-                () = shown.ended() => {
-                    gone.insert(capture.screens.index(targets.len()));
-                    let Some(other) = (0..targets.len()).find(|index| !gone.contains(index)) else { return };
+                ended = shown.ended() => {
+                    gone.insert(ended);
+                    // The user may have chosen another one in the meantime.
+                    let chosen = capture.screens.index(targets.len());
+                    let mut others = std::iter::once(chosen).chain(0..targets.len());
+                    let Some(other) = others.find(|index| !gone.contains(index)) else { return };
                     info!("the screen is gone, showing another one");
                     capture.screens.fall_back_to(other);
                     selected.mark_unchanged();
@@ -464,14 +468,18 @@ mod capture {
 
     /// Stops capturing when dropped.
     pub struct Running {
+        /// Position of the screen.
+        index: usize,
         stop: pw::channel::Sender<()>,
         ended: oneshot::Receiver<()>,
     }
 
     impl Running {
         /// Waits until capture ends by itself, for example because the screen was unplugged.
-        pub async fn ended(&mut self) {
+        /// Returns the position of the screen.
+        pub async fn ended(&mut self) -> usize {
             let _ = (&mut self.ended).await;
+            self.index
         }
     }
 
@@ -498,7 +506,7 @@ mod capture {
             }
             let _ = ended_tx.send(());
         })?;
-        Ok(Running { stop, ended })
+        Ok(Running { index, stop, ended })
     }
 
     fn run(fd: OwnedFd, node: u32, state: State, stopped: pw::channel::Receiver<()>) -> Result<()> {
@@ -510,6 +518,20 @@ mod capture {
             let mainloop = mainloop.clone();
             move |()| mainloop.quit()
         });
+        // Switching off a screen removes its node. The stream itself then only pauses, as if there was nothing
+        // new to see.
+        let registry = core.get_registry_rc()?;
+        let _removed = registry
+            .add_listener_local()
+            .global_remove({
+                let mainloop = mainloop.clone();
+                move |id| {
+                    if id == node {
+                        mainloop.quit();
+                    }
+                }
+            })
+            .register();
 
         let stream = pw::stream::StreamBox::new(
             &core,

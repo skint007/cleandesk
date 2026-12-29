@@ -699,6 +699,8 @@ impl Remote {
                         self.pen.press(normalize(*pos, rect), send);
                     }
                 }
+                // The button can be let go somewhere else then, without us hearing of it.
+                egui::Event::WindowFocused(false) => self.pen.release(send),
                 _ => {}
             }
         }
@@ -782,6 +784,10 @@ impl Remote {
                         egui::MouseWheelUnit::Page => *delta * 10.0,
                     };
                     if notches != egui::Vec2::ZERO {
+                        // The remote pointer can be somewhere else, for example on the screen before.
+                        if let Some(pos) = pointer {
+                            move_to(pos);
+                        }
                         send(InputEvent::Scroll { dx: -notches.x, dy: -notches.y });
                     }
                 }

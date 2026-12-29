@@ -4,7 +4,7 @@ use cleandesk_proto::{InputEvent, Screen};
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc;
 
-use super::marks::Scene;
+use super::marks::{self, Scene};
 use super::{Caller, Clipboard, Desktop, Frame, Screens};
 use crate::video::frame_channel;
 
@@ -18,7 +18,7 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
     let (input, mut input_rx) = mpsc::channel(64);
     let (screens_side, screens) = Screens::new(0);
     screens.report(SIZES.map(|(width, height)| Screen { width: width as u32, height: height as u32 }).into());
-    let (marks, marks_rx) = std::sync::mpsc::channel();
+    let (marks, marks_rx) = marks::queue();
     let mut scene = Scene::new(caller.who().to_owned());
     tokio::spawn(async move {
         let mut canvas: Option<Pixmap> = None;

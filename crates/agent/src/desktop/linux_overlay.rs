@@ -7,7 +7,6 @@ use std::os::unix::fs::FileExt;
 use anyhow::{Context, Result};
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use tiny_skia::Pixmap;
-use tracing::warn;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
@@ -18,7 +17,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
 
-use super::marks::{Area, Place, Surface};
+use super::marks::{Area, Attempts, Place, Surface};
 
 /// The desktop can still be reading one while we already draw the next.
 const BUFFERS: usize = 3;
@@ -32,11 +31,14 @@ pub(super) struct Overlay<F> {
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     layers: ZwlrLayerShellV1,
-    /// Which screen to use.
+    /// The desktop's numbers for the screens. Unlike positions, they stay when the arrangement changes.
+    screens: Vec<Option<u32>>,
+    /// Which of them to use.
     selected: F,
     window: Option<Window>,
-    /// The screen on which it did not work. Not tried again there.
-    failed: Option<Position>,
+    /// Counts them.
+    windows: u32,
+    attempts: Attempts,
 }
 
 #[derive(Default)]
@@ -69,8 +71,9 @@ struct Window {
     owed: Option<Area>,
 }
 
-impl<F: FnMut() -> Option<Position>> Overlay<F> {
-    pub fn open(selected: F) -> Result<Self> {
+impl<F: Fn() -> usize> Overlay<F> {
+    /// `screens` is where they are now, and `selected` says which one to use.
+    pub fn open(screens: &[Position], selected: F) -> Result<Self> {
         let connection = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
         let handle = queue.handle();
@@ -84,12 +87,17 @@ impl<F: FnMut() -> Option<Position>> Overlay<F> {
             }
         }
         queue.roundtrip(&mut state)?;
-        Ok(Self { queue, state, compositor, shm, layers, selected, window: None, failed: None })
+        let number = |position: &Position| {
+            state.outputs.iter().find(|output| output.position == *position).map(|output| output.name)
+        };
+        let screens = screens.iter().map(number).collect();
+        let (window, windows, attempts) = (None, 0, Attempts::default());
+        Ok(Self { queue, state, compositor, shm, layers, screens, selected, window, windows, attempts })
     }
 
-    fn create(&mut self, position: Position) -> Result<Window> {
+    fn create(&mut self, screen: u32) -> Result<Window> {
         self.queue.roundtrip(&mut self.state)?;
-        let output = self.state.outputs.iter().find(|output| output.position == position);
+        let output = self.state.outputs.iter().find(|output| output.name == screen);
         let output = output.context("the screen is gone")?;
         let scale = output.scale.max(1);
         let handle = self.queue.handle();
@@ -120,8 +128,10 @@ impl<F: FnMut() -> Option<Position>> Overlay<F> {
         self.queue.roundtrip(&mut self.state)?;
         self.queue.roundtrip(&mut self.state)?;
         let (width, height) = self.state.size.context("the desktop did not answer")?;
+        self.windows += 1;
         let place = Place {
-            position,
+            screen: (screen as i32, 0),
+            window: self.windows,
             width: width * scale as u32,
             height: height * scale as u32,
             scale: scale as f32,
@@ -194,25 +204,25 @@ impl Drop for Window {
     }
 }
 
-impl<F: FnMut() -> Option<Position>> Surface for Overlay<F> {
+impl<F: Fn() -> usize> Surface for Overlay<F> {
     fn prepare(&mut self) -> Option<Place> {
-        let position = (self.selected)()?;
+        let screen = (*self.screens.get((self.selected)())?)?;
         // The size changes with the resolution.
         let differs = |window: &Window| {
             let scale = window.place.scale as u32;
             let size = Some((window.place.width / scale, window.place.height / scale));
-            window.place.position != position || self.state.size != size
+            window.place.screen.0 != screen as i32 || self.state.size != size
         };
         if self.state.closed || self.window.as_ref().is_some_and(differs) {
             self.hide();
         }
-        if self.window.is_none() && self.failed != Some(position) {
-            match self.create(position) {
-                Ok(window) => self.window = Some(window),
-                Err(e) => {
-                    warn!("cannot show anything on top of the screen: {e:#}");
-                    self.failed = Some(position);
+        if self.window.is_none() && self.attempts.allowed() {
+            match self.create(screen) {
+                Ok(window) => {
+                    self.attempts.worked();
+                    self.window = Some(window);
                 }
+                Err(e) => self.attempts.failed(&format!("{e:#}")),
             }
         }
         self.window.as_ref().map(|window| window.place)
@@ -233,8 +243,8 @@ impl<F: FnMut() -> Option<Position>> Surface for Overlay<F> {
             let _ = events.read();
         }
         if let Err(e) = self.show(canvas) {
-            warn!("cannot show anything on top of the screen any more: {e:#}");
-            self.failed = self.window.take().map(|window| window.place.position);
+            self.attempts.failed(&format!("{e:#}"));
+            self.window = None;
         }
     }
 

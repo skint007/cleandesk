@@ -163,8 +163,8 @@ async fn session(
                     desktop.screens.selected.send_replace(screen as usize);
                     desktop.screens.all.mark_changed();
                 }
-                // Does not fail before the desktop is gone, which is noticed below.
-                Some(ViewerToAgent::Mark(mark)) => _ = desktop.marks.send(mark),
+                // Only fails if drawing is stuck, and the session must not wait for that.
+                Some(ViewerToAgent::Mark(mark)) => _ = desktop.marks.try_send(mark),
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                 None => break Ok("the viewer left"),
             },
@@ -178,6 +178,8 @@ async fn session(
                 let selected = *desktop.screens.selected.borrow();
                 let selected = if selected < all.len() { selected as u32 } else { 0 };
                 let _ = tx.send(AgentToViewer::Screens { all, selected }).await;
+                // The viewer forgets where the pointer was, because that was on the screen before.
+                desktop.screens.pointer.mark_changed();
             }
             moved = pointer_moved(&mut desktop.screens.pointer, next_pointer) => {
                 next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;

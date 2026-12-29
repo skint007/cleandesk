@@ -74,7 +74,7 @@ pub struct Desktop {
     pub clipboard: Clipboard,
     pub screens: Screens,
     /// Shows something on top of the selected screen.
-    pub marks: std::sync::mpsc::Sender<Mark>,
+    pub marks: std::sync::mpsc::SyncSender<Mark>,
 }
 
 /// The computer's screens, one of which is captured and gets the pointer.

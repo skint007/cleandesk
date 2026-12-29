@@ -3,7 +3,7 @@
 //! [`Scene`] knows what there is and draws it. Each platform has a [`Surface`] that puts the result on the
 //! screen in a window that clicks pass through.
 
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use ab_glyph::{Font, FontRef, OutlineCurve, PxScale, ScaleFont};
@@ -19,6 +19,12 @@ const FRAME_TIME: Duration = Duration::from_millis(16);
 /// Limits what a viewer can make us remember and draw.
 const MAX_DRAWINGS: usize = 200;
 const MAX_POINTS: usize = 5000;
+const MAX_POINTS_IN_ALL: usize = 20_000;
+/// Marks that wait to be drawn. More than that means that drawing is stuck.
+const MAX_WAITING: usize = 256;
+/// How long to wait after it did not work. Windows and other systems do not allow it for a moment while they
+/// show something of their own.
+const RETRY: Duration = Duration::from_secs(2);
 
 /// Puts pictures on top of the selected screen. Everything happens on one thread.
 pub(crate) trait Surface {
@@ -31,10 +37,14 @@ pub(crate) trait Surface {
     fn hide(&mut self);
 }
 
-/// The size of the surface. Different for each screen, so that a change means that it is another one.
+/// What a surface covers. One that differs from the last one means that there is a new window, with nothing
+/// on it yet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Place {
-    pub position: (i32, i32),
+    /// Something that is different for each screen.
+    pub screen: (i32, i32),
+    /// Counts the windows.
+    pub window: u32,
     /// In pixels of the canvas.
     pub width: u32,
     pub height: u32,
@@ -42,17 +52,44 @@ pub(crate) struct Place {
     pub scale: f32,
 }
 
-/// Shows what arrives until the sender is dropped. `open` runs on a new thread when the first mark arrives.
+/// Says when to try again after something did not work.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct Attempts(Option<Instant>);
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+impl Attempts {
+    pub fn allowed(&self) -> bool {
+        self.0.is_none_or(|failed| failed.elapsed() >= RETRY)
+    }
+
+    pub fn failed(&mut self, reason: &dyn std::fmt::Display) {
+        // Once is enough for the log.
+        if self.0.replace(Instant::now()).is_none() {
+            warn!("cannot show anything on top of the screen for now: {reason}");
+        }
+    }
+
+    pub fn worked(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// A sender for [`start`], and the other end.
+pub(crate) fn queue() -> (SyncSender<Mark>, Receiver<Mark>) {
+    sync_channel(MAX_WAITING)
+}
+
+/// Shows what arrives until the sender is dropped. `open` runs on a new thread.
 pub(crate) fn start<S: Surface>(
     name: String,
     open: impl FnOnce() -> anyhow::Result<S> + Send + 'static,
-) -> Sender<Mark> {
-    let (sender, marks) = channel();
+) -> SyncSender<Mark> {
+    let (sender, marks) = queue();
     std::thread::spawn(move || {
-        let Ok(first) = marks.recv() else { return };
         match open() {
             Ok(mut surface) => {
-                run(first, &marks, &mut surface, Scene::new(name));
+                run(&marks, &mut surface, Scene::new(name));
                 surface.hide();
             }
             Err(e) => {
@@ -65,21 +102,21 @@ pub(crate) fn start<S: Surface>(
     sender
 }
 
-fn run(first: Mark, marks: &Receiver<Mark>, surface: &mut impl Surface, mut scene: Scene) {
-    scene.apply(first, Instant::now());
+fn run(marks: &Receiver<Mark>, surface: &mut impl Surface, mut scene: Scene) {
     let mut shown: Option<(Place, Pixmap)> = None;
     loop {
         let started = Instant::now();
         while let Ok(mark) = marks.try_recv() {
             scene.apply(mark, started);
         }
+        scene.expire(started);
         if scene.is_empty() {
             if shown.take().is_some() {
                 surface.hide();
             }
             scene.forget_canvas();
         } else if let Some(place) = surface.prepare() {
-            if shown.as_ref().is_some_and(|(before, _)| before.position != place.position) {
+            if shown.as_ref().is_some_and(|(before, _)| before.screen != place.screen) {
                 // They belong to the screen before.
                 scene.clear();
             }
@@ -93,11 +130,14 @@ fn run(first: Mark, marks: &Receiver<Mark>, surface: &mut impl Surface, mut scen
                 }
                 surface.poll(canvas);
             }
+        } else if shown.take().is_some() {
+            surface.hide();
         }
         let wait = match (&shown, scene.is_moving()) {
             (_, true) => FRAME_TIME,
             // The system still wants answers now and then.
             (Some(_), false) => Duration::from_millis(100),
+            (None, false) if !scene.is_empty() => RETRY,
             (None, false) => Duration::from_secs(3600),
         };
         match marks.recv_timeout(wait) {
@@ -224,6 +264,7 @@ impl Scene {
                         item.points.extend(points.into_iter().take(room));
                     }
                     item.changed = true;
+                    self.limit_points();
                 }
             }
             Mark::Finish => self.finish(now),
@@ -249,6 +290,16 @@ impl Scene {
             self.discard(&oldest);
         }
         self.items.push(item);
+    }
+
+    /// Every point costs time whenever its drawing is drawn again.
+    fn limit_points(&mut self) {
+        let mut points: usize = self.items.iter().map(|item| item.points.len()).sum();
+        while points > MAX_POINTS_IN_ALL {
+            let oldest = self.items.remove(0);
+            points -= oldest.points.len();
+            self.discard(&oldest);
+        }
     }
 
     fn unfinished(&mut self) -> Option<&mut Item> {
@@ -288,16 +339,23 @@ impl Scene {
         }
     }
 
-    /// Brings the canvas up to date. Returns which part of it is different now.
-    pub fn draw(&mut self, canvas: &mut Pixmap, scale: f32, now: Instant) -> Option<Area> {
-        let mut damage = self.leftover.take();
+    /// Removes what is over.
+    pub fn expire(&mut self, now: Instant) {
+        let mut leftover = self.leftover;
         self.items.retain(|item| {
             let over = item.age(now) >= item.lifetime();
             if over {
-                damage = join(damage, item.drawn);
+                leftover = join(leftover, item.drawn);
             }
             !over
         });
+        self.leftover = leftover;
+    }
+
+    /// Brings the canvas up to date. Returns which part of it is different now.
+    pub fn draw(&mut self, canvas: &mut Pixmap, scale: f32, now: Instant) -> Option<Area> {
+        self.expire(now);
+        let mut damage = self.leftover.take();
         let label = self.font.as_ref().map(|font| label(font, &self.name, scale));
         let label_width = label.as_ref().map_or(0.0, |(_, width)| *width);
         for item in self.items.iter_mut().chain(&mut self.pointer) {
@@ -690,7 +748,11 @@ mod tests {
         for _ in 0..300 {
             test.apply(start(Shape::Pen, false)).apply(Mark::Extend(vec![MIDDLE; 6000]));
         }
+        assert_eq!(test.scene.items.last().unwrap().points.len(), MAX_POINTS);
+        assert!(test.scene.items.iter().map(|item| item.points.len()).sum::<usize>() <= MAX_POINTS_IN_ALL);
+        for _ in 0..300 {
+            test.apply(start(Shape::Line, false));
+        }
         assert_eq!(test.scene.items.len(), MAX_DRAWINGS);
-        assert_eq!(test.scene.items[0].points.len(), MAX_POINTS);
     }
 }

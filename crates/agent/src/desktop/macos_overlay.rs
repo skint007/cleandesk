@@ -22,7 +22,10 @@ thread_local! {
 pub(super) struct Overlay<F> {
     /// Where the selected screen is, with the main one at the origin and going down.
     selected: F,
-    shown: Option<CGRect>,
+    /// That, and the height of the main screen, on which positions depend.
+    shown: Option<(CGRect, f64)>,
+    /// Counts the windows.
+    windows: u32,
     /// The newest picture that the main thread has not shown yet.
     next: Arc<Mutex<Option<Picture>>>,
 }
@@ -36,16 +39,22 @@ struct Picture {
 
 impl<F: FnMut() -> Option<CGRect>> Overlay<F> {
     pub fn new(selected: F) -> Self {
-        Self { selected, shown: None, next: Arc::default() }
+        Self { selected, shown: None, windows: 0, next: Arc::default() }
     }
 }
 
 impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
     fn prepare(&mut self) -> Option<Place> {
-        let area = (self.selected)()?;
-        if self.shown != Some(area) {
-            self.shown = Some(area);
-            let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+        let Some(area) = (self.selected)() else {
+            self.hide();
+            return None;
+        };
+        let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+        if self.shown != Some((area, main_height)) {
+            self.shown = Some((area, main_height));
+            self.windows += 1;
+            // What is still on its way was meant for the window before.
+            self.next = Arc::default();
             DispatchQueue::main().exec_async(move || {
                 let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
                 close();
@@ -53,7 +62,8 @@ impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
             });
         }
         Some(Place {
-            position: (area.origin.x as i32, area.origin.y as i32),
+            screen: (area.origin.x as i32, area.origin.y as i32),
+            window: self.windows,
             // Not the finest resolution of a Retina display. That would be four times the work for each
             // picture, and makes little difference for thick lines.
             width: area.size.width as u32,
@@ -106,9 +116,10 @@ fn open(
 ) -> (Retained<NSPanel>, Retained<NSImageView>) {
     // Windows are placed by their bottom left corner, going up from that of the main screen.
     let origin = CGPoint::new(area.origin.x, main_height - area.origin.y - area.size.height);
+    let frame = CGRect::new(origin, area.size);
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(main),
-        CGRect::new(origin, area.size),
+        frame,
         NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
         NSBackingStoreType::Buffered,
         false,
@@ -122,6 +133,8 @@ fn open(
     panel.setHidesOnDeactivate(false);
     // Over the menu bar and the Dock too.
     panel.setLevel(NSScreenSaverWindowLevel);
+    // Again, because at the level before that, macOS moves windows out from under the menu bar.
+    panel.setFrame_display(frame, false);
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
