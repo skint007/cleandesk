@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::Desktop;
+use super::{Clipboard, Desktop};
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The portal normally answers within a few milliseconds.
@@ -30,6 +30,8 @@ pub async fn open() -> Result<Desktop> {
     let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
     let guard = PortalSession(Arc::new(remote.create_session(Default::default()).await?));
     let session = guard.0.clone();
+
+    let portal_clipboard = clipboard::request(&session).await;
 
     let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
     remote
@@ -81,13 +83,21 @@ pub async fn open() -> Result<Desktop> {
         frames: frames.clone(),
     };
     let (input, input_rx) = mpsc::channel(256);
+    let (clipboard, backend) = Clipboard::new();
+    if granted.is_clipboard_enabled()
+        && let Some(portal) = portal_clipboard
+    {
+        tokio::spawn(clipboard::run(portal, guard.0.clone(), backend));
+    } else {
+        info!("the desktop does not share its clipboard");
+    }
     tokio::spawn(async move {
         run(&remote, &session, &target, input_rx).await;
         // Also ends capture, whichever side finished first.
         let _ = stop.send(());
         drop(guard);
     });
-    Ok(Desktop { frames, input })
+    Ok(Desktop { frames, input, clipboard })
 }
 
 /// Closes the session when dropped. That also removes the portal's dialog if the viewer gives up
@@ -220,6 +230,100 @@ async fn inject(
         InputEvent::ReleaseAll => {}
     }
     Ok(())
+}
+
+mod clipboard {
+    use std::fs::File;
+
+    use ashpd::desktop::clipboard::{Clipboard as Portal, SetSelectionOptions};
+    use cleandesk_proto::{CLIPBOARD_LIMIT, SECRET_CLIPBOARD_TYPE};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::desktop::ClipboardBackend;
+
+    /// In order of preference.
+    const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"];
+    /// The program on the other end may never answer.
+    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Has to happen before the session starts. `None` if the desktop does not offer it.
+    pub async fn request(session: &Session<RemoteDesktop>) -> Option<Portal> {
+        let portal = Portal::new().await.ok()?;
+        portal.request(session, Default::default()).await.ok()?;
+        Some(portal)
+    }
+
+    /// Runs until the session drops its side.
+    pub async fn run(portal: Portal, session: Arc<Session<RemoteDesktop>>, backend: ClipboardBackend) {
+        if let Err(e) = share(&portal, &session, backend).await {
+            warn!("sharing the clipboard stopped: {e:#}");
+        }
+    }
+
+    async fn share(
+        portal: &Portal,
+        session: &Session<RemoteDesktop>,
+        mut backend: ClipboardBackend,
+    ) -> Result<()> {
+        let mut changes = std::pin::pin!(portal.receive_selection_owner_changed::<RemoteDesktop>().await?);
+        let mut requests = std::pin::pin!(portal.receive_selection_transfer::<RemoteDesktop>().await?);
+        let mut ours = String::new();
+        loop {
+            tokio::select! {
+                text = backend.set.recv() => {
+                    let Some(text) = text else { return Ok(()) };
+                    ours = text;
+                    let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
+                    portal.set_selection(session, types).await?;
+                }
+                // Another program pastes what we set.
+                Some((_, _, serial)) = requests.next() => {
+                    let written = tokio::time::timeout(TRANSFER_TIMEOUT, async {
+                        let fd: OwnedFd = portal.selection_write(session, serial).await?.into();
+                        let mut pipe = tokio::fs::File::from_std(File::from(fd));
+                        pipe.write_all(ours.as_bytes()).await?;
+                        pipe.flush().await?;
+                        anyhow::Ok(())
+                    });
+                    let done = matches!(written.await, Ok(Ok(())));
+                    portal.selection_write_done(session, serial, done).await?;
+                }
+                Some((_, change)) = changes.next() => {
+                    let types = change.mime_types();
+                    let secret = types.iter().any(|kind| kind == SECRET_CLIPBOARD_TYPE);
+                    if change.session_is_owner() == Some(true) || secret || !*backend.watch.borrow() {
+                        continue;
+                    }
+                    let Some(kind) = TEXT_TYPES.iter().find(|kind| types.iter().any(|t| t == *kind)) else {
+                        continue;
+                    };
+                    match tokio::time::timeout(TRANSFER_TIMEOUT, read(portal, session, kind)).await {
+                        Ok(Ok(Some(text))) if text != ours => {
+                            if backend.copied.send(text).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => warn!("could not read the clipboard: {e:#}"),
+                        Err(_) => warn!("could not read the clipboard: the program did not answer"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `None` if there is nothing to share.
+    async fn read(portal: &Portal, session: &Session<RemoteDesktop>, kind: &str) -> Result<Option<String>> {
+        let fd: OwnedFd = portal.selection_read(session, kind).await?.into();
+        let mut bytes = Vec::new();
+        let pipe = tokio::fs::File::from_std(File::from(fd));
+        pipe.take(CLIPBOARD_LIMIT as u64 + 1).read_to_end(&mut bytes).await?;
+        if bytes.is_empty() || bytes.len() > CLIPBOARD_LIMIT {
+            return Ok(None);
+        }
+        Ok(String::from_utf8(bytes).ok())
+    }
 }
 
 fn token_path() -> Option<PathBuf> {

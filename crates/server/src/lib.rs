@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use cleandesk_proto::net::{Handshake, Handshakes, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToServer, CONTROL_LIMIT, Device, DeviceId, Hello, Login, LoginReply, Secret, ServerToAgent,
-    ServerToViewer, ViewerToServer, read_msg, write_msg,
+    AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Hello, Login, LoginReply, Secret,
+    ServerToAgent, ServerToViewer, ViewerToServer, read_msg, write_msg,
 };
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -77,9 +77,9 @@ impl Server {
         stream.set_nodelay(true)?;
         let (mut reader, mut writer) = stream.into_split();
         let login = tokio::time::timeout(LOGIN_TIMEOUT, async {
-            write_msg(&mut writer, &Hello::current()).await?;
+            write_msg(&mut writer, &Hello { version: DIRECTORY_VERSION }).await?;
             let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-            if let Some(reason) = hello.mismatch() {
+            if let Some(reason) = hello.mismatch(DIRECTORY_VERSION) {
                 anyhow::bail!(reason);
             }
             read_msg::<Login>(&mut reader, CONTROL_LIMIT).await

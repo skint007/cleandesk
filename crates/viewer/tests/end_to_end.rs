@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cleandesk_agent::desktop::Backend;
-use cleandesk_proto::{Access, Device, InputEvent, Secret, ServerToViewer, ViewerToServer, keys};
+use cleandesk_proto::{
+    Access, CLIPBOARD_LIMIT, Device, InputEvent, Secret, ServerToViewer, ViewerToServer, keys,
+};
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event};
 use cleandesk_viewer::session::{Phase, Session};
@@ -43,7 +45,7 @@ fn wake() -> Wake {
 }
 
 fn viewer(world: &World, token: &Secret) -> Directory {
-    Directory::connect(Settings { server: world.server.clone(), token: token.clone() }, wake())
+    Directory::connect(Settings::new(world.server.clone(), token.clone()), wake())
 }
 
 /// Waits for the event that `pick` accepts.
@@ -209,4 +211,41 @@ async fn guests_cannot_change_the_directory() {
 
     let mut stranger = viewer(&world, &Secret::generate());
     next(&mut stranger, |event| matches!(event, Event::Refused(_)).then_some(())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clipboard_goes_both_ways_only_while_shared() {
+    let world = world(Access::Unattended, false).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, wake());
+    until("a frame", || session.frames() > 0).await;
+
+    // The simulated computer answers by copying the same text with "remote" in front.
+    session.send_clipboard("too early".into());
+    let frames = session.frames();
+    until("more frames", || session.frames() > frames + 10).await;
+    assert_eq!(session.take_copied(), None);
+    session.share_clipboard(true);
+    let long = "ä".repeat(CLIPBOARD_LIMIT / 2 - 10);
+    session.send_clipboard(long.clone());
+    let mut copied = None;
+    until("copied text", || {
+        copied = session.take_copied();
+        copied.is_some()
+    })
+    .await;
+    assert!(copied == Some(format!("remote {long}")), "unexpected text");
+
+    session.share_clipboard(false);
+    session.send_clipboard("private".into());
+    let frames = session.frames();
+    until("more frames", || session.frames() > frames + 10).await;
+    assert_eq!(session.take_copied(), None);
+    // Text over the limit is ignored rather than ending the session.
+    session.share_clipboard(true);
+    session.send_clipboard("x".repeat(CLIPBOARD_LIMIT + 1));
+    session.send_clipboard("end".into());
+    until("the last text", || session.take_copied() == Some("remote end".into())).await;
 }

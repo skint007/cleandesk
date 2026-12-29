@@ -804,6 +804,7 @@ dependencies = [
  "ashpd",
  "block2 0.6.2",
  "clap",
+ "cleandesk-clipboard",
  "cleandesk-proto",
  "dirs",
  "dispatch2",
@@ -827,6 +828,20 @@ dependencies = [
  "windows-service",
  "windows-sys 0.101.0",
  "zbus 6.9.0",
+]
+
+[[package]]
+name = "cleandesk-clipboard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "cleandesk-proto",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "tracing",
+ "windows-sys 0.101.0",
+ "wl-clipboard-rs",
 ]
 
 [[package]]
@@ -863,6 +878,7 @@ dependencies = [
  "anyhow",
  "clap",
  "cleandesk-agent",
+ "cleandesk-clipboard",
  "cleandesk-proto",
  "cleandesk-server",
  "dirs",

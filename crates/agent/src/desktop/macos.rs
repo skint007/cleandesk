@@ -31,7 +31,7 @@ use objc2_screen_capture_kit::*;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use super::{Desktop, Frame};
+use super::{Clipboard, Desktop, Frame, polled_clipboard};
 use crate::video::frame_channel;
 
 const FPS: i32 = 30;
@@ -83,7 +83,9 @@ pub async fn open() -> Result<Desktop> {
         }
         injector.release_all();
     })?;
-    Ok(Desktop { frames, input })
+    let (clipboard, backend) = Clipboard::new();
+    polled_clipboard::start(backend);
+    Ok(Desktop { frames, input, clipboard })
 }
 
 /// Makes macOS show its permission dialogs, if it has not asked before.

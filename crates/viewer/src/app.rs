@@ -10,6 +10,7 @@ use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
+use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
 use crate::keyboard::Grab;
 use crate::session::{Phase, Session};
@@ -33,6 +34,7 @@ pub struct App {
     notice: Option<String>,
     dialog: Option<Dialog>,
     remote: Option<Remote>,
+    clipboard: LocalClipboard,
 }
 
 enum Link {
@@ -60,6 +62,9 @@ struct Remote {
     fullscreen: bool,
     show_bar: bool,
     fps: Fps,
+    /// What the computer was last told about sharing the clipboard.
+    sharing: Option<bool>,
+    focused: bool,
 }
 
 struct Fps {
@@ -77,8 +82,10 @@ impl App {
         });
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load(&settings_path);
+        let wake: Wake = Arc::new(move || ctx.request_repaint());
         let mut app = Self {
-            wake: Arc::new(move || ctx.request_repaint()),
+            clipboard: LocalClipboard::start(wake.clone()),
+            wake,
             grab,
             settings_path,
             form: Form {
@@ -175,7 +182,9 @@ impl App {
                 let submit = ui.add_enabled(ready, primary_button("Connect")).clicked()
                     || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if submit && let Some(token) = token {
-                    let settings = Settings { server: self.form.server.trim().to_owned(), token };
+                    let share_clipboard = self.settings.as_ref().is_none_or(|s| s.share_clipboard);
+                    let server = self.form.server.trim().to_owned();
+                    let settings = Settings { server, token, share_clipboard };
                     self.notice = settings
                         .save(&self.settings_path)
                         .err()
@@ -387,7 +396,19 @@ impl eframe::App for App {
             let phase = remote.session.phase();
             // Dialog keys must keep working until there is something to control.
             self.grab.set((phase == Phase::Active).then(|| remote.session.input().clone()));
-            let leave = remote.show(ui, &phase);
+            let mut share = self.settings.as_ref().is_some_and(|s| s.share_clipboard);
+            let leave = remote.show(ui, &phase, &mut share);
+            if phase == Phase::Active {
+                remote.sync_clipboard(&ctx, &self.clipboard, share);
+            }
+            if let Some(settings) = &mut self.settings
+                && settings.share_clipboard != share
+            {
+                settings.share_clipboard = share;
+                if let Err(e) = settings.save(&self.settings_path) {
+                    tracing::warn!("settings were not saved: {e:#}");
+                }
+            }
             if let Phase::Ended(reason) = phase {
                 self.notice = Some(format!("Disconnected from {}: {reason}", remote.name));
                 self.leave_session(&ctx);
@@ -408,11 +429,21 @@ impl eframe::App for App {
 impl Remote {
     fn new(name: String, session: Session) -> Self {
         let fps = Fps { since: Instant::now(), frames: 0, value: 0 };
-        Self { name, session, texture: None, last_pointer: None, fullscreen: false, show_bar: true, fps }
+        Self {
+            name,
+            session,
+            texture: None,
+            last_pointer: None,
+            fullscreen: false,
+            show_bar: true,
+            fps,
+            sharing: None,
+            focused: false,
+        }
     }
 
     /// Returns whether the user wants to disconnect.
-    fn show(&mut self, ui: &mut Ui, phase: &Phase) -> bool {
+    fn show(&mut self, ui: &mut Ui, phase: &Phase, share_clipboard: &mut bool) -> bool {
         let ctx = ui.ctx().clone();
         if let Some(picture) = self.session.take_picture() {
             let image = egui::ColorImage::from_rgba_premultiplied(picture.size, &picture.rgba);
@@ -438,6 +469,8 @@ impl Remote {
                             self.fullscreen = !self.fullscreen;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                         }
+                        ui.checkbox(share_clipboard, "Share clipboard")
+                            .on_hover_text("Text copied on one computer can be pasted on the other");
                     });
                 });
             });
@@ -466,6 +499,30 @@ impl Remote {
             }
         });
         leave
+    }
+
+    fn sync_clipboard(&mut self, ctx: &egui::Context, local: &LocalClipboard, share: bool) {
+        let focused = ctx.input(|i| i.focused);
+        let started = self.sharing.replace(share) != Some(share);
+        if started {
+            self.session.share_clipboard(share);
+        }
+        // Looking only when the user comes back is enough. Nobody can copy something here while they
+        // work on the other computer.
+        if share && (started || (focused && !self.focused)) {
+            local.check(started);
+        }
+        self.focused = focused;
+        while let Some(text) = self.session.take_copied() {
+            if share {
+                local.write(text);
+            }
+        }
+        while let Some(text) = local.take_new() {
+            if share {
+                self.session.send_clipboard(text);
+            }
+        }
     }
 
     /// In full screen the bar appears when the pointer touches the top edge.
