@@ -266,7 +266,9 @@ mod clipboard {
         session: &Session<RemoteDesktop>,
         mut backend: ClipboardBackend,
     ) -> Result<()> {
-        let mut changes = std::pin::pin!(portal.receive_selection_owner_changed::<RemoteDesktop>().await?);
+        // The plain signal. The library's own stream makes a D-Bus call for each one before handing it
+        // over, so it could not tell us right away whether another has arrived.
+        let mut changes = portal.receive_signal("SelectionOwnerChanged").await?;
         let mut requests = std::pin::pin!(portal.receive_selection_transfer::<RemoteDesktop>().await?);
         // What both sides have, as far as we know.
         let mut last = String::new();
@@ -284,7 +286,8 @@ mod clipboard {
                     let done = matches!(write.await, Ok(Ok(())));
                     portal.selection_write_done(session, serial, done).await?;
                 }
-                Some((_, mut change)) = changes.next() => {
+                Some(signal) = changes.next() => {
+                    let mut change = parse(&signal)?;
                     // Reading gives us whatever is there by then. If something else was copied in the
                     // meantime, its change has arrived too, and only that says whether it is a secret.
                     let text = loop {
@@ -294,7 +297,7 @@ mod clipboard {
                             None
                         };
                         match changes.next().now_or_never() {
-                            Some(Some((_, newer))) => change = newer,
+                            Some(Some(newer)) => change = parse(&newer)?,
                             _ => break text,
                         }
                     };
@@ -307,6 +310,11 @@ mod clipboard {
                 }
             }
         }
+    }
+
+    fn parse(signal: &zbus::Message) -> Result<SelectionOwnerChanged> {
+        let (_session, change): (zbus::OwnedObjectPath, _) = signal.body().deserialize()?;
+        Ok(change)
     }
 
     async fn read_change(
@@ -342,7 +350,7 @@ mod clipboard {
         if bytes.is_empty() || bytes.len() > CLIPBOARD_LIMIT {
             return Ok(None);
         }
-        Ok(String::from_utf8(bytes).ok())
+        Ok(String::from_utf8(bytes).ok().map(|text| text.replace("\r\n", "\n")))
     }
 }
 

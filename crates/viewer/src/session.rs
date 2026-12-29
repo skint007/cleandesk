@@ -95,7 +95,10 @@ impl Session {
 
     /// Whether to receive text that is copied on the computer.
     pub fn share_clipboard(&self, share: bool) {
-        lock(&self.shared).share_clipboard = share;
+        let mut shared = lock(&self.shared);
+        shared.share_clipboard = share;
+        shared.copied = None;
+        drop(shared);
         let _ = self.clipboard.send(ViewerToAgent::ShareClipboard(share));
     }
 

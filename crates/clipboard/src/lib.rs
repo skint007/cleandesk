@@ -57,6 +57,8 @@ impl Clipboard {
     }
 
     pub fn write(&mut self, text: String) {
+        // The same as when reading, so that we recognise it.
+        let text = text.replace("\r\n", "\n");
         let native = if cfg!(windows) { text.replace('\n', "\r\n") } else { text.clone() };
         match self.system.set_text(native) {
             Ok(()) => self.last = Some(text),
@@ -181,7 +183,7 @@ mod tests {
         assert_eq!(clipboard.read_new(), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
         signal("-CONT");
-        clipboard.write("from elsewhere".into());
+        clipboard.write("from\r\nelsewhere".into());
         assert_eq!(clipboard.read_new(), None);
     }
 }

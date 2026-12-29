@@ -48,6 +48,11 @@ async fn relay(mut backend: ClipboardBackend) {
                     Some(text) => waiting = Some(text),
                     None => return,
                 },
+                Ok(()) = backend.watch.changed() => {
+                    if !*backend.watch.borrow() {
+                        waiting = None;
+                    }
+                }
             }
         }
     }
