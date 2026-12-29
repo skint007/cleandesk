@@ -698,7 +698,7 @@ pub async fn ask(viewer: &str) -> Result<bool> {
     let proxy = NotificationsProxy::new(&connection).await?;
     let mut actions = proxy.receive_action_invoked().await?;
     let mut closures = proxy.receive_notification_closed().await?;
-    let body = format!("{} wants to view and control this computer.", escape(viewer));
+    let body = format!("{} wants to view and control this computer, including its files.", escape(viewer));
     let id = notify(&proxy, &body, &["allow", "Allow", "deny", "Decline"])
         .await
         .context("could not ask for permission at the computer")?;

@@ -3,6 +3,7 @@
 
 mod config;
 pub mod desktop;
+pub mod files;
 mod flow;
 #[cfg(windows)]
 pub mod service;
@@ -41,6 +42,7 @@ pub(crate) struct Agent {
     offers: Mutex<Vec<Offer>>,
     /// Name of the connected viewer. Only one can connect at a time.
     pub active: Mutex<Option<String>>,
+    pub files: files::Files,
 }
 
 impl Agent {
@@ -77,7 +79,12 @@ pub async fn run(config: Config, listener: TcpListener, backend: Backend) -> Res
         address.set_ip(tailnet_ip().context("Tailscale is not running; use --bind with a specific address")?);
     }
     let address = address.to_string();
-    let agent = Arc::new(Agent { backend, offers: Mutex::default(), active: Mutex::default() });
+    let agent = Arc::new(Agent {
+        backend,
+        offers: Mutex::default(),
+        active: Mutex::default(),
+        files: files::Files::default(),
+    });
     tokio::select! {
         result = session::accept(agent.clone(), listener) => result,
         () = stay_connected(&agent, &config, &address) => unreachable!("reconnects forever"),

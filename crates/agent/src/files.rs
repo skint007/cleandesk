@@ -1,0 +1,152 @@
+//! Lets the viewer of an open session browse, fetch and leave files.
+
+use std::sync::Mutex;
+
+use anyhow::anyhow;
+use cleandesk_proto::{FileRequest, Secret};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::watch;
+use tracing::info;
+
+use crate::lock;
+
+/// The key of the open session, if there is one.
+#[derive(Default)]
+pub(crate) struct Files(Mutex<Option<Access>>);
+
+struct Access {
+    key: Secret,
+    ended: watch::Receiver<()>,
+}
+
+/// Allows access until dropped, which also stops what is still being sent.
+pub(crate) struct Allowed<'a> {
+    files: &'a Files,
+    _ended: watch::Sender<()>,
+}
+
+impl Files {
+    pub fn allow(&self) -> (Secret, Allowed<'_>) {
+        let key = Secret::generate();
+        let (ended_tx, ended) = watch::channel(());
+        *lock(&self.0) = Some(Access { key: key.clone(), ended });
+        (key, Allowed { files: self, _ended: ended_tx })
+    }
+
+    pub async fn serve(
+        &self,
+        key: &Secret,
+        request: FileRequest,
+        mut input: OwnedReadHalf,
+        mut output: OwnedWriteHalf,
+    ) {
+        let ended = lock(&self.0).as_ref().filter(|access| access.key == *key).map(|a| a.ended.clone());
+        let Some(mut ended) = ended else {
+            return cleandesk_files::refuse(&anyhow!("the session is over"), &mut input, &mut output).await;
+        };
+        match &request {
+            FileRequest::List { .. } => {}
+            FileRequest::Download { path } => info!("sending {path}"),
+            FileRequest::Upload { folder } => info!("receiving files in {folder}"),
+        }
+        #[cfg(windows)]
+        if let Some(result) = helper::serve(&request, &mut input, &mut output, &mut ended).await {
+            if let Err(e) = result {
+                cleandesk_files::refuse(&e, &mut input, &mut output).await;
+            }
+            return;
+        }
+        tokio::select! {
+            () = cleandesk_files::serve(request, &mut input, &mut output) => {}
+            _ = ended.changed() => {}
+        }
+    }
+}
+
+impl Drop for Allowed<'_> {
+    fn drop(&mut self) {
+        *lock(&self.files.0) = None;
+    }
+}
+
+/// The agent runs as SYSTEM, which may touch everything and owns what it creates. So a process that runs
+/// as the signed-in user handles the files. There is one for each request.
+#[cfg(windows)]
+pub mod helper {
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, anyhow};
+    use cleandesk_proto::{CONTROL_LIMIT, FileRequest, read_msg, write_msg};
+    use tokio::fs::File;
+    use tokio::io::{AsyncWriteExt, copy};
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::sync::watch;
+
+    use crate::service::{Process, UserToken};
+
+    type Helper = (Process, File, File);
+
+    /// `None` if this process already belongs to the user and needs no help.
+    pub async fn serve(
+        request: &FileRequest,
+        input: &mut OwnedReadHalf,
+        output: &mut OwnedWriteHalf,
+        ended: &mut watch::Receiver<()>,
+    ) -> Option<Result<()>> {
+        Some(match start()? {
+            Ok(helper) => relay(helper, request, input, output, ended).await,
+            Err(e) => Err(e),
+        })
+    }
+
+    fn start() -> Option<Result<Helper>> {
+        let token = match UserToken::signed_in() {
+            UserToken::NotAllowed => return None,
+            UserToken::Nobody => return Some(Err(anyhow!("nobody is signed in at the computer"))),
+            UserToken::Token(token) => token,
+        };
+        let command = std::env::current_exe().map(|path| format!("\"{}\" files", path.display()));
+        let helper = command.and_then(|command| Process::start_as_user(&token, &command));
+        Some(helper.context("could not start the helper for files"))
+    }
+
+    async fn relay(
+        (_process, mut to_helper, mut from_helper): Helper,
+        request: &FileRequest,
+        input: &mut OwnedReadHalf,
+        output: &mut OwnedWriteHalf,
+        ended: &mut watch::Receiver<()>,
+    ) -> Result<()> {
+        write_msg(&mut to_helper, request).await?;
+        let answers = async {
+            let _ = copy(&mut from_helper, output).await;
+        };
+        tokio::pin!(answers);
+        let requests = async {
+            tokio::select! {
+                _ = copy(input, &mut to_helper) => {}
+                _ = ended.changed() => {}
+            }
+            let _ = to_helper.shutdown().await;
+            // Closing its input tells the helper that this is over.
+            drop(to_helper);
+        };
+        tokio::select! {
+            () = &mut answers => {}
+            () = requests => {
+                // Time to delete a file that is not complete.
+                let _ = tokio::time::timeout(Duration::from_secs(5), answers).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The helper process. Talks to the agent over its standard input and output.
+    pub async fn run() -> Result<()> {
+        let (mut input, mut output) = (tokio::io::stdin(), tokio::io::stdout());
+        let request = read_msg(&mut input, CONTROL_LIMIT).await?;
+        cleandesk_files::serve(request, &mut input, &mut output).await;
+        // Reading standard input cannot be interrupted, and would keep the process alive.
+        std::process::exit(0);
+    }
+}

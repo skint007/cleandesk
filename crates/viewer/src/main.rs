@@ -34,7 +34,7 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("cleandesk")
             .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([760.0, 360.0]),
+            .with_min_inner_size([840.0, 420.0]),
         ..Default::default()
     };
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;

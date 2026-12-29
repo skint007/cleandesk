@@ -137,7 +137,7 @@ pub fn run_main_loop() {
 }
 
 pub async fn ask(viewer: &str) -> Result<bool> {
-    let message = format!("{viewer} wants to view and control this computer.");
+    let message = format!("{viewer} wants to view and control this computer, including its files.");
     let (answer_tx, answer) = oneshot::channel();
     std::thread::spawn(move || {
         let answer = show_question(&message, || answer_tx.is_closed());

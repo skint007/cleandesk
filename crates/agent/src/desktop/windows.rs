@@ -55,7 +55,7 @@ pub async fn open() -> Result<Desktop> {
 }
 
 pub async fn ask(viewer: &str) -> Result<bool> {
-    let text = format!("{viewer} wants to view and control this computer.\n\nAllow it?");
+    let text = format!("{viewer} wants to view and control this computer, including its files.\n\nAllow it?");
     let answer = tokio::task::spawn_blocking(move || {
         let (title, text) = (wide("CleanDesk"), wide(&text));
         let mut answer = 0;

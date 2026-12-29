@@ -9,6 +9,7 @@ use cleandesk_proto::{
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event};
+use cleandesk_viewer::files::{Files, Status};
 use cleandesk_viewer::session::{Phase, Session};
 use cleandesk_viewer::{Settings, Wake};
 use tokio::net::TcpListener;
@@ -281,4 +282,58 @@ async fn switching_screens() {
     session.select_screen(7);
     until("the first screen", || session.take_picture().is_some_and(|p| p.size == [1280, 720])).await;
     assert_eq!(session.screens().selected, 0);
+}
+
+/// Waits until every transfer is over and returns how they ended.
+async fn finished(files: &Files) -> Vec<Status> {
+    until("transfers", || files.view().transfers.iter().all(|transfer| transfer.status.is_over())).await;
+    files.view().transfers.into_iter().map(|transfer| transfer.status).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copying_files() {
+    let world = world(Access::Unattended, false).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, wake());
+    until("the session", || session.phase() == Phase::Active).await;
+
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let there_path = there.path().to_str().unwrap().to_owned();
+    let contents: Vec<u8> = (0..3_000_000).map(|i| (i % 251) as u8).collect();
+    std::fs::create_dir(there.path().join("photos")).unwrap();
+    std::fs::write(there.path().join("photos/a.jpg"), &contents).unwrap();
+    let files = session.files(wake(), here.path().to_owned()).unwrap();
+
+    files.open(Some(there_path.clone()));
+    until("the listing", || !files.view().loading).await;
+    let listing = files.view().listing;
+    assert_eq!(listing.entries.len(), 1);
+    files.download(listing.path_of("photos"), "photos".into());
+    assert_eq!(finished(&files).await, [Status::Done(None)]);
+    assert!(std::fs::read(here.path().join("photos/a.jpg")).unwrap() == contents);
+
+    files.clear();
+    files.upload(vec![here.path().join("photos/a.jpg")], there_path.clone());
+    assert_eq!(finished(&files).await, [Status::Done(None)]);
+    assert!(std::fs::read(there.path().join("a.jpg")).unwrap() == contents);
+    // It appears without a click.
+    until("the new file", || files.view().listing.entries.len() == 2).await;
+
+    files.clear();
+    files.download(listing.path_of("missing"), "missing".into());
+    files.upload(vec![here.path().join("photos")], listing.path_of("missing"));
+    for status in finished(&files).await {
+        assert!(matches!(&status, Status::Failed(reason) if reason.contains("missing")), "{status:?}");
+    }
+
+    // The key is worth nothing after the session.
+    drop(session);
+    until("the end of the access", || {
+        files.open(Some(there_path.clone()));
+        std::thread::sleep(Duration::from_millis(50));
+        files.view().error.is_some_and(|error| error.contains("session is over"))
+    })
+    .await;
 }

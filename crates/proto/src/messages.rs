@@ -145,6 +145,13 @@ pub enum ViewerToAgent {
     /// Show another screen: a position in the last [`AgentToViewer::Screens`]. Pointer positions refer
     /// to this screen from then on.
     SelectScreen(u32),
+    /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
+    /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
+    Files {
+        /// From [`AgentToViewer::Started`].
+        key: Secret,
+        request: FileRequest,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,7 +159,10 @@ pub enum AgentToViewer {
     Ping,
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
-    Started,
+    /// `files` is the key for [`ViewerToAgent::Files`], valid until the session ends.
+    Started {
+        files: Secret,
+    },
     /// One H.264 access unit, and which of the screens it shows. Its resolution is in the bitstream and
     /// can change at any time.
     Frame {
@@ -178,6 +188,72 @@ pub enum AgentToViewer {
 pub struct Screen {
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum FileRequest {
+    /// Answered with [`FileMsg::Listing`]. `None` means the user's own folder, and an empty path the list
+    /// of drives on Windows.
+    List { folder: Option<String> },
+    /// The agent sends this file or folder.
+    Download { path: String },
+    /// The viewer sends files and folders, to be saved in this folder. The agent confirms with
+    /// [`FileMsg::Done`] once it has them.
+    Upload { folder: String },
+}
+
+/// Files and folders are sent as a sequence: `Folder` starts one and everything up to its `End` is inside,
+/// `File` is followed by its contents and an `End`.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum FileMsg {
+    Listing(Listing),
+    /// Comes first: how many bytes of contents to expect. Only an estimate, because files can change.
+    Total(u64),
+    Folder {
+        name: String,
+    },
+    File {
+        name: String,
+        /// Unix seconds.
+        modified: Option<i64>,
+    },
+    Data(Vec<u8>),
+    End,
+    /// Everything was sent, except what the note says.
+    Done {
+        note: Option<String>,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub path: String,
+    /// `None` at the top.
+    pub parent: Option<String>,
+    /// What this system puts between the parts of a path.
+    pub separator: String,
+    pub entries: Vec<Entry>,
+    /// There were too many entries to send them all.
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+    pub size: u64,
+}
+
+impl Listing {
+    /// The path of one of the entries.
+    pub fn path_of(&self, name: &str) -> String {
+        if self.path.is_empty() || self.path.ends_with(&self.separator) {
+            format!("{}{name}", self.path)
+        } else {
+            format!("{}{}{name}", self.path, self.separator)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
 //! A connection to one computer: video in, input out.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use openh264::formats::YUVSource;
 use tokio::sync::mpsc;
 
 use crate::Wake;
+use crate::files::Files;
 
 /// Agents send at most 3840. Graphics cards have a limit too, and going over it is fatal.
 const MAX_SIDE: usize = 4096;
@@ -43,6 +45,8 @@ struct Shared {
     copied: Option<String>,
     screens: Screens,
     pointer: Option<(u16, u16)>,
+    /// The key for files, once the session has started.
+    files: Option<Secret>,
 }
 
 /// The computer's screens, and which of them is shown.
@@ -54,6 +58,7 @@ pub struct Screens {
 
 /// Disconnects when dropped.
 pub struct Session {
+    address: String,
     shared: Arc<Mutex<Shared>>,
     input: mpsc::UnboundedSender<InputEvent>,
     messages: mpsc::UnboundedSender<ViewerToAgent>,
@@ -70,11 +75,12 @@ impl Session {
             copied: None,
             screens: Screens::default(),
             pointer: None,
+            files: None,
         }));
         let (input, input_rx) = mpsc::unbounded_channel();
         let (messages, messages_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn({
-            let shared = shared.clone();
+            let (shared, address) = (shared.clone(), address.clone());
             async move {
                 let channels = Channels { input: input_rx, messages: messages_rx };
                 let reason = match run(&address, ticket, channels, &shared, &wake).await {
@@ -86,7 +92,7 @@ impl Session {
             }
         })
         .abort_handle();
-        Self { shared, input, messages, task }
+        Self { address, shared, input, messages, task }
     }
 
     pub fn phase(&self) -> Phase {
@@ -133,6 +139,12 @@ impl Session {
     /// there.
     pub fn pointer(&self) -> Option<(u16, u16)> {
         lock(&self.shared).pointer
+    }
+
+    /// Access to the computer's files, once the session has started.
+    pub fn files(&self, wake: Wake, downloads: PathBuf) -> Option<Files> {
+        let key = lock(&self.shared).files.clone()?;
+        Some(Files::new(self.address.clone(), key, wake, downloads))
     }
 
     /// Text that was copied on the computer since the last call.
@@ -214,7 +226,10 @@ async fn run(
                     continue;
                 }
                 AgentToViewer::AwaitingApproval => Phase::AwaitingApproval,
-                AgentToViewer::Started => Phase::Active,
+                AgentToViewer::Started { files } => {
+                    lock(shared).files = Some(files);
+                    Phase::Active
+                }
                 AgentToViewer::Ended(reason) => return Ok(reason),
             };
             lock(shared).phase = phase;
