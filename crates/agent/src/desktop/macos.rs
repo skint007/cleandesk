@@ -21,13 +21,13 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFUserNotification, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::*;
 use objc2_core_graphics::*;
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::*;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::*;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use super::{Desktop, Frame};
@@ -37,6 +37,8 @@ const FPS: i32 = 30;
 /// macOS draws scaled Retina modes with more pixels than the panel has, so larger is only slower.
 const MAX_SIDE: usize = 2560;
 const ASK_SECONDS: f64 = 30.0;
+/// How long to keep trying when capture does not work. Covers a display that is waking up.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
 
 pub async fn open() -> Result<Desktop> {
     if !CGPreflightScreenCaptureAccess() {
@@ -53,10 +55,12 @@ pub async fn open() -> Result<Desktop> {
 
     let awake = Awake::start();
     let (frame_tx, frames) = frame_channel();
+    let (started_tx, started) = oneshot::channel();
     std::thread::Builder::new().name("capture".into()).spawn(move || {
         let _awake = awake;
-        capture(&frame_tx);
+        capture(&frame_tx, started_tx);
     })?;
+    started.await.context("screen capture stopped")??;
     let (input, mut events) = mpsc::channel(256);
     std::thread::Builder::new().name("input".into()).spawn(move || {
         let mut injector = Injector::new();
@@ -108,32 +112,46 @@ pub fn run_main_loop() {
 
 pub async fn ask(viewer: &str) -> Result<bool> {
     let message = format!("{viewer} wants to view and control this computer.");
-    tokio::task::spawn_blocking(move || {
-        let text = |text: &str| CFString::from_str(text);
-        let mut response = 0;
+    let (answer_tx, answer) = oneshot::channel();
+    std::thread::spawn(move || {
+        let answer = show_question(&message, || answer_tx.is_closed());
+        let _ = answer_tx.send(answer);
+    });
+    answer.await?.context("could not ask for permission at the computer")
+}
+
+/// Waits for an answer, and takes the question away if `cancelled` says it no longer matters. `None`
+/// if it could not be shown.
+fn show_question(message: &str, cancelled: impl Fn() -> bool) -> Option<bool> {
+    const ALTERNATE_BUTTON: usize = 1;
+    // SAFETY: the dictionary has the documented key and value types, and the pointers are valid.
+    unsafe {
         // The default button declines, so that pressing Return by accident does not let anyone in.
-        let failed = unsafe {
-            CFUserNotification::display_alert(
-                ASK_SECONDS,
-                0,
-                None,
-                None,
-                None,
-                Some(&text("CleanDesk")),
-                Some(&text(&message)),
-                Some(&text("Decline")),
-                Some(&text("Allow")),
-                None,
-                &mut response,
-            )
-        };
-        if failed != 0 {
-            bail!("could not ask for permission at the computer");
+        let options = CFDictionary::<CFString, CFString>::from_slices(
+            &[
+                kCFUserNotificationAlertHeaderKey?,
+                kCFUserNotificationAlertMessageKey?,
+                kCFUserNotificationDefaultButtonTitleKey?,
+                kCFUserNotificationAlternateButtonTitleKey?,
+            ],
+            &[
+                &CFString::from_str("CleanDesk"),
+                &CFString::from_str(message),
+                &CFString::from_str("Decline"),
+                &CFString::from_str("Allow"),
+            ],
+        );
+        let mut error = 0;
+        let question = CFUserNotification::new(None, ASK_SECONDS, 0, &mut error, Some(options.as_opaque()))?;
+        let mut response = 0;
+        while question.receive_response(0.25, &mut response) != 0 {
+            if cancelled() {
+                question.cancel();
+                return Some(false);
+            }
         }
-        const ALTERNATE_BUTTON: usize = 1;
-        Ok(response & 0b11 == ALTERNATE_BUTTON)
-    })
-    .await?
+        Some(response & 0b11 == ALTERNATE_BUTTON)
+    }
 }
 
 thread_local! {
@@ -196,8 +214,8 @@ struct Awake(Option<Child>);
 impl Awake {
     fn start() -> Self {
         let child = Command::new("/usr/bin/caffeinate")
-            // Counts as user activity, and prevents display sleep, for at most a day.
-            .args(["-u", "-d", "-t", "86400"])
+            // Counts as user activity once, then prevents display sleep. Ends with us even if we are killed.
+            .args(["-u", "-d", "-w", &std::process::id().to_string()])
             .stdin(Stdio::null())
             .spawn();
         if let Err(e) = &child {
@@ -219,23 +237,34 @@ impl Drop for Awake {
 type FrameSender = watch::Sender<Option<Arc<Frame>>>;
 
 /// Publishes the screen until nobody is watching. Starts over when macOS ends the stream, which it
-/// does when displays change.
-fn capture(frames: &FrameSender) {
-    let mut last_error = String::new();
+/// does when displays change, but gives up if that keeps failing. Reports how the first start went.
+fn capture(frames: &FrameSender, started: oneshot::Sender<Result<()>>) {
+    let mut started = Some(started);
+    let mut failing_since = Instant::now();
     while !frames.is_closed() {
-        if let Err(e) = stream(frames) {
-            let e = format!("{e:#}");
-            if e != last_error {
-                warn!("screen capture stopped, retrying: {e}");
-                last_error = e;
+        let mut worked = false;
+        let result = stream(frames, || {
+            worked = true;
+            if let Some(started) = started.take() {
+                let _ = started.send(Ok(()));
             }
-            std::thread::sleep(Duration::from_millis(500));
+        });
+        let Err(e) = result else { return };
+        warn!("screen capture stopped: {e:#}");
+        if worked {
+            failing_since = Instant::now();
+        } else if failing_since.elapsed() > GIVE_UP_AFTER {
+            if let Some(started) = started.take() {
+                let _ = started.send(Err(e.context("could not capture the screen")));
+            }
+            return;
         }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
-/// Returns `Ok` when nobody is watching any more.
-fn stream(frames: &FrameSender) -> Result<()> {
+/// Calls `on_start` once capture is running. Returns `Ok` when nobody is watching any more.
+fn stream(frames: &FrameSender, on_start: impl FnOnce()) -> Result<()> {
     let display = main_display()?;
     let (stopped_tx, stopped) = channel();
     let output = Output::new(frames.clone(), stopped_tx);
@@ -279,14 +308,15 @@ fn stream(frames: &FrameSender) -> Result<()> {
     };
 
     let (started_tx, started) = channel();
-    let on_start = RcBlock::new(move |error: *mut NSError| {
+    let on_result = RcBlock::new(move |error: *mut NSError| {
         // SAFETY: macOS passes a valid error or null.
         let _ = started_tx.send(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()));
     });
-    unsafe { stream.startCaptureWithCompletionHandler(Some(&on_start)) };
+    unsafe { stream.startCaptureWithCompletionHandler(Some(&on_result)) };
     if let Some(error) = started.recv_timeout(Duration::from_secs(10)).context("capture did not start")? {
         bail!(error);
     }
+    on_start();
     loop {
         match stopped.recv_timeout(Duration::from_millis(200)) {
             Err(RecvTimeoutError::Timeout) if frames.is_closed() => break,
@@ -386,9 +416,11 @@ fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
 /// macOS leaves it to the sender to say which modifiers are down, whether a movement is a drag, and
 /// whether a click is a double click.
 struct Injector {
-    modifiers: CGEventFlags,
+    /// Keys rather than flags, because the left and right ones share a flag.
+    held_modifiers: Vec<u16>,
     position: CGPoint,
-    held: Option<MouseButton>,
+    /// In the order they were pressed. A drag belongs to the first.
+    held_buttons: Vec<MouseButton>,
     last_click: Option<Click>,
     clicks: i64,
 }
@@ -402,9 +434,9 @@ struct Click {
 impl Injector {
     fn new() -> Self {
         Self {
-            modifiers: CGEventFlags::empty(),
+            held_modifiers: Vec::new(),
             position: CGPoint::ZERO,
-            held: None,
+            held_buttons: Vec::new(),
             last_click: None,
             clicks: 1,
         }
@@ -421,19 +453,20 @@ impl Injector {
                     screen.origin.x + scale(x, screen.size.width),
                     screen.origin.y + scale(y, screen.size.height),
                 );
-                let kind = match self.held {
+                let dragging = self.held_buttons.first().copied();
+                let kind = match dragging {
                     None => CGEventType::MouseMoved,
                     Some(MouseButton::Left) => CGEventType::LeftMouseDragged,
                     Some(MouseButton::Right) => CGEventType::RightMouseDragged,
                     Some(_) => CGEventType::OtherMouseDragged,
                 };
-                CGEvent::new_mouse_event(source, kind, self.position, number(self.held))
+                CGEvent::new_mouse_event(source, kind, self.position, number(dragging))
             }
             InputEvent::PointerButton { button, pressed } => {
                 if pressed {
                     self.count_click(button);
                 }
-                self.held = pressed.then_some(button);
+                set_held(&mut self.held_buttons, button, pressed);
                 let kind = match (button, pressed) {
                     (MouseButton::Left, true) => CGEventType::LeftMouseDown,
                     (MouseButton::Left, false) => CGEventType::LeftMouseUp,
@@ -464,7 +497,9 @@ impl Injector {
             }
             InputEvent::Key { code, pressed } => {
                 let Some(key) = virtual_key(code) else { return };
-                self.modifiers.set(modifier(code), pressed);
+                if !modifier(code).is_empty() {
+                    set_held(&mut self.held_modifiers, code, pressed);
+                }
                 CGEvent::new_keyboard_event(source, key, pressed)
             }
             InputEvent::ReleaseAll => return,
@@ -474,8 +509,12 @@ impl Injector {
             return;
         };
         let other_flags = CGEvent::flags(Some(&event)) - ALL_MODIFIERS;
-        CGEvent::set_flags(Some(&event), other_flags | self.modifiers);
+        CGEvent::set_flags(Some(&event), other_flags | self.modifiers());
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    }
+
+    fn modifiers(&self) -> CGEventFlags {
+        self.held_modifiers.iter().fold(CGEventFlags::empty(), |flags, code| flags | modifier(*code))
     }
 
     fn count_click(&mut self, button: MouseButton) {
@@ -487,6 +526,13 @@ impl Injector {
         });
         self.clicks = if repeated { self.clicks + 1 } else { 1 };
         self.last_click = Some(Click { button, position: self.position, time: Instant::now() });
+    }
+}
+
+fn set_held<T: PartialEq>(held: &mut Vec<T>, item: T, pressed: bool) {
+    held.retain(|other| *other != item);
+    if pressed {
+        held.push(item);
     }
 }
 
@@ -565,6 +611,26 @@ mod tests {
         assert_eq!(virtual_key(0), None);
         assert_eq!(modifier(keys::LEFT_META), CGEventFlags::MaskCommand);
         assert!(modifier(keys::A).is_empty());
+    }
+
+    #[test]
+    fn releasing_one_shift_keeps_the_other() {
+        let mut injector = Injector::new();
+        set_held(&mut injector.held_modifiers, keys::LEFT_SHIFT, true);
+        set_held(&mut injector.held_modifiers, keys::RIGHT_SHIFT, true);
+        set_held(&mut injector.held_modifiers, keys::LEFT_SHIFT, false);
+        assert_eq!(injector.modifiers(), CGEventFlags::MaskShift);
+        set_held(&mut injector.held_modifiers, keys::RIGHT_SHIFT, false);
+        assert!(injector.modifiers().is_empty());
+    }
+
+    #[test]
+    #[ignore = "shows a dialog for a second, and needs a signed-in user"]
+    fn cancelled_question_goes_away() {
+        let started = Instant::now();
+        let answer = show_question("This is a test.", || started.elapsed() > Duration::from_secs(1));
+        assert_eq!(answer, Some(false));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

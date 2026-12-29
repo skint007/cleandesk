@@ -23,8 +23,7 @@ umask 077
 if [ ! -f "$keychain" ]; then
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
-    openssl rand -hex 24 >"$data/signing.password"
-    password=$(cat "$data/signing.password")
+    password=$(openssl rand -hex 24)
     cat >"$work/openssl.cnf" <<EOF
 [req]
 distinguished_name = dn
@@ -40,9 +39,12 @@ EOF
         -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
     /usr/bin/openssl pkcs12 -export -inkey "$work/key.pem" -in "$work/cert.pem" \
         -passout "pass:$password" -out "$work/identity.p12"
-    security create-keychain -p "$password" "$keychain"
-    security import "$work/identity.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign >/dev/null
-    security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+    security create-keychain -p "$password" "$work/signing.keychain-db"
+    security import "$work/identity.p12" -k "$work/signing.keychain-db" -P "$password" -T /usr/bin/codesign >/dev/null
+    security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$work/signing.keychain-db" >/dev/null
+    # The keychain goes last, so that an interrupted run starts over instead of using half of one.
+    echo "$password" >"$data/signing.password"
+    mv "$work/signing.keychain-db" "$keychain"
 fi
 security unlock-keychain -p "$(cat "$data/signing.password")" "$keychain"
 
