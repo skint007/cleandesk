@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::lock;
 
@@ -16,6 +16,7 @@ const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
 /// wait than that means frames are queueing somewhere, and sending more would only add delay.
 pub(crate) struct Flow {
     credits: Semaphore,
+    closed: watch::Sender<bool>,
     state: Mutex<State>,
 }
 
@@ -27,7 +28,11 @@ struct State {
 impl Flow {
     pub fn new() -> Self {
         let state = State { sent: VecDeque::new(), fastest: Duration::MAX };
-        Self { credits: Semaphore::new(MIN_IN_FLIGHT), state: Mutex::new(state) }
+        Self {
+            credits: Semaphore::new(MIN_IN_FLIGHT),
+            closed: watch::Sender::new(false),
+            state: Mutex::new(state),
+        }
     }
 
     /// Waits until another frame may be sent. `None` once closed.
@@ -44,8 +49,15 @@ impl Flow {
         self.credits.add_permits(allowed.saturating_sub(self.credits.available_permits()));
     }
 
+    /// Ends the session's video, whatever it is waiting for.
     pub fn close(&self) {
         self.credits.close();
+        self.closed.send_replace(true);
+    }
+
+    pub async fn closed(&self) {
+        // Fails only if the sender is gone, and we own it.
+        let _ = self.closed.subscribe().wait_for(|closed| *closed).await;
     }
 }
 

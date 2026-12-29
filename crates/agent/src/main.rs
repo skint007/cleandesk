@@ -113,7 +113,9 @@ async fn run(cli: Cli) -> Result<()> {
             let server = net::server_address(&server);
             // Before using up the code, so that a failure here can be retried.
             #[cfg(windows)]
-            cleandesk_agent::service::restrict(path.parent().context("no configuration directory")?)?;
+            if path == Config::default_path()? {
+                cleandesk_agent::service::prepare_data_dir()?;
+            }
             let config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
             config.save(&path)?;
             println!("Added to the directory.");

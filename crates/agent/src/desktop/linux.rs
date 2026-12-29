@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -18,11 +19,16 @@ use tracing::{info, warn};
 use super::Desktop;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
+/// The portal normally answers within a few milliseconds.
+const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A session does not wait longer than this for its notification to show.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn open() -> Result<Desktop> {
     let remote = RemoteDesktop::new().await.context("the desktop has no RemoteDesktop portal")?;
     let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
-    let session = remote.create_session(Default::default()).await?;
+    let guard = PortalSession(Arc::new(remote.create_session(Default::default()).await?));
+    let session = guard.0.clone();
 
     let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
     remote
@@ -78,9 +84,20 @@ pub async fn open() -> Result<Desktop> {
         run(&remote, &session, &target, input_rx).await;
         // Also ends capture, whichever side finished first.
         let _ = stop.send(());
-        let _ = session.close().await;
+        drop(guard);
     });
     Ok(Desktop { frames, input })
+}
+
+/// Closes the session when dropped. That also removes the portal's dialog if the viewer gives up
+/// while it is showing.
+struct PortalSession(Arc<Session<RemoteDesktop>>);
+
+impl Drop for PortalSession {
+    fn drop(&mut self) {
+        let session = self.0.clone();
+        tokio::spawn(async move { session.close().await });
+    }
 }
 
 /// The screen that pointer positions refer to.
@@ -136,8 +153,13 @@ async fn run(
                     Err(_) => break,
                 }
             }
-            if let Err(e) = inject(remote, session, target, event).await {
-                warn!("could not inject input: {e:#}");
+            match tokio::time::timeout(INJECT_TIMEOUT, inject(remote, session, target, event)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("could not inject input: {e:#}"),
+                Err(_) => {
+                    warn!("the desktop stopped responding to input, ending the session");
+                    return;
+                }
             }
         }
     };
@@ -393,6 +415,8 @@ pub async fn ask(viewer: &str) -> Result<bool> {
     let id = notify(&proxy, &body, &["allow", "Allow", "deny", "Decline"])
         .await
         .context("could not ask for permission at the computer")?;
+    // Takes the question away when we are done, or when the viewer gives up and drops us.
+    let _notice = Notice { connection: connection.clone(), id };
 
     let answer = async {
         loop {
@@ -411,9 +435,7 @@ pub async fn ask(viewer: &str) -> Result<bool> {
             }
         }
     };
-    let allowed = tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(false);
-    let _ = proxy.close_notification(id).await;
-    Ok(allowed)
+    Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(false))
 }
 
 pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
@@ -423,13 +445,12 @@ pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
         let id = notify(&proxy, &format!("{} is connected to this computer.", escape(viewer)), &[]).await?;
         zbus::Result::Ok(Notice { connection: connection.clone(), id })
     };
-    match show.await {
-        Ok(notice) => Box::new(notice),
-        Err(e) => {
-            warn!("could not show who is connected: {e}");
-            Box::new(())
-        }
+    match tokio::time::timeout(NOTIFY_TIMEOUT, show).await {
+        Ok(Ok(notice)) => return Box::new(notice),
+        Ok(Err(e)) => warn!("could not show who is connected: {e}"),
+        Err(_) => warn!("could not show who is connected: no answer from the desktop"),
     }
+    Box::new(())
 }
 
 struct Notice {

@@ -33,6 +33,12 @@ pub(crate) fn spawn(
     done
 }
 
+enum Next {
+    Changed,
+    Refine,
+    Stop,
+}
+
 fn encode_loop(
     runtime: &tokio::runtime::Handle,
     mut frames: Frames,
@@ -58,20 +64,22 @@ fn encode_loop(
     loop {
         // Wait for the viewer first and take the newest frame after, so what we send is current.
         let Some(permit) = runtime.block_on(flow.ready()) else { return Ok(()) };
-        let changed = runtime.block_on(async {
-            if refinements_left == 0 {
-                return Some(frames.changed().await);
+        let next = runtime.block_on(async {
+            tokio::select! {
+                changed = frames.changed() => if changed.is_ok() { Next::Changed } else { Next::Stop },
+                () = tokio::time::sleep(REFINE_AFTER), if refinements_left > 0 => Next::Refine,
+                // The picture may never change again, and capture runs for as long as we hold `frames`.
+                () = flow.closed() => Next::Stop,
             }
-            tokio::time::timeout(REFINE_AFTER, frames.changed()).await.ok()
         });
-        match changed {
-            Some(Ok(())) => {
+        match next {
+            Next::Changed => {
                 let Some(frame) = frames.borrow_and_update().clone() else { continue };
                 convert(&frame, &mut yuv);
                 refinements_left = REFINEMENTS;
             }
-            Some(Err(_)) => return Ok(()),
-            None => refinements_left -= 1,
+            Next::Stop => return Ok(()),
+            Next::Refine => refinements_left -= 1,
         }
         let Some(picture) = &yuv else { continue };
 
@@ -93,15 +101,13 @@ fn encode_loop(
 }
 
 fn convert(frame: &Frame, yuv: &mut Option<YUVBuffer>) {
-    let shrunk;
+    let mut shrunk = None;
+    let mut frame = frame;
     // The encoder's limit is 3840x2160, in either orientation.
-    let (long, short) = (frame.width.max(frame.height), frame.width.min(frame.height));
-    let frame = if long > 3840 || short > 2160 {
-        shrunk = frame.half_size();
-        &shrunk
-    } else {
-        frame
-    };
+    while frame.width.max(frame.height) > 3840 || frame.width.min(frame.height) > 2160 {
+        let half = frame.half_size();
+        frame = shrunk.insert(half);
+    }
     let size = (frame.width, frame.height);
     let buffer = match yuv {
         Some(buffer) if openh264::formats::YUVSource::dimensions(buffer) == size => buffer,
@@ -113,4 +119,39 @@ fn convert(frame: &Frame, yuv: &mut Option<YUVBuffer>) {
 /// Keeps only the newest frame.
 pub(crate) fn frame_channel() -> (watch::Sender<Option<Arc<Frame>>>, Frames) {
     watch::channel(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gray(width: usize, height: usize) -> Frame {
+        Frame { width, height, bgra: vec![128; width * height * 4] }
+    }
+
+    #[tokio::test]
+    async fn stops_when_closed_while_the_picture_is_still() {
+        let (frame_tx, frames) = frame_channel();
+        let flow = Arc::new(Flow::new());
+        let (tx, mut rx) = mpsc::channel(2);
+        let done = spawn(frames, flow.clone(), tx);
+        frame_tx.send_replace(Some(Arc::new(gray(64, 64))));
+        // The picture itself and its refinements. After that the encoder waits for a change.
+        for _ in 0..=REFINEMENTS {
+            assert!(matches!(rx.recv().await, Some(AgentToViewer::Frame(_))));
+            flow.acknowledged();
+        }
+        flow.close();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), done).await;
+        stopped.expect("the encoder is still running").unwrap().unwrap();
+        assert!(frame_tx.is_closed(), "capture would keep running");
+    }
+
+    #[test]
+    fn huge_screens_are_shrunk_until_they_fit() {
+        let mut yuv = None;
+        convert(&gray(8192, 4320), &mut yuv);
+        let (width, height) = openh264::formats::YUVSource::dimensions(&yuv.unwrap());
+        assert!(width <= 3840 && height <= 2160, "{width}x{height}");
+    }
 }
