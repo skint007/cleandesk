@@ -104,8 +104,8 @@ impl Server {
                 };
                 write_msg(&mut writer, &reply).await
             }
-            Login::Agent { id, key, os, address } => {
-                if !self.db.login_device(&id, &key, &os)? {
+            Login::Agent { id, key, os, address, locked } => {
+                if !self.db.login_device(&id, &key, &os, locked)? {
                     let reason = "this computer is not in the directory; enrol it again".into();
                     return write_msg(&mut writer, &LoginReply::Refused(reason)).await;
                 }
@@ -138,14 +138,26 @@ impl Server {
         spawn_writer(writer, rx, ServerToAgent::Ping);
         let connection = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (kick, kicked) = oneshot::channel();
-        lock(&self.agents).insert(id.clone(), OnlineAgent { connection, address, tx, _kick: kick });
+        lock(&self.agents)
+            .insert(id.clone(), OnlineAgent { connection, address, tx: tx.clone(), _kick: kick });
+        let confirm = tx;
         self.changed.send_replace(());
         info!(id, "computer online");
 
         let read_loop = async {
+            self.tell_access(&id)?;
             loop {
                 match read_live(&mut reader, CONTROL_LIMIT).await? {
                     AgentToServer::Ping => {}
+                    AgentToServer::SetAccess(access) => {
+                        info!(id, ?access, "chosen at the computer");
+                        self.db.choose_access(&id, access)?;
+                        // The computer waits for this. An admin can have changed it again already, which it
+                        // hears of right after.
+                        let _ = confirm.try_send(ServerToAgent::Access(access));
+                        self.tell_access(&id)?;
+                        self.changed.send_replace(());
+                    }
                     AgentToServer::OfferReady { offer } => {
                         let mut offers = lock(&self.offers);
                         if offers.get(&offer).is_some_and(|(device, _)| *device == id)
@@ -168,7 +180,9 @@ impl Server {
                 agents.remove(&id);
             }
         }
-        self.db.touch_device(&id)?;
+        if let Err(e) = self.db.touch_device(&id) {
+            warn!(id, "could not note when it was last seen: {e:#}");
+        }
         self.changed.send_replace(());
         info!(id, "computer offline");
         result
@@ -234,7 +248,14 @@ impl Server {
         info!(viewer = viewer.name, ?change, "directory change");
         match change {
             ViewerToServer::Ping | ViewerToServer::Connect { .. } => unreachable!("handled above"),
-            ViewerToServer::SetAccess { device, access } => self.db.set_access(&device, access)?,
+            ViewerToServer::SetAccess { device, access } => {
+                if !self.db.set_access(&device, access)? && self.db.device_access(&device)?.is_some() {
+                    let reason =
+                        "someone at this computer chose to be asked first; only they can change that";
+                    tx.send(ServerToViewer::Rejected(reason.into())).await?;
+                }
+                self.tell_access(&device)?;
+            }
             ViewerToServer::Rename { device, name } => match clean_name(&name) {
                 Some(name) => self.db.rename_device(&device, &name)?,
                 None => tx.send(ServerToViewer::Rejected("a computer needs a name".into())).await?,
@@ -245,6 +266,17 @@ impl Server {
             }
         }
         self.changed.send_replace(());
+        Ok(())
+    }
+
+    /// Tells a computer what is set for it now.
+    fn tell_access(&self, device: &str) -> Result<()> {
+        // Locked until it is on its way, so that two changes cannot arrive in the wrong order.
+        let agents = lock(&self.agents);
+        if let (Some(agent), Some(access)) = (agents.get(device), self.db.device_access(device)?) {
+            // Fails if it is just leaving. It hears of it when it comes back.
+            let _ = agent.tx.try_send(ServerToAgent::Access(access));
+        }
         Ok(())
     }
 

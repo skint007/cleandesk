@@ -1,0 +1,181 @@
+//! What the icon in the tray shows and offers. Each platform only has to display it.
+
+use cleandesk_proto::Access;
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tokio::sync::{mpsc, watch};
+
+/// What there is to know about this computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    /// Whether the directory shows this computer as online.
+    pub online: bool,
+    /// Who is connected to this computer, and the number of that session.
+    pub connected: Option<(u64, String)>,
+    /// `None` until the server has said it.
+    pub access: Option<Access>,
+    /// Someone here chose to be asked, so nobody else can change it.
+    pub locked: bool,
+    /// Someone here chose to let people in, but the server has not confirmed it yet.
+    pub releasing: bool,
+}
+
+/// What the person at the computer has chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Access(Access),
+    /// End the session with this number.
+    Disconnect(u64),
+}
+
+/// The two ends that a tray icon needs.
+pub struct Tray {
+    pub status: watch::Receiver<Status>,
+    pub choices: mpsc::UnboundedSender<Choice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Text(String),
+    Separator,
+    Action {
+        label: String,
+        /// Marks the one that is chosen, among those that exclude each other.
+        chosen: Option<bool>,
+        /// `None` if it is not possible right now.
+        choice: Option<Choice>,
+    },
+}
+
+impl Entry {
+    /// Changes what is written there, for example because some letters mean something to a system.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn map_label(self, change: impl Fn(String) -> String) -> Self {
+        match self {
+            Self::Separator => Self::Separator,
+            Self::Text(label) => Self::Text(change(label)),
+            Self::Action { label, chosen, choice } => Self::Action { label: change(label), chosen, choice },
+        }
+    }
+}
+
+impl Status {
+    pub(crate) fn title(&self) -> String {
+        match &self.connected {
+            Some((_, name)) => format!("{name} is connected"),
+            None if self.online => "Nobody is connected".into(),
+            None => "Not connected to the server".into(),
+        }
+    }
+
+    pub(crate) fn menu(&self) -> Vec<Entry> {
+        let mut menu = vec![Entry::Text(self.title())];
+        if let Some((session, name)) = &self.connected {
+            let (label, choice) = (format!("Disconnect {name}"), Some(Choice::Disconnect(*session)));
+            menu.push(Entry::Action { label, chosen: None, choice });
+        }
+        menu.push(Entry::Separator);
+        menu.push(Entry::Text("When someone wants to connect:".into()));
+        let ask = if self.locked { "Ask me first (only you can change this)" } else { "Ask me first" };
+        menu.push(Entry::Action {
+            label: ask.into(),
+            chosen: Some(self.access == Some(Access::Ask) && !self.releasing),
+            choice: Some(Choice::Access(Access::Ask)),
+        });
+        // For this, the server has to know. And not while someone is connected, who could be the one that is
+        // clicking here, to be let in without asking from then on.
+        let possible = self.online && self.connected.is_none() && !self.releasing;
+        let let_in = "Let them in without asking";
+        menu.push(Entry::Action {
+            label: if self.releasing { format!("{let_in} (waiting for the server)") } else { let_in.into() },
+            chosen: Some(self.access == Some(Access::Unattended) || self.releasing),
+            choice: possible.then_some(Choice::Access(Access::Unattended)),
+        });
+        menu
+    }
+
+    /// A screen with a pointer on it, in another color while someone is connected.
+    pub(crate) fn icon(&self, size: u32) -> Option<Pixmap> {
+        let mut icon = Pixmap::new(size, size)?;
+        let scale = Transform::from_scale(size as f32 / 24.0, size as f32 / 24.0);
+        let paint = |[r, g, b]: [u8; 3]| {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(r, g, b, 255));
+            paint.anti_alias = true;
+            paint
+        };
+        let color = match (&self.connected, self.online) {
+            (Some(_), _) => [226, 120, 35],
+            (None, true) => [45, 125, 220],
+            (None, false) => [125, 130, 138],
+        };
+        // An outline of the same color rounds the corners.
+        let screen = PathBuilder::from_rect(Rect::from_xywh(3.0, 4.0, 18.0, 12.0)?);
+        let round = Stroke { width: 3.0, line_join: LineJoin::Round, ..Stroke::default() };
+        icon.fill_path(&screen, &paint(color), FillRule::Winding, scale, None);
+        icon.stroke_path(&screen, &paint(color), &round, scale, None);
+        let mut foot = PathBuilder::new();
+        foot.move_to(8.0, 21.5);
+        foot.line_to(16.0, 21.5);
+        let line = Stroke { width: 2.2, line_cap: LineCap::Round, ..Stroke::default() };
+        icon.stroke_path(&foot.finish()?, &paint(color), &line, scale, None);
+        let mut pointer = PathBuilder::new();
+        pointer.move_to(9.0, 4.6);
+        for (x, y) in [(9.0, 15.0), (11.7, 12.4), (16.2, 12.0)] {
+            pointer.line_to(x, y);
+        }
+        pointer.close();
+        icon.fill_path(&pointer.finish()?, &paint([255; 3]), FillRule::Winding, scale, None);
+        Some(icon)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choices(status: &Status) -> Vec<(String, Option<bool>, Option<Choice>)> {
+        let menu = status.menu().into_iter();
+        menu.filter_map(|entry| match entry {
+            Entry::Action { label, chosen, choice } => Some((label, chosen, choice)),
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn menu_shows_what_is_possible() {
+        let (ask, let_in) = (Choice::Access(Access::Ask), Choice::Access(Access::Unattended));
+        let parts = |status: &Status| {
+            let menu = choices(status).into_iter().filter(|(_, chosen, _)| chosen.is_some());
+            menu.map(|(_, chosen, choice)| (chosen.unwrap(), choice)).collect::<Vec<_>>()
+        };
+        let mut status = Status::default();
+        assert_eq!(parts(&status), [(false, Some(ask)), (false, None)]);
+        (status.online, status.access) = (true, Some(Access::Ask));
+        assert_eq!(parts(&status), [(true, Some(ask)), (false, Some(let_in))]);
+        assert_eq!(choices(&status)[0].0, "Ask me first");
+        status.locked = true;
+        assert!(choices(&status)[0].0.contains("only you"));
+        status.releasing = true;
+        assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
+
+        status = Status { online: true, access: Some(Access::Unattended), ..Status::default() };
+        assert_eq!(parts(&status), [(false, Some(ask)), (true, Some(let_in))]);
+        // Whoever is connected could be the one that is using the menu.
+        status.connected = Some((7, "Anna".into()));
+        assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
+        assert_eq!(choices(&status)[0], ("Disconnect Anna".into(), None, Some(Choice::Disconnect(7))));
+    }
+
+    #[test]
+    fn icons_differ() {
+        let status = |online, connected: Option<&str>| Status {
+            online,
+            connected: connected.map(|name| (1, name.to_owned())),
+            ..Status::default()
+        };
+        let icons = [status(true, None), status(false, None), status(true, Some("Anna"))]
+            .map(|status| status.icon(22).unwrap().data().to_vec());
+        assert!(icons[0] != icons[1] && icons[1] != icons[2] && icons[0] != icons[2]);
+    }
+}

@@ -6,8 +6,12 @@
 pub mod clipboard_helper;
 #[cfg(target_os = "linux")]
 mod linux_overlay;
+#[cfg(target_os = "linux")]
+mod linux_tray;
 #[cfg(target_os = "macos")]
 mod macos_overlay;
+#[cfg(target_os = "macos")]
+mod macos_tray;
 mod marks;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
@@ -17,10 +21,13 @@ pub mod native;
 #[cfg(any(windows, target_os = "macos"))]
 mod polled_clipboard;
 mod test_pattern;
+pub mod tray;
 #[cfg(windows)]
 mod windows_notice;
 #[cfg(windows)]
 mod windows_overlay;
+#[cfg(windows)]
+mod windows_tray;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -29,6 +36,7 @@ use anyhow::Result;
 use cleandesk_proto::{InputEvent, Screen};
 use marks::Marks;
 use tokio::sync::{mpsc, watch};
+use tray::Tray;
 
 /// Holds the newest frame. Closes when capture ends.
 pub type Frames = watch::Receiver<Option<Arc<Frame>>>;
@@ -231,6 +239,8 @@ pub enum Backend {
     TestPattern {
         approve: bool,
         input: mpsc::UnboundedSender<InputEvent>,
+        /// Gets what a tray icon would.
+        tray: mpsc::UnboundedSender<Tray>,
     },
 }
 
@@ -239,6 +249,14 @@ impl Backend {
         match self {
             Self::Native => native::open(caller).await,
             Self::TestPattern { input, .. } => Ok(test_pattern::open(input.clone(), caller)),
+        }
+    }
+
+    /// Shows an icon in the tray, if there is one, until the status is gone.
+    pub fn show_tray(&self, tray: Tray) {
+        match self {
+            Self::Native => native::show_tray(tray),
+            Self::TestPattern { tray: shown, .. } => _ = shown.send(tray),
         }
     }
 

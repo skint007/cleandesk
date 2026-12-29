@@ -24,7 +24,7 @@ screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on
 
 ## Set up
 
-After an update, viewers and agents may refuse each other until both have it.
+After an update, the server, viewers and agents may refuse each other until all of them have it.
 
 Build with `cargo build --release`. The programs end up in `target/release`. Linux needs the PipeWire
 and Clang development packages. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
@@ -84,9 +84,17 @@ Then start `cleandesk-viewer` and enter the server and the access token.
   see your name if you have entered one in the viewer's settings, and which viewer you are connecting from.
 - **Unattended**: connections start right away. A notification stays up while someone is connected.
 
-Admin viewers can switch between the two in the directory, and rename or remove computers. This means
-an admin can turn off approval for any computer. `cleandesk-server remove-viewer NAME` revokes access
-to the directory and to new connections; it does not cut off a session that is already open.
+Admin viewers can switch between the two in the directory, and rename or remove computers. The person at the
+computer can choose as well, from the CleanDesk icon in the tray (in the menu bar on a Mac). They have the last
+word: once they have chosen "Ask me first", only they can change it back. The computer remembers that itself
+and asks no matter what the server says.
+
+The icon turns orange while someone is connected, and its menu can end the session. Windows hides new icons
+behind the arrow next to the clock. Drag it from there to the taskbar to keep it visible. On Linux the icon
+needs a desktop that shows StatusNotifierItem icons, such as KDE.
+
+`cleandesk-server remove-viewer NAME` revokes access to the directory and to new connections; it does not cut
+off a session that is already open.
 
 ## Viewing and controlling
 

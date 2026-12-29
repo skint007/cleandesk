@@ -21,6 +21,7 @@ use windows_sys::Win32::System::StationsAndDesktops::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::tray::Tray;
 use super::windows_notice::{self, Shown};
 use super::windows_overlay::Overlay;
 use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, clipboard_helper, marks};
@@ -52,6 +53,10 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     let (clipboard, backend) = Clipboard::new();
     clipboard_helper::start(backend);
     Ok(Desktop { frames, input, clipboard, screens, marks })
+}
+
+pub fn show_tray(tray: Tray) {
+    super::windows_tray::show(tray);
 }
 
 pub async fn ask(caller: &Caller) -> Result<bool> {

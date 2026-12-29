@@ -83,7 +83,7 @@ impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
             let next = self.next.clone();
             DispatchQueue::main().exec_async(move || {
                 let picture = lock(&next).take();
-                if let Some(image) = picture.and_then(Picture::into_image) {
+                if let Some(image) = picture.and_then(|p| to_image(&p.data, p.width, p.height)) {
                     WINDOW.with_borrow(|window| {
                         if let Some((_, view)) = window {
                             view.setImage(Some(&image));
@@ -149,28 +149,30 @@ fn open(
     (panel, view)
 }
 
-impl Picture {
-    fn into_image(self) -> Option<Retained<NSImage>> {
-        let data = CFData::from_bytes(&self.data);
-        let provider = CGDataProvider::with_cf_data(Some(&data))?;
-        let colors = CGColorSpace::new_device_rgb()?;
-        // SAFETY: the data has this many rows and columns, and there is no decoding table.
-        let image = unsafe {
-            CGImage::new(
-                self.width,
-                self.height,
-                8,
-                32,
-                self.width * 4,
-                Some(&colors),
-                CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
-                Some(&provider),
-                std::ptr::null(),
-                false,
-                CGColorRenderingIntent::RenderingIntentDefault,
-            )
-        }?;
-        let size = CGSize::new(self.width as f64, self.height as f64);
-        Some(NSImage::initWithCGImage_size(NSImage::alloc(), &image, size))
+/// Makes an image from the red, green, blue and alpha of each pixel, with the colors multiplied by alpha.
+pub(super) fn to_image(pixels: &[u8], width: usize, height: usize) -> Option<Retained<NSImage>> {
+    if pixels.len() < width * height * 4 {
+        return None;
     }
+    let data = CFData::from_bytes(pixels);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let colors = CGColorSpace::new_device_rgb()?;
+    // SAFETY: the data has this many rows and columns, and there is no decoding table.
+    let image = unsafe {
+        CGImage::new(
+            width,
+            height,
+            8,
+            32,
+            width * 4,
+            Some(&colors),
+            CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }?;
+    let size = CGSize::new(width as f64, height as f64);
+    Some(NSImage::initWithCGImage_size(NSImage::alloc(), &image, size))
 }

@@ -360,6 +360,12 @@ impl App {
                     ui.close();
                 }
             });
+            if device.locked {
+                let label = egui::Button::new("Ask first").min_size(vec2(130.0, 0.0));
+                ui.add_enabled(false, label)
+                    .on_disabled_hover_text("Chosen at that computer. Only someone there can change it.");
+                return;
+            }
             let mut access = device.access;
             egui::ComboBox::from_id_salt(&device.id)
                 .selected_text(access_label(access))

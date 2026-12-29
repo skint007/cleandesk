@@ -444,7 +444,7 @@ fn main_screen_dpi() -> u32 {
 }
 
 /// Whether the signed-in user has chosen dark mode for programs.
-fn prefers_dark() -> bool {
+pub(super) fn prefers_dark() -> bool {
     match UserToken::signed_in() {
         // The settings of SYSTEM, which we run as, say nothing.
         UserToken::Token(token) => token.act_as(|| unsafe {

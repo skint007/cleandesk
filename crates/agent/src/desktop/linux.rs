@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 use super::linux_overlay::Overlay;
 use super::marks;
+use super::tray::Tray;
 use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
@@ -736,6 +737,10 @@ async fn notify(proxy: &NotificationsProxy<'_>, body: &str, actions: &[&str]) ->
     proxy
         .notify("CleanDesk", 0, "preferences-desktop-remote-desktop", "CleanDesk", body, actions, hints, 0)
         .await
+}
+
+pub fn show_tray(tray: Tray) {
+    tokio::spawn(super::linux_tray::show(tray));
 }
 
 pub async fn ask(caller: &Caller) -> Result<bool> {

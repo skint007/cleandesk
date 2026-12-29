@@ -10,6 +10,9 @@ pub struct Config {
     pub server: String,
     pub id: String,
     pub key: Secret,
+    /// Someone at the computer chose to be asked before each session. Nobody else can change that.
+    #[serde(default)]
+    pub ask_first: bool,
 }
 
 impl Config {
