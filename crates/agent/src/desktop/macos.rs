@@ -1,0 +1,580 @@
+//! macOS: ScreenCaptureKit for the screen and Core Graphics events for input.
+//!
+//! The user has to allow both in System Settings, under Screen Recording and System & App Protection
+//! Override. The programming interface still calls the second one Accessibility, its old name. macOS
+//! remembers that for the app's signature, so the agent runs from a signed bundle (see
+//! `packaging/macos`).
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::process::{Child, Command, Stdio};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use block2::RcBlock;
+use cleandesk_proto::{InputEvent, MouseButton, keys};
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::*;
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFUserNotification, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::*;
+use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_video::*;
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
+use objc2_screen_capture_kit::*;
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+
+use super::{Desktop, Frame};
+use crate::video::frame_channel;
+
+const FPS: i32 = 30;
+/// macOS draws scaled Retina modes with more pixels than the panel has, so larger is only slower.
+const MAX_SIDE: usize = 2560;
+const ASK_SECONDS: f64 = 30.0;
+
+pub async fn open() -> Result<Desktop> {
+    if !CGPreflightScreenCaptureAccess() {
+        // A running program does not notice being allowed. Let launchd start a new one.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            std::process::exit(1);
+        });
+        bail!("this Mac has not allowed CleanDesk Agent under Privacy & Security > Screen Recording");
+    }
+    if !controls_input(false) {
+        warn!("input will not work until CleanDesk Agent is allowed under System & App Protection Override");
+    }
+
+    let awake = Awake::start();
+    let (frame_tx, frames) = frame_channel();
+    std::thread::Builder::new().name("capture".into()).spawn(move || {
+        let _awake = awake;
+        capture(&frame_tx);
+    })?;
+    let (input, mut events) = mpsc::channel(256);
+    std::thread::Builder::new().name("input".into()).spawn(move || {
+        let mut injector = Injector::new();
+        while let Some(event) = events.blocking_recv() {
+            injector.inject(event);
+        }
+    })?;
+    Ok(Desktop { frames, input })
+}
+
+/// Makes macOS show its permission dialogs, if it has not asked before.
+pub fn request_permissions() {
+    if !CGPreflightScreenCaptureAccess() {
+        warn!("not allowed to record the screen yet");
+        CGRequestScreenCaptureAccess();
+    }
+    if !controls_input(false) {
+        warn!("not allowed to control the mouse and keyboard yet");
+        controls_input(true);
+    }
+}
+
+/// Whether we are allowed to send input. With `ask`, macOS adds us to that list and tells the
+/// user, unless we already are.
+fn controls_input(ask: bool) -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: &'static CFString;
+        fn AXIsProcessTrustedWithOptions(options: &CFDictionary) -> u8;
+    }
+    // SAFETY: the dictionary has the documented key and value types.
+    unsafe {
+        let options = CFDictionary::<CFString, CFBoolean>::from_slices(
+            &[kAXTrustedCheckOptionPrompt],
+            &[CFBoolean::new(ask)],
+        );
+        AXIsProcessTrustedWithOptions(options.as_opaque()) != 0
+    }
+}
+
+/// Runs the interface that [`announce`] needs. macOS only allows that on the main thread.
+pub fn run_main_loop() {
+    let main = MainThreadMarker::new().expect("called from the main thread");
+    let app = NSApplication::sharedApplication(main);
+    // No Dock icon or menu bar.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app.run();
+}
+
+pub async fn ask(viewer: &str) -> Result<bool> {
+    let message = format!("{viewer} wants to view and control this computer.");
+    tokio::task::spawn_blocking(move || {
+        let text = |text: &str| CFString::from_str(text);
+        let mut response = 0;
+        // The default button declines, so that pressing Return by accident does not let anyone in.
+        let failed = unsafe {
+            CFUserNotification::display_alert(
+                ASK_SECONDS,
+                0,
+                None,
+                None,
+                None,
+                Some(&text("CleanDesk")),
+                Some(&text(&message)),
+                Some(&text("Decline")),
+                Some(&text("Allow")),
+                None,
+                &mut response,
+            )
+        };
+        if failed != 0 {
+            bail!("could not ask for permission at the computer");
+        }
+        const ALTERNATE_BUTTON: usize = 1;
+        Ok(response & 0b11 == ALTERNATE_BUTTON)
+    })
+    .await?
+}
+
+thread_local! {
+    /// Only used on the main thread.
+    static BANNER: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
+}
+
+pub async fn announce(viewer: &str) -> Box<dyn Any + Send> {
+    let text = format!("{viewer} is connected to this computer");
+    DispatchQueue::main().exec_async(move || {
+        let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
+        BANNER.set(show_banner(main, &text));
+    });
+    Box::new(Banner)
+}
+
+struct Banner;
+
+impl Drop for Banner {
+    fn drop(&mut self) {
+        DispatchQueue::main().exec_async(|| {
+            if let Some(panel) = BANNER.take() {
+                panel.close();
+            }
+        });
+    }
+}
+
+/// A small window in the bottom right corner that clicks pass through.
+fn show_banner(main: MainThreadMarker, text: &str) -> Option<Retained<NSPanel>> {
+    let area = NSScreen::mainScreen(main)?.visibleFrame();
+    let size = CGSize::new(320.0, 28.0);
+    let origin = CGPoint::new(area.origin.x + area.size.width - size.width - 12.0, area.origin.y + 12.0);
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(main),
+        CGRect::new(origin, size),
+        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    // SAFETY: we keep a reference of our own, so closing must not release it as well.
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel.setLevel(NSStatusWindowLevel);
+    panel.setIgnoresMouseEvents(true);
+    panel.setHidesOnDeactivate(false);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    let label = NSTextField::labelWithString(&NSString::from_str(text), main);
+    label.setAlignment(NSTextAlignment::Center);
+    label.setFrame(CGRect::new(CGPoint::new(8.0, 5.0), CGSize::new(size.width - 16.0, 18.0)));
+    panel.contentView()?.addSubview(&label);
+    panel.orderFrontRegardless();
+    Some(panel)
+}
+
+/// Wakes the display and keeps it on until dropped.
+struct Awake(Option<Child>);
+
+impl Awake {
+    fn start() -> Self {
+        let child = Command::new("/usr/bin/caffeinate")
+            // Counts as user activity, and prevents display sleep, for at most a day.
+            .args(["-u", "-d", "-t", "86400"])
+            .stdin(Stdio::null())
+            .spawn();
+        if let Err(e) = &child {
+            warn!("could not keep the display awake: {e}");
+        }
+        Self(child.ok())
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+type FrameSender = watch::Sender<Option<Arc<Frame>>>;
+
+/// Publishes the screen until nobody is watching. Starts over when macOS ends the stream, which it
+/// does when displays change.
+fn capture(frames: &FrameSender) {
+    let mut last_error = String::new();
+    while !frames.is_closed() {
+        if let Err(e) = stream(frames) {
+            let e = format!("{e:#}");
+            if e != last_error {
+                warn!("screen capture stopped, retrying: {e}");
+                last_error = e;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Returns `Ok` when nobody is watching any more.
+fn stream(frames: &FrameSender) -> Result<()> {
+    let display = main_display()?;
+    let (stopped_tx, stopped) = channel();
+    let output = Output::new(frames.clone(), stopped_tx);
+    let stream = unsafe {
+        let mode = CGDisplayCopyDisplayMode(display.displayID());
+        let (width, height) = match &mode {
+            // Real pixels rather than the scaled size.
+            Some(mode) => (CGDisplayMode::pixel_width(Some(mode)), CGDisplayMode::pixel_height(Some(mode))),
+            None => (display.width() as usize, display.height() as usize),
+        };
+        let longest = width.max(height).max(MAX_SIDE);
+        let (width, height) = (width * MAX_SIDE / longest, height * MAX_SIDE / longest);
+        let config = SCStreamConfiguration::new();
+        config.setWidth(width);
+        config.setHeight(height);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
+        config.setMinimumFrameInterval(CMTime::new(1, FPS));
+        // The viewer shows its own pointer.
+        config.setShowsCursor(false);
+        let filter = SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            &display,
+            &NSArray::new(),
+        );
+        let stream = SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            &filter,
+            &config,
+            Some(ProtocolObject::from_ref(&*output)),
+        );
+        let queue = DispatchQueue::new("cleandesk.capture", None);
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                ProtocolObject::from_ref(&*output),
+                SCStreamOutputType::Screen,
+                Some(&queue),
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        info!("capturing {width}x{height}");
+        stream
+    };
+
+    let (started_tx, started) = channel();
+    let on_start = RcBlock::new(move |error: *mut NSError| {
+        // SAFETY: macOS passes a valid error or null.
+        let _ = started_tx.send(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()));
+    });
+    unsafe { stream.startCaptureWithCompletionHandler(Some(&on_start)) };
+    if let Some(error) = started.recv_timeout(Duration::from_secs(10)).context("capture did not start")? {
+        bail!(error);
+    }
+    loop {
+        match stopped.recv_timeout(Duration::from_millis(200)) {
+            Err(RecvTimeoutError::Timeout) if frames.is_closed() => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(reason) => bail!("{reason}"),
+            Err(RecvTimeoutError::Disconnected) => bail!("the stream ended"),
+        }
+    }
+    unsafe { stream.stopCaptureWithCompletionHandler(None) };
+    Ok(())
+}
+
+fn main_display() -> Result<Retained<SCDisplay>> {
+    /// ScreenCaptureKit hands this over on another thread and does not touch it again.
+    struct Handover(Retained<SCShareableContent>);
+    unsafe impl Send for Handover {}
+
+    let (tx, rx) = channel();
+    let on_content = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        // SAFETY: macOS passes valid objects or null.
+        let _ = tx.send(match unsafe { Retained::retain(content) } {
+            Some(content) => Ok(Handover(content)),
+            None => Err(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string())),
+        });
+    });
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&on_content) };
+    let content = rx
+        .recv_timeout(Duration::from_secs(10))
+        .context("macOS did not list the displays")?
+        .map_err(|e| anyhow!(e.unwrap_or_else(|| "macOS did not list the displays".into())))?;
+    let displays = unsafe { content.0.displays() };
+    let main = CGMainDisplayID();
+    displays
+        .iter()
+        .find(|display| unsafe { display.displayID() } == main)
+        .or_else(|| displays.firstObject())
+        .context("no display is available")
+}
+
+struct OutputState {
+    frames: FrameSender,
+    stopped: Sender<String>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and there is no Drop implementation.
+    #[unsafe(super(NSObject))]
+    #[ivars = OutputState]
+    struct Output;
+
+    unsafe impl NSObjectProtocol for Output {}
+
+    unsafe impl SCStreamOutput for Output {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, _kind: SCStreamOutputType) {
+            // Samples without an image only say that nothing changed.
+            if let Some(image) = unsafe { sample.image_buffer() }
+                && let Some(frame) = copy_frame(&image)
+            {
+                self.ivars().frames.send_replace(Some(Arc::new(frame)));
+            }
+        }
+    }
+
+    unsafe impl SCStreamDelegate for Output {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            let _ = self.ivars().stopped.send(error.localizedDescription().to_string());
+        }
+    }
+);
+
+impl Output {
+    fn new(frames: FrameSender, stopped: Sender<String>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputState { frames, stopped });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
+    unsafe {
+        if CVPixelBufferLockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
+            return None;
+        }
+        let (width, height) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
+        let stride = CVPixelBufferGetBytesPerRow(image);
+        let frame = NonNull::new(CVPixelBufferGetBaseAddress(image)).and_then(|base| {
+            // SAFETY: the buffer is locked, and has this many rows of `stride` bytes.
+            let bytes = std::slice::from_raw_parts(base.cast::<u8>().as_ptr(), stride * height);
+            Frame::from_rows(bytes, width, height, stride)
+        });
+        CVPixelBufferUnlockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly);
+        frame
+    }
+}
+
+/// macOS leaves it to the sender to say which modifiers are down, whether a movement is a drag, and
+/// whether a click is a double click.
+struct Injector {
+    modifiers: CGEventFlags,
+    position: CGPoint,
+    held: Option<MouseButton>,
+    last_click: Option<Click>,
+    clicks: i64,
+}
+
+struct Click {
+    button: MouseButton,
+    position: CGPoint,
+    time: Instant,
+}
+
+impl Injector {
+    fn new() -> Self {
+        Self {
+            modifiers: CGEventFlags::empty(),
+            position: CGPoint::ZERO,
+            held: None,
+            last_click: None,
+            clicks: 1,
+        }
+    }
+
+    fn inject(&mut self, event: InputEvent) {
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+        let source = source.as_deref();
+        let event = match event {
+            InputEvent::PointerMove { x, y } => {
+                let screen = CGDisplayBounds(CGMainDisplayID());
+                let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
+                self.position = CGPoint::new(
+                    screen.origin.x + scale(x, screen.size.width),
+                    screen.origin.y + scale(y, screen.size.height),
+                );
+                let kind = match self.held {
+                    None => CGEventType::MouseMoved,
+                    Some(MouseButton::Left) => CGEventType::LeftMouseDragged,
+                    Some(MouseButton::Right) => CGEventType::RightMouseDragged,
+                    Some(_) => CGEventType::OtherMouseDragged,
+                };
+                CGEvent::new_mouse_event(source, kind, self.position, number(self.held))
+            }
+            InputEvent::PointerButton { button, pressed } => {
+                if pressed {
+                    self.count_click(button);
+                }
+                self.held = pressed.then_some(button);
+                let kind = match (button, pressed) {
+                    (MouseButton::Left, true) => CGEventType::LeftMouseDown,
+                    (MouseButton::Left, false) => CGEventType::LeftMouseUp,
+                    (MouseButton::Right, true) => CGEventType::RightMouseDown,
+                    (MouseButton::Right, false) => CGEventType::RightMouseUp,
+                    (_, true) => CGEventType::OtherMouseDown,
+                    (_, false) => CGEventType::OtherMouseUp,
+                };
+                let event = CGEvent::new_mouse_event(source, kind, self.position, number(Some(button)));
+                CGEvent::set_integer_value_field(
+                    event.as_deref(),
+                    CGEventField::MouseEventClickState,
+                    self.clicks,
+                );
+                event
+            }
+            InputEvent::Scroll { dx, dy } => {
+                // macOS counts up and left as positive.
+                let pixels = |notches: f32| (-notches * 40.0).round() as i32;
+                CGEvent::new_scroll_wheel_event2(
+                    source,
+                    CGScrollEventUnit::Pixel,
+                    2,
+                    pixels(dy),
+                    pixels(dx),
+                    0,
+                )
+            }
+            InputEvent::Key { code, pressed } => {
+                let Some(key) = virtual_key(code) else { return };
+                self.modifiers.set(modifier(code), pressed);
+                CGEvent::new_keyboard_event(source, key, pressed)
+            }
+            InputEvent::ReleaseAll => return,
+        };
+        let Some(event) = event else {
+            warn!("macOS did not create an input event");
+            return;
+        };
+        let other_flags = CGEvent::flags(Some(&event)) - ALL_MODIFIERS;
+        CGEvent::set_flags(Some(&event), other_flags | self.modifiers);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    }
+
+    fn count_click(&mut self, button: MouseButton) {
+        let repeated = self.last_click.as_ref().is_some_and(|last| {
+            last.button == button
+                && last.time.elapsed() < Duration::from_millis(500)
+                && (last.position.x - self.position.x).abs() < 4.0
+                && (last.position.y - self.position.y).abs() < 4.0
+        });
+        self.clicks = if repeated { self.clicks + 1 } else { 1 };
+        self.last_click = Some(Click { button, position: self.position, time: Instant::now() });
+    }
+}
+
+fn number(button: Option<MouseButton>) -> CGMouseButton {
+    CGMouseButton(match button {
+        None | Some(MouseButton::Left) => 0,
+        Some(MouseButton::Right) => 1,
+        Some(MouseButton::Middle) => 2,
+        Some(MouseButton::Back) => 3,
+        Some(MouseButton::Forward) => 4,
+    })
+}
+
+const ALL_MODIFIERS: CGEventFlags = CGEventFlags::MaskShift
+    .union(CGEventFlags::MaskControl)
+    .union(CGEventFlags::MaskAlternate)
+    .union(CGEventFlags::MaskCommand);
+
+fn modifier(code: u16) -> CGEventFlags {
+    match code {
+        keys::LEFT_SHIFT | keys::RIGHT_SHIFT => CGEventFlags::MaskShift,
+        keys::LEFT_CTRL | keys::RIGHT_CTRL => CGEventFlags::MaskControl,
+        keys::LEFT_ALT | keys::RIGHT_ALT => CGEventFlags::MaskAlternate,
+        keys::LEFT_META | keys::RIGHT_META => CGEventFlags::MaskCommand,
+        _ => CGEventFlags::empty(),
+    }
+}
+
+/// The `kVK_*` code for a key, which is its position on an Apple keyboard.
+#[rustfmt::skip]
+fn virtual_key(code: u16) -> Option<u16> {
+    Some(match code {
+        keys::A => 0x00, keys::S => 0x01, keys::D => 0x02, keys::F => 0x03, keys::H => 0x04,
+        keys::G => 0x05, keys::Z => 0x06, keys::X => 0x07, keys::C => 0x08, keys::V => 0x09,
+        keys::INTL_BACKSLASH => 0x0a, keys::B => 0x0b, keys::Q => 0x0c, keys::W => 0x0d,
+        keys::E => 0x0e, keys::R => 0x0f, keys::Y => 0x10, keys::T => 0x11, keys::NUM_1 => 0x12,
+        keys::NUM_2 => 0x13, keys::NUM_3 => 0x14, keys::NUM_4 => 0x15, keys::NUM_6 => 0x16,
+        keys::NUM_5 => 0x17, keys::EQUAL => 0x18, keys::NUM_9 => 0x19, keys::NUM_7 => 0x1a,
+        keys::MINUS => 0x1b, keys::NUM_8 => 0x1c, keys::NUM_0 => 0x1d, keys::RIGHT_BRACE => 0x1e,
+        keys::O => 0x1f, keys::U => 0x20, keys::LEFT_BRACE => 0x21, keys::I => 0x22,
+        keys::P => 0x23, keys::ENTER => 0x24, keys::L => 0x25, keys::J => 0x26,
+        keys::APOSTROPHE => 0x27, keys::K => 0x28, keys::SEMICOLON => 0x29,
+        keys::BACKSLASH => 0x2a, keys::COMMA => 0x2b, keys::SLASH => 0x2c, keys::N => 0x2d,
+        keys::M => 0x2e, keys::DOT => 0x2f, keys::TAB => 0x30, keys::SPACE => 0x31,
+        keys::GRAVE => 0x32, keys::BACKSPACE => 0x33, keys::ESC => 0x35, keys::RIGHT_META => 0x36,
+        keys::LEFT_META => 0x37, keys::LEFT_SHIFT => 0x38, keys::CAPS_LOCK => 0x39,
+        keys::LEFT_ALT => 0x3a, keys::LEFT_CTRL => 0x3b, keys::RIGHT_SHIFT => 0x3c,
+        keys::RIGHT_ALT => 0x3d, keys::RIGHT_CTRL => 0x3e, keys::F17 => 0x40, keys::KP_DOT => 0x41,
+        keys::KP_ASTERISK => 0x43, keys::KP_PLUS => 0x45, keys::NUM_LOCK => 0x47,
+        keys::VOLUME_UP => 0x48, keys::VOLUME_DOWN => 0x49, keys::MUTE => 0x4a,
+        keys::KP_SLASH => 0x4b, keys::KP_ENTER => 0x4c, keys::KP_MINUS => 0x4e, keys::F18 => 0x4f,
+        keys::F19 => 0x50, keys::KP_EQUAL => 0x51, keys::KP_0 => 0x52, keys::KP_1 => 0x53,
+        keys::KP_2 => 0x54, keys::KP_3 => 0x55, keys::KP_4 => 0x56, keys::KP_5 => 0x57,
+        keys::KP_6 => 0x58, keys::KP_7 => 0x59, keys::F20 => 0x5a, keys::KP_8 => 0x5b,
+        keys::KP_9 => 0x5c, keys::INTL_YEN => 0x5d, keys::INTL_RO => 0x5e, keys::KP_COMMA => 0x5f,
+        keys::F5 => 0x60, keys::F6 => 0x61, keys::F7 => 0x62, keys::F3 => 0x63, keys::F8 => 0x64,
+        keys::F9 => 0x65, keys::F11 => 0x67, keys::F13 | keys::PRINT_SCREEN => 0x69,
+        keys::F16 => 0x6a, keys::F14 | keys::SCROLL_LOCK => 0x6b, keys::F10 => 0x6d,
+        keys::MENU => 0x6e, keys::F12 => 0x6f, keys::F15 | keys::PAUSE => 0x71,
+        keys::INSERT => 0x72, keys::HOME => 0x73, keys::PAGE_UP => 0x74, keys::DELETE => 0x75,
+        keys::F4 => 0x76, keys::END => 0x77, keys::F2 => 0x78, keys::PAGE_DOWN => 0x79,
+        keys::F1 => 0x7a, keys::LEFT => 0x7b, keys::RIGHT => 0x7c, keys::DOWN => 0x7d,
+        keys::UP => 0x7e,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_codes() {
+        assert_eq!(virtual_key(keys::A), Some(0));
+        assert_eq!(virtual_key(keys::LEFT_META), Some(0x37));
+        assert_eq!(virtual_key(0), None);
+        assert_eq!(modifier(keys::LEFT_META), CGEventFlags::MaskCommand);
+        assert!(modifier(keys::A).is_empty());
+    }
+
+    #[test]
+    fn double_clicks() {
+        let mut injector = Injector::new();
+        let mut click = |button| {
+            injector.count_click(button);
+            injector.clicks
+        };
+        assert_eq!([click(MouseButton::Left), click(MouseButton::Left)], [1, 2]);
+        assert_eq!(click(MouseButton::Right), 1);
+    }
+}
