@@ -574,8 +574,10 @@ impl Remote {
                     // bar is right above.
                     let picture =
                         ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
-                    // Not if a list of the bar is open on top of it.
-                    let free = picture.contains_pointer() && !self.is_switching_screen();
+                    // Not while a list of the bar is open: a click next to it is meant to close it.
+                    let free = picture.contains_pointer()
+                        && !self.is_switching_screen()
+                        && !egui::Popup::is_any_open(&ctx);
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);

@@ -306,9 +306,9 @@ enum End {
 
 /// Calls `on_start` once the first picture has arrived.
 fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce()) -> Result<End> {
-    let all = displays();
-    let index = screens.index(all.len());
-    let wanted = *all.get(index).context("no display is available")?;
+    let (index, wanted) = selected_display(screens).context("no display is available")?;
+    // Before the first picture, which would be dropped if its screen was not in the list yet.
+    report_screens(screens, wanted);
     let display = find_display(wanted)?;
     let (events_tx, events) = channel();
     let output = Output::new(index, screens.clone(), frames.clone(), events_tx);
@@ -369,8 +369,9 @@ fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce(
             Ok(StreamEvent::Stopped { by_user: true, .. }) => return Ok(End::StoppedByUser),
             Ok(StreamEvent::Stopped { reason, .. }) => bail!(reason),
             Err(RecvTimeoutError::Timeout) if frames.is_closed() => break Ok(End::NobodyWatching),
-            // Also when displays were connected or removed, and the position now means another one.
-            Err(RecvTimeoutError::Timeout) if screens.pick(&displays()) != Some(&wanted) => {
+            // Also when displays were connected or removed, which can change the position of this one or
+            // the display that the position means.
+            Err(RecvTimeoutError::Timeout) if selected_display(screens) != Some((index, wanted)) => {
                 break Ok(End::OtherScreen);
             }
             Err(RecvTimeoutError::Timeout) if on_start.is_some() && started.elapsed() > FIRST_FRAME => {
@@ -396,6 +397,13 @@ fn displays() -> Vec<CGDirectDisplayID> {
         (area.origin.x as i64, area.origin.y as i64)
     });
     ids
+}
+
+/// The selected display and its position in the list.
+fn selected_display(screens: &ScreensBackend) -> Option<(usize, CGDirectDisplayID)> {
+    let all = displays();
+    let index = screens.index(all.len());
+    Some((index, *all.get(index)?))
 }
 
 fn report_screens(screens: &ScreensBackend, shown: CGDirectDisplayID) {
