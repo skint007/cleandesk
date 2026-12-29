@@ -23,6 +23,8 @@ pub use db::{Db, Viewer};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const OFFER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a change from the command line can take to reach connected viewers.
+const RECHECK: Duration = Duration::from_secs(5);
 const MAX_NAME_CHARS: usize = 64;
 
 struct Server {
@@ -202,15 +204,22 @@ impl Server {
                 let msg = read_live::<ViewerToServer>(&mut reader, CONTROL_LIMIT).await?;
                 // Checked every time, so removing a viewer takes effect while it is connected.
                 let viewer = self.db.viewer(&token)?.context("viewer was removed")?;
-                self.viewer_message(msg, viewer, &tx).await?;
+                self.viewer_message(msg, viewer, &token, &tx).await?;
             }
         };
         let push_directory = async {
             let mut changed = self.changed.subscribe();
+            let mut sent = None;
             loop {
                 changed.borrow_and_update();
-                tx.send(ServerToViewer::Directory(self.directory()?)).await?;
-                changed.changed().await?;
+                let viewer = self.db.viewer(&token)?.context("viewer was removed")?;
+                let directory = self.directory(&viewer)?;
+                if sent.as_ref() != Some(&directory) {
+                    tx.send(ServerToViewer::Directory(directory.clone())).await?;
+                    sent = Some(directory);
+                }
+                // The command line changes the database without telling us.
+                let _ = tokio::time::timeout(RECHECK, changed.changed()).await;
             }
         };
         tokio::select! {
@@ -223,13 +232,14 @@ impl Server {
         &self,
         msg: ViewerToServer,
         viewer: Viewer,
+        token: &Secret,
         tx: &mpsc::Sender<ServerToViewer>,
     ) -> Result<()> {
         let change = match msg {
             ViewerToServer::Ping => return Ok(()),
             ViewerToServer::Connect { device } => {
                 // One at a time, so that a viewer cannot pile up requests.
-                let reply = match self.introduce(&device, viewer.name).await {
+                let reply = match self.introduce(&device, viewer, token).await {
                     Ok((address, ticket)) => ServerToViewer::ConnectReady { device, address, ticket },
                     Err(e) => ServerToViewer::ConnectFailed { device, reason: e.to_string() },
                 };
@@ -281,8 +291,14 @@ impl Server {
     }
 
     /// Gives the agent a fresh ticket and returns where the viewer should present it.
-    async fn introduce(&self, device: &str, viewer: String) -> Result<(String, Secret)> {
-        let access = self.db.device_access(device)?.context("this computer is no longer in the directory")?;
+    async fn introduce(&self, device: &str, viewer: Viewer, token: &Secret) -> Result<(String, Secret)> {
+        let access = match self.db.may_connect(&viewer, device)? {
+            true => self.db.device_access(device)?,
+            false => None,
+        };
+        // Does not say whether it exists.
+        let access = access.context("this computer is no longer in the directory")?;
+        let viewer = viewer.name;
         let (address, agent) = lock(&self.agents)
             .get(device)
             .map(|agent| (agent.address.clone(), agent.tx.clone()))
@@ -300,11 +316,14 @@ impl Server {
         })
         .await;
         delivered.ok().flatten().context("this computer is not responding")?;
+        // Can have been taken back while we waited.
+        let viewer = self.db.viewer(token)?.context("viewer was removed")?;
+        anyhow::ensure!(self.db.may_connect(&viewer, device)?, "this computer is no longer in the directory");
         Ok((address, ticket))
     }
 
-    fn directory(&self) -> Result<Vec<Device>> {
-        let mut devices = self.db.devices()?;
+    fn directory(&self, viewer: &Viewer) -> Result<Vec<Device>> {
+        let mut devices = self.db.devices_for(viewer)?;
         let agents = lock(&self.agents);
         for device in &mut devices {
             device.online = agents.contains_key(&device.id);
