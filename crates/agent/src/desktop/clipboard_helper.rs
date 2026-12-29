@@ -74,7 +74,8 @@ async fn serve(backend: &mut ClipboardBackend, waiting: &mut Option<String>) -> 
     });
     let watch = *backend.watch.borrow_and_update();
     tell(&mut to_helper, ToHelper::Watch(watch)).await?;
-    if let Some(text) = waiting.take() {
+    // Sharing may have been turned off since this text arrived.
+    if let Some(text) = waiting.take().filter(|_| watch) {
         tell(&mut to_helper, ToHelper::Set(text)).await?;
     }
     loop {
