@@ -6,14 +6,17 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::{AGENT_PORT, Secret};
+use tokio::fs::File;
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo,
     ServiceStartType, ServiceState, ServiceStatus, ServiceType,
@@ -26,12 +29,12 @@ use windows_sys::Win32::Security::Authorization::*;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 
-use crate::config;
 use crate::desktop::native::{check, wide};
+use crate::{config, lock};
 
 const NAME: &str = "CleanDeskAgent";
 const NO_SESSION: u32 = u32::MAX;
@@ -301,11 +304,55 @@ fn keep_running(stop: &Receiver<()>) -> Result<()> {
     }
 }
 
+fn open(handle: OwnedHandle) -> File {
+    File::from_std(handle.into())
+}
+
+/// The reading and the writing end.
+fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (reader, writer) = io::pipe()?;
+    Ok((reader.into(), writer.into()))
+}
+
+/// An open Windows handle.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub(crate) struct Token(Owned);
+
+/// The answer to who is signed in at this computer's screen.
+pub(crate) enum UserToken {
+    Token(Token),
+    Nobody,
+    /// Only SYSTEM may ask.
+    NotAllowed,
+}
+
+impl UserToken {
+    pub fn signed_in() -> Self {
+        let mut token = null_mut();
+        unsafe {
+            if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut token) != 0 {
+                return Self::Token(Token(Owned(token)));
+            }
+            if GetLastError() == ERROR_PRIVILEGE_NOT_HELD { Self::NotAllowed } else { Self::Nobody }
+        }
+    }
+}
+
 /// A process that ends when this is dropped, or if the service itself dies.
-struct Process {
+pub(crate) struct Process {
     handle: HANDLE,
     job: HANDLE,
 }
+
+// SAFETY: handles can be used from any thread.
+unsafe impl Send for Process {}
 
 impl Process {
     /// Starts a program as SYSTEM in another session.
@@ -313,32 +360,49 @@ impl Process {
         unsafe {
             let mut own = null_mut();
             check(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own))?;
+            let own = Owned(own);
             let mut token = null_mut();
-            let copied = check(DuplicateTokenEx(
-                own,
+            check(DuplicateTokenEx(
+                own.0,
                 TOKEN_ALL_ACCESS,
                 null(),
                 SecurityImpersonation,
                 TokenPrimary,
                 &mut token,
-            ));
-            CloseHandle(own);
-            copied?;
-
-            let result = Self::start_with(token, command, session);
-            CloseHandle(token);
-            result
-        }
-    }
-
-    unsafe fn start_with(token: HANDLE, command: &str, session: u32) -> io::Result<Self> {
-        unsafe {
+            ))?;
+            let token = Owned(token);
             check(SetTokenInformation(
-                token,
+                token.0,
                 TokenSessionId,
                 (&raw const session).cast(),
                 size_of::<u32>() as u32,
             ))?;
+            Self::start_with(token.0, command, None)
+        }
+    }
+
+    /// Starts a program as the signed-in user. Also returns its standard input and output.
+    pub fn start_as_user(token: &Token, command: &str) -> io::Result<(Self, File, File)> {
+        // While a pipe can be inherited, any other program started here would get it as well.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = lock(&ONE_AT_A_TIME);
+        let (their_input, our_output) = pipe()?;
+        let (our_input, their_output) = pipe()?;
+        // The program gets these two and nothing else: all other handles of ours are not inheritable.
+        for theirs in [&their_input, &their_output] {
+            check(unsafe {
+                SetHandleInformation(theirs.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+            })?;
+        }
+        let pipes = (their_input.as_raw_handle(), their_output.as_raw_handle());
+        let process = unsafe { Self::start_with(token.0.0, command, Some(pipes)) };
+        drop((their_input, their_output));
+        let process = process?;
+        Ok((process, open(our_output), open(our_input)))
+    }
+
+    unsafe fn start_with(token: HANDLE, command: &str, pipes: Option<(HANDLE, HANDLE)>) -> io::Result<Self> {
+        unsafe {
             let job = CreateJobObjectW(null(), null());
             if job.is_null() {
                 return Err(io::Error::last_os_error());
@@ -358,6 +422,10 @@ impl Process {
             let mut startup: STARTUPINFOW = std::mem::zeroed();
             startup.cb = size_of::<STARTUPINFOW>() as u32;
             startup.lpDesktop = desktop.as_mut_ptr();
+            if let Some((input, output)) = pipes {
+                startup.dwFlags = STARTF_USESTDHANDLES;
+                (startup.hStdInput, startup.hStdOutput) = (input, output);
+            }
             let mut info: PROCESS_INFORMATION = std::mem::zeroed();
             check(CreateProcessAsUserW(
                 token,
@@ -365,7 +433,7 @@ impl Process {
                 command.as_mut_ptr(),
                 null(),
                 null(),
-                FALSE,
+                pipes.is_some().into(),
                 CREATE_NO_WINDOW | CREATE_SUSPENDED,
                 null(),
                 null(),

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{connect, read_live, spawn_writer, tailnet_ip};
 use cleandesk_proto::{
-    Access, AgentToServer, CONTROL_LIMIT, Hello, Login, LoginReply, Secret, ServerToAgent, read_msg,
-    write_msg,
+    Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Hello, Login, LoginReply, Secret, ServerToAgent,
+    read_msg, write_msg,
 };
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -130,9 +130,9 @@ async fn serve_directory(agent: &Agent, config: &Config, address: &str) -> Resul
 async fn log_in(server: &str, login: Login) -> Result<(LoginReply, OwnedReadHalf, OwnedWriteHalf)> {
     let (mut reader, mut writer) = connect(server).await?.into_split();
     let exchange = async {
-        write_msg(&mut writer, &Hello::current()).await?;
+        write_msg(&mut writer, &Hello { version: DIRECTORY_VERSION }).await?;
         let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch() {
+        if let Some(reason) = hello.mismatch(DIRECTORY_VERSION) {
             bail!(reason);
         }
         write_msg(&mut writer, &login).await?;

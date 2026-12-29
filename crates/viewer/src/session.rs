@@ -6,7 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{connect, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CONTROL_LIMIT, Hello, InputEvent, Secret, VIDEO_LIMIT, ViewerToAgent, read_msg, write_msg,
+    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, SESSION_VERSION, Secret, VIDEO_LIMIT,
+    ViewerToAgent, read_msg, write_msg,
 };
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
@@ -35,23 +36,35 @@ struct Shared {
     /// The newest picture that has not been taken yet.
     picture: Option<Picture>,
     frames: u64,
+    share_clipboard: bool,
+    /// The newest text copied on the computer that has not been taken yet.
+    copied: Option<String>,
 }
 
 /// Disconnects when dropped.
 pub struct Session {
     shared: Arc<Mutex<Shared>>,
     input: mpsc::UnboundedSender<InputEvent>,
+    clipboard: mpsc::UnboundedSender<ViewerToAgent>,
     task: tokio::task::AbortHandle,
 }
 
 impl Session {
     pub fn open(address: String, ticket: Secret, wake: Wake) -> Self {
-        let shared = Arc::new(Mutex::new(Shared { phase: Phase::Connecting, picture: None, frames: 0 }));
+        let shared = Arc::new(Mutex::new(Shared {
+            phase: Phase::Connecting,
+            picture: None,
+            frames: 0,
+            share_clipboard: false,
+            copied: None,
+        }));
         let (input, input_rx) = mpsc::unbounded_channel();
+        let (clipboard, clipboard_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn({
             let shared = shared.clone();
             async move {
-                let reason = match run(&address, ticket, input_rx, &shared, &wake).await {
+                let channels = Channels { input: input_rx, clipboard: clipboard_rx };
+                let reason = match run(&address, ticket, channels, &shared, &wake).await {
                     Ok(reason) => reason,
                     Err(e) => format!("{e:#}"),
                 };
@@ -60,7 +73,7 @@ impl Session {
             }
         })
         .abort_handle();
-        Self { shared, input, task }
+        Self { shared, input, clipboard, task }
     }
 
     pub fn phase(&self) -> Phase {
@@ -79,6 +92,25 @@ impl Session {
     pub fn input(&self) -> &mpsc::UnboundedSender<InputEvent> {
         &self.input
     }
+
+    /// Whether to receive text that is copied on the computer.
+    pub fn share_clipboard(&self, share: bool) {
+        let mut shared = lock(&self.shared);
+        shared.share_clipboard = share;
+        shared.copied = None;
+        drop(shared);
+        let _ = self.clipboard.send(ViewerToAgent::ShareClipboard(share));
+    }
+
+    /// Puts text on the computer's clipboard.
+    pub fn send_clipboard(&self, text: String) {
+        let _ = self.clipboard.send(ViewerToAgent::Clipboard(text));
+    }
+
+    /// Text that was copied on the computer since the last call.
+    pub fn take_copied(&self) -> Option<String> {
+        lock(&self.shared).copied.take()
+    }
 }
 
 impl Drop for Session {
@@ -87,19 +119,25 @@ impl Drop for Session {
     }
 }
 
+/// The background task's ends of the channels in [`Session`].
+struct Channels {
+    input: mpsc::UnboundedReceiver<InputEvent>,
+    clipboard: mpsc::UnboundedReceiver<ViewerToAgent>,
+}
+
 /// Returns the reason the agent gave for ending the session.
 async fn run(
     address: &str,
     ticket: Secret,
-    mut input: mpsc::UnboundedReceiver<InputEvent>,
+    mut channels: Channels,
     shared: &Arc<Mutex<Shared>>,
     wake: &Wake,
 ) -> Result<String> {
     let (mut reader, mut writer) = connect(address).await?.into_split();
     let exchange = async {
-        write_msg(&mut writer, &Hello::current()).await?;
+        write_msg(&mut writer, &Hello { version: SESSION_VERSION }).await?;
         let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch() {
+        if let Some(reason) = hello.mismatch(SESSION_VERSION) {
             bail!(reason);
         }
         write_msg(&mut writer, &ViewerToAgent::Open { ticket }).await
@@ -129,6 +167,14 @@ async fn run(
                     video_tx.send(data).await.context("the video decoder stopped")?;
                     continue;
                 }
+                AgentToViewer::Clipboard(text) => {
+                    let mut shared = lock(shared);
+                    if shared.share_clipboard && text.len() <= CLIPBOARD_LIMIT {
+                        shared.copied = Some(text);
+                        wake();
+                    }
+                    continue;
+                }
                 AgentToViewer::AwaitingApproval => Phase::AwaitingApproval,
                 AgentToViewer::Started => Phase::Active,
                 AgentToViewer::Ended(reason) => return Ok(reason),
@@ -137,9 +183,16 @@ async fn run(
             wake();
         }
     };
-    let forward_input = async {
-        while let Some(event) = input.recv().await {
-            if tx.send(ViewerToAgent::Input(event)).await.is_err() {
+    let forward = async {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                // First, so that a paste right after this uses it.
+                Some(msg) = channels.clipboard.recv() => msg,
+                Some(event) = channels.input.recv() => ViewerToAgent::Input(event),
+                else => break,
+            };
+            if tx.send(msg).await.is_err() {
                 break;
             }
         }
@@ -148,7 +201,7 @@ async fn run(
     };
     tokio::select! {
         result = read_loop => result,
-        result = forward_input => result,
+        result = forward => result,
     }
 }
 

@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
         [x, y] => Some(InputEvent::PointerMove { x: fraction(x)?, y: fraction(y)? }),
         _ => bail!("give both X and Y, or neither"),
     };
-    let settings = Settings { server: server.clone(), token: Secret::from(token.clone()) };
+    let settings = Settings::new(server.clone(), Secret::from(token.clone()));
     let mut directory = Directory::connect(settings, Arc::new(|| {}));
     let mut asked = false;
     let session = loop {

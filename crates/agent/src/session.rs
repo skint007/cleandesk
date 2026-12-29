@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{Handshake, Handshakes, read_live, spawn_writer};
 use cleandesk_proto::{
-    Access, AgentToViewer, CONTROL_LIMIT, Hello, InputEvent, MouseButton, ViewerToAgent, keys, read_msg,
-    write_msg,
+    Access, AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, MouseButton, SESSION_LIMIT,
+    SESSION_VERSION, ViewerToAgent, keys, read_msg, write_msg,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -43,9 +43,9 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
     let ticket = tokio::time::timeout(Duration::from_secs(10), async {
-        write_msg(&mut writer, &Hello::current()).await?;
+        write_msg(&mut writer, &Hello { version: SESSION_VERSION }).await?;
         let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch() {
+        if let Some(reason) = hello.mismatch(SESSION_VERSION) {
             bail!(reason);
         }
         match read_msg(&mut reader, CONTROL_LIMIT).await? {
@@ -66,14 +66,14 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     spawn_writer(writer, queue, AgentToViewer::Ping);
     let (incoming_tx, mut incoming) = mpsc::channel(256);
     tokio::spawn(async move {
-        while let Ok(msg) = read_live::<ViewerToAgent>(&mut reader, CONTROL_LIMIT).await {
+        while let Ok(msg) = read_live::<ViewerToAgent>(&mut reader, SESSION_LIMIT).await {
             if incoming_tx.send(msg).await.is_err() {
                 break;
             }
         }
         // Keep reading for a moment after the session is over. Closing a socket that has unread data
         // resets the connection, and the viewer would miss the reason it ended.
-        let drain = async { while read_live::<ViewerToAgent>(&mut reader, CONTROL_LIMIT).await.is_ok() {} };
+        let drain = async { while read_live::<ViewerToAgent>(&mut reader, SESSION_LIMIT).await.is_ok() {} };
         let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
     });
 
@@ -111,7 +111,7 @@ async fn session(
             .await
             .context("nobody approved screen sharing at the computer")?
     };
-    let desktop = tokio::select! {
+    let mut desktop = tokio::select! {
         desktop = prepare => desktop?,
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
@@ -132,9 +132,23 @@ async fn session(
                     }
                 }
                 Some(ViewerToAgent::Ack) => flow.acknowledged(),
+                Some(ViewerToAgent::ShareClipboard(share)) => {
+                    desktop.clipboard.watch.send_replace(share);
+                }
+                Some(ViewerToAgent::Clipboard(text)) => {
+                    if text.len() <= CLIPBOARD_LIMIT && *desktop.clipboard.watch.borrow() {
+                        // Only the newest matters, so there is no point in waiting for a busy clipboard.
+                        let _ = desktop.clipboard.set.try_send(text);
+                    }
+                }
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. }) => {}
                 None => break Ok("the viewer left"),
             },
+            Some(text) = desktop.clipboard.copied.recv() => {
+                if *desktop.clipboard.watch.borrow() {
+                    let _ = tx.send(AgentToViewer::Clipboard(text)).await;
+                }
+            }
             // The encoder may be waiting for the viewer and not notice either of these.
             () = tx.closed() => break Ok("the viewer stopped receiving"),
             () = desktop.input.closed() => break Ok("screen sharing was stopped at the computer"),

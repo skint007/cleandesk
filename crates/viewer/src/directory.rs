@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{connect, read_live, server_address, spawn_writer};
 use cleandesk_proto::{
-    CONTROL_LIMIT, Hello, Login, LoginReply, ServerToViewer, VIDEO_LIMIT, ViewerToServer, read_msg, write_msg,
+    CONTROL_LIMIT, DIRECTORY_VERSION, Hello, Login, LoginReply, ServerToViewer, VIDEO_LIMIT, ViewerToServer,
+    read_msg, write_msg,
 };
 use tokio::sync::mpsc;
 
@@ -79,9 +80,9 @@ async fn run(
 ) -> Result<()> {
     let (mut reader, mut writer) = connect(&server_address(&settings.server)).await?.into_split();
     let exchange = async {
-        write_msg(&mut writer, &Hello::current()).await?;
+        write_msg(&mut writer, &Hello { version: DIRECTORY_VERSION }).await?;
         let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch() {
+        if let Some(reason) = hello.mismatch(DIRECTORY_VERSION) {
             bail!(Refused(reason));
         }
         write_msg(&mut writer, &Login::Viewer { token: settings.token.clone() }).await?;

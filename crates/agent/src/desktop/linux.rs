@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::Desktop;
+use super::{Clipboard, Desktop};
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The portal normally answers within a few milliseconds.
@@ -30,6 +30,8 @@ pub async fn open() -> Result<Desktop> {
     let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
     let guard = PortalSession(Arc::new(remote.create_session(Default::default()).await?));
     let session = guard.0.clone();
+
+    let portal_clipboard = clipboard::request(&session).await;
 
     let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
     remote
@@ -81,13 +83,21 @@ pub async fn open() -> Result<Desktop> {
         frames: frames.clone(),
     };
     let (input, input_rx) = mpsc::channel(256);
+    let (clipboard, backend) = Clipboard::new();
+    if granted.is_clipboard_enabled()
+        && let Some(portal) = portal_clipboard
+    {
+        tokio::spawn(clipboard::run(portal, guard.0.clone(), backend));
+    } else {
+        info!("the desktop does not share its clipboard");
+    }
     tokio::spawn(async move {
         run(&remote, &session, &target, input_rx).await;
         // Also ends capture, whichever side finished first.
         let _ = stop.send(());
         drop(guard);
     });
-    Ok(Desktop { frames, input })
+    Ok(Desktop { frames, input, clipboard })
 }
 
 /// Closes the session when dropped. That also removes the portal's dialog if the viewer gives up
@@ -220,6 +230,133 @@ async fn inject(
         InputEvent::ReleaseAll => {}
     }
     Ok(())
+}
+
+mod clipboard {
+    use ashpd::desktop::clipboard::{Clipboard as Portal, SelectionOwnerChanged, SetSelectionOptions};
+    use cleandesk_proto::{CLIPBOARD_LIMIT, SECRET_CLIPBOARD_TYPE};
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::unix::pipe;
+
+    use super::*;
+    use crate::desktop::ClipboardBackend;
+
+    /// In order of preference.
+    const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"];
+    /// The program on the other end may never answer.
+    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Has to happen before the session starts. `None` if the desktop does not offer it.
+    pub async fn request(session: &Session<RemoteDesktop>) -> Option<Portal> {
+        let portal = Portal::new().await.ok()?;
+        portal.request(session, Default::default()).await.ok()?;
+        Some(portal)
+    }
+
+    /// Runs until the session drops its side.
+    pub async fn run(portal: Portal, session: Arc<Session<RemoteDesktop>>, backend: ClipboardBackend) {
+        if let Err(e) = share(&portal, &session, backend).await {
+            warn!("sharing the clipboard stopped: {e:#}");
+        }
+    }
+
+    async fn share(
+        portal: &Portal,
+        session: &Session<RemoteDesktop>,
+        mut backend: ClipboardBackend,
+    ) -> Result<()> {
+        // The plain signal. The library's own stream makes a D-Bus call for each one before handing it
+        // over, so it could not tell us right away whether another has arrived.
+        let mut changes = portal.receive_signal("SelectionOwnerChanged").await?;
+        let mut requests = std::pin::pin!(portal.receive_selection_transfer::<RemoteDesktop>().await?);
+        // What both sides have, as far as we know.
+        let mut last = String::new();
+        loop {
+            tokio::select! {
+                text = backend.set.recv() => {
+                    let Some(text) = text else { return Ok(()) };
+                    last = text;
+                    let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
+                    if let Err(e) = portal.set_selection(session, types).await {
+                        warn!("could not set the clipboard: {e}");
+                    }
+                }
+                // Another program pastes what we set.
+                Some((_, _, serial)) = requests.next() => {
+                    let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &last));
+                    let done = matches!(write.await, Ok(Ok(())));
+                    // Fails if the program has given up, which is no reason to stop sharing.
+                    if let Err(e) = portal.selection_write_done(session, serial, done).await {
+                        info!("a program did not take the copied text: {e}");
+                    }
+                }
+                Some(signal) = changes.next() => {
+                    let mut change = parse(&signal)?;
+                    // Reading gives us whatever is there by then. If something else was copied in the
+                    // meantime, its change has arrived too, and only that says whether it is a secret.
+                    let text = loop {
+                        let text = if *backend.watch.borrow() {
+                            read_change(portal, session, &change).await
+                        } else {
+                            None
+                        };
+                        match changes.next().now_or_never() {
+                            Some(Some(newer)) => change = parse(&newer)?,
+                            _ => break text,
+                        }
+                    };
+                    if let Some(text) = text && text != last {
+                        last = text.clone();
+                        if backend.copied.send(text).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse(signal: &zbus::Message) -> Result<SelectionOwnerChanged> {
+        let (_session, change): (zbus::OwnedObjectPath, _) = signal.body().deserialize()?;
+        Ok(change)
+    }
+
+    async fn read_change(
+        portal: &Portal,
+        session: &Session<RemoteDesktop>,
+        change: &SelectionOwnerChanged,
+    ) -> Option<String> {
+        let types = change.mime_types();
+        if change.session_is_owner() == Some(true) || types.iter().any(|kind| kind == SECRET_CLIPBOARD_TYPE) {
+            return None;
+        }
+        let kind = TEXT_TYPES.iter().find(|kind| types.iter().any(|t| t == *kind))?;
+        match tokio::time::timeout(TRANSFER_TIMEOUT, read(portal, session, kind)).await {
+            Ok(Ok(text)) => return text,
+            Ok(Err(e)) => warn!("could not read the clipboard: {e:#}"),
+            Err(_) => warn!("could not read the clipboard: the program did not answer"),
+        }
+        None
+    }
+
+    async fn write(portal: &Portal, session: &Session<RemoteDesktop>, serial: u32, text: &str) -> Result<()> {
+        let fd: OwnedFd = portal.selection_write(session, serial).await?.into();
+        pipe::Sender::from_owned_fd(fd)?.write_all(text.as_bytes()).await?;
+        Ok(())
+    }
+
+    /// `None` if there is nothing to share.
+    async fn read(portal: &Portal, session: &Session<RemoteDesktop>, kind: &str) -> Result<Option<String>> {
+        let fd: OwnedFd = portal.selection_read(session, kind).await?.into();
+        let mut bytes = Vec::new();
+        let pipe = pipe::Receiver::from_owned_fd(fd)?;
+        pipe.take(CLIPBOARD_LIMIT as u64 + 1).read_to_end(&mut bytes).await?;
+        if bytes.is_empty() || bytes.len() > CLIPBOARD_LIMIT {
+            return Ok(None);
+        }
+        Ok(String::from_utf8(bytes).ok().map(|text| text.replace("\r\n", "\n")))
+    }
 }
 
 fn token_path() -> Option<PathBuf> {

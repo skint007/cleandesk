@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{Desktop, Frame};
+use super::{Clipboard, Desktop, Frame, clipboard_helper};
 use crate::video::frame_channel;
 
 const FRAME_TIME: Duration = Duration::from_millis(33);
@@ -47,7 +47,9 @@ pub async fn open() -> Result<Desktop> {
             }
         }
     })?;
-    Ok(Desktop { frames, input })
+    let (clipboard, backend) = Clipboard::new();
+    clipboard_helper::start(backend);
+    Ok(Desktop { frames, input, clipboard })
 }
 
 pub async fn ask(viewer: &str) -> Result<bool> {

@@ -8,9 +8,19 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub server: String,
     pub token: Secret,
+    #[serde(default = "yes")]
+    pub share_clipboard: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Settings {
+    pub fn new(server: String, token: Secret) -> Self {
+        Self { server, token, share_clipboard: true }
+    }
+
     pub fn default_path() -> Result<PathBuf> {
         Ok(dirs::config_dir().context("no configuration directory")?.join("cleandesk/viewer.json"))
     }

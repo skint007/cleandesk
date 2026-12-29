@@ -12,16 +12,11 @@ pub struct Hello {
 }
 
 impl Hello {
-    pub fn current() -> Self {
-        Self { version: crate::PROTOCOL_VERSION }
-    }
-
-    /// The reason to give the peer if its version is not ours.
-    pub fn mismatch(&self) -> Option<String> {
-        (self.version != crate::PROTOCOL_VERSION).then(|| {
+    /// The reason to give the peer if it speaks another version than ours.
+    pub fn mismatch(&self, ours: u16) -> Option<String> {
+        (self.version != ours).then(|| {
             format!(
-                "version mismatch: this side speaks protocol {}, the other side speaks {}",
-                crate::PROTOCOL_VERSION,
+                "version mismatch: this side speaks protocol {ours}, the other side speaks {}",
                 self.version
             )
         })
@@ -143,6 +138,10 @@ pub enum ViewerToAgent {
     /// One frame was decoded. The agent limits how many frames are unacknowledged, which keeps
     /// latency bounded on slow links.
     Ack,
+    /// Whether to send [`AgentToViewer::Clipboard`]. Off until the viewer asks for it.
+    ShareClipboard(bool),
+    /// Text that was copied at the viewer.
+    Clipboard(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -153,6 +152,8 @@ pub enum AgentToViewer {
     Started,
     /// One H.264 access unit. Its resolution is in the bitstream and can change at any time.
     Frame(Vec<u8>),
+    /// Text that was copied on the computer.
+    Clipboard(String),
     /// The session is over; the connection closes after this.
     Ended(String),
 }

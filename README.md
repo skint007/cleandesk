@@ -19,10 +19,12 @@ encryption, so the server and agent listen only on the Tailscale address unless 
 | Windows 11 | yes, including the login screen | not tested |
 | macOS 27 | yes, while someone is signed in | not tested |
 
-Not there yet: choosing between several monitors, clipboard, file transfer, sound, the Linux
+Not there yet: choosing between several monitors, copying anything but text, file transfer, sound, the Linux
 login screen, and catching shortcuts such as Alt+Tab before the local desktop does.
 
 ## Set up
+
+After an update, viewers and agents may refuse each other until both have it.
 
 Build with `cargo build --release`. The programs end up in `target/release`. Linux needs the PipeWire
 and Clang development packages. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
@@ -84,6 +86,15 @@ Then start `cleandesk-viewer` and enter the server and the access token.
 Admin viewers can switch between the two in the directory, and rename or remove computers. This means
 an admin can turn off approval for any computer. `cleandesk-server remove-viewer NAME` revokes access
 to the directory and to new connections; it does not cut off a session that is already open.
+
+## Clipboard
+
+While you are connected, text you copy on one computer can be pasted on the other. The viewer sends its
+own text when a session starts and when you come back to its window, which replaces what was copied on the
+remote computer. Turn this off with "Share clipboard" in the session's bar.
+
+Text that a password manager marked as secret is not shared. This does not work for a viewer on X11, where
+there is no such mark. Neither is anything over 1 MB.
 
 ## Development
 

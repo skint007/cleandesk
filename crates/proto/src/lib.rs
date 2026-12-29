@@ -13,10 +13,19 @@ mod wire;
 pub use files::write_private;
 pub use messages::*;
 pub use secret::Secret;
-pub use wire::{CONTROL_LIMIT, VIDEO_LIMIT, read_msg, write_msg};
+pub use wire::{CONTROL_LIMIT, SESSION_LIMIT, VIDEO_LIMIT, read_msg, write_msg};
 
-/// Bump on any change to the message types. Peers with different versions refuse each other.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version of the messages to and from the server. Bump it when they change; peers with different
+/// versions refuse each other.
+pub const DIRECTORY_VERSION: u16 = 1;
+/// The same for the messages between viewer and agent. Separate, so that a new feature in sessions
+/// does not need a new server.
+pub const SESSION_VERSION: u16 = 2;
+
+/// Longest text that is shared, in bytes.
+pub const CLIPBOARD_LIMIT: usize = 1024 * 1024;
+/// KDE's mark for passwords, which other password managers on Linux use too.
+pub const SECRET_CLIPBOARD_TYPE: &str = "x-kde-passwordManagerHint";
 
 pub const SERVER_PORT: u16 = 7420;
 pub const AGENT_PORT: u16 = 7421;

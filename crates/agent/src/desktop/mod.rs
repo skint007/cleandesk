@@ -2,11 +2,15 @@
 //!
 //! To support a platform, add a module with `open`, `ask` and `announce`, and select it as `native`.
 
+#[cfg(windows)]
+pub mod clipboard_helper;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "unsupported.rs")]
 pub mod native;
+#[cfg(any(windows, target_os = "macos"))]
+mod polled_clipboard;
 mod test_pattern;
 
 use std::any::Any;
@@ -23,6 +27,31 @@ pub type Frames = watch::Receiver<Option<Arc<Frame>>>;
 pub struct Desktop {
     pub frames: Frames,
     pub input: mpsc::Sender<InputEvent>,
+    pub clipboard: Clipboard,
+}
+
+/// The computer's clipboard. Works until dropped, and does nothing if the platform refused access.
+pub struct Clipboard {
+    /// Whether to report what is copied. The clipboard is not read while this is off.
+    pub watch: watch::Sender<bool>,
+    pub copied: mpsc::Receiver<String>,
+    pub set: mpsc::Sender<String>,
+}
+
+/// The platform's side of [`Clipboard`].
+pub(crate) struct ClipboardBackend {
+    pub watch: watch::Receiver<bool>,
+    pub copied: mpsc::Sender<String>,
+    pub set: mpsc::Receiver<String>,
+}
+
+impl Clipboard {
+    pub(crate) fn new() -> (Self, ClipboardBackend) {
+        let (watch, watched) = watch::channel(false);
+        let (copied_tx, copied) = mpsc::channel(1);
+        let (set, set_rx) = mpsc::channel(4);
+        (Self { watch, copied, set }, ClipboardBackend { watch: watched, copied: copied_tx, set: set_rx })
+    }
 }
 
 /// A picture with even dimensions and 4 bytes per pixel, rows packed without padding.
