@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cleandesk_agent::{Config, desktop::Backend};
+use cleandesk_agent::Config;
+use cleandesk_agent::desktop::{Backend, Caller};
 use cleandesk_proto::{AGENT_PORT, Access, Secret, net};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -156,7 +157,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Authorize => {
-            Backend::Native.open().await?;
+            Backend::Native.open(&Caller::new("", "CleanDesk")).await?;
             println!("Screen sharing is approved.");
         }
         Command::Run { bind, port, test_pattern, .. } => {

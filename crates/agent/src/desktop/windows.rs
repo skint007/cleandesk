@@ -22,17 +22,22 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::windows_notice::{self, Shown};
-use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, clipboard_helper};
+use super::windows_overlay::Overlay;
+use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, clipboard_helper, marks};
 use crate::video::frame_channel;
 
 const FRAME_TIME: Duration = Duration::from_millis(33);
 
-pub async fn open() -> Result<Desktop> {
+pub async fn open(caller: &Caller) -> Result<Desktop> {
     windows_notice::dpi_aware();
 
     let (frame_tx, frames) = frame_channel();
     let (screens, backend) = Screens::new(primary_screen());
     let screen_for_input = backend.clone();
+    let marks = marks::start(caller.who().to_owned(), {
+        let screens = backend.clone();
+        move || Ok(Overlay::new(move || screens.pick(&screen_areas()).copied()))
+    });
     std::thread::Builder::new().name("capture".into()).spawn(move || capture(&frame_tx, &backend))?;
     let (input, mut events) = mpsc::channel(256);
     std::thread::Builder::new().name("input".into()).spawn(move || {
@@ -46,7 +51,7 @@ pub async fn open() -> Result<Desktop> {
     })?;
     let (clipboard, backend) = Clipboard::new();
     clipboard_helper::start(backend);
-    Ok(Desktop { frames, input, clipboard, screens })
+    Ok(Desktop { frames, input, clipboard, screens, marks })
 }
 
 pub async fn ask(caller: &Caller) -> Result<bool> {

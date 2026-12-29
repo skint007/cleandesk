@@ -4,14 +4,17 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ab_glyph = "0.2.33"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cleandesk-files.workspace = true
 cleandesk-proto.workspace = true
+epaint_default_fonts = "0.38.1"
 gethostname = "1.1.0"
 openh264 = "0.9.10"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tiny-skia = "0.11.4"
 tokio = { version = "1.55.1", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
@@ -23,6 +26,9 @@ dirs = "7.0.0"
 ashpd = { version = "0.14.3", features = ["clipboard", "remote_desktop", "screencast"] }
 futures-util = "0.3.34"
 pipewire = "0.10.1"
+rustix = { version = "1.1.7", features = ["event", "fs"] }
+wayland-client = "0.31.15"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 zbus = "6.9.0"
 
 [target."cfg(windows)".dependencies]

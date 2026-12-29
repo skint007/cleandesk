@@ -7,6 +7,9 @@ use eframe::egui::{
     vec2,
 };
 
+use cleandesk_proto::{Mark, MarkColor, Shape};
+
+use crate::drawing::{Pen, Tool};
 use crate::icons::{self, Icon};
 use crate::session::Screens;
 
@@ -28,9 +31,32 @@ const DIMMED: Color32 = Color32::from_rgb(139, 146, 156);
 const HOVERED: Color32 = Color32::from_rgb(52, 57, 66);
 const ON: Color32 = Color32::from_rgb(39, 67, 100);
 const VIEWING: Color32 = Color32::from_rgb(29, 98, 184);
+const POINTING: Color32 = Color32::from_rgb(122, 79, 192);
 const CONTROLLING: Color32 = Color32::from_rgb(184, 95, 23);
 const PAUSED: Color32 = Color32::from_rgb(242, 184, 75);
 const LEAVING: Color32 = Color32::from_rgb(168, 50, 45);
+
+/// What the user's mouse and keyboard do to the other computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Nothing.
+    Viewing,
+    /// The mouse shows and draws things on top of its screen.
+    Pointing,
+    Controlling,
+}
+
+impl Mode {
+    const ALL: [Self; 3] = [Self::Viewing, Self::Pointing, Self::Controlling];
+
+    fn color(self) -> Color32 {
+        match self {
+            Self::Viewing => VIEWING,
+            Self::Pointing => POINTING,
+            Self::Controlling => CONTROLLING,
+        }
+    }
+}
 
 /// Decides when the bar is there.
 #[derive(Default)]
@@ -115,7 +141,7 @@ pub(crate) struct Status<'a> {
     pub fps: u64,
     /// There is a picture. Before that, all one can do is leave.
     pub active: bool,
-    pub view_only: bool,
+    pub mode: Mode,
     pub fullscreen: bool,
     pub screens: &'a Screens,
     pub show_files: bool,
@@ -127,9 +153,10 @@ pub(crate) enum Action {
     Leave,
     ToggleFullScreen,
     ToggleFiles,
-    /// Whether to only view from now on.
-    ViewOnly(bool),
+    SetMode(Mode),
     SelectScreen(usize),
+    /// Undo or clear.
+    Mark(Mark),
 }
 
 pub(crate) struct Bar {
@@ -163,6 +190,7 @@ impl Bar {
         picture: Rect,
         status: &Status,
         options: &mut Options,
+        pen: &mut Pen,
     ) -> Option<Action> {
         let introduction = self.introduced.saturating_duration_since(Instant::now());
         if !introduction.is_zero() {
@@ -181,7 +209,7 @@ impl Bar {
         self.middle = within(ctx.content_rect(), self.middle, self.size.x);
         let around = Surroundings {
             pointer,
-            dragging: ctx.input(|i| i.pointer.any_down()),
+            dragging: ctx.input(|i| i.pointer.any_down()) || pen.is_drawing(),
             bar: place(self.middle),
             in_window: !status.fullscreen,
             keep: !status.active || options.pinned || !introduction.is_zero() || Popup::is_any_open(ctx),
@@ -191,50 +219,121 @@ impl Bar {
         }
         let shown = ctx.animate_bool_with_time(egui::Id::unique("bar"), self.visibility.open, 0.15);
         if status.active && shown < 1.0 {
-            paint_line(ctx, picture, status.view_only);
+            paint_line(ctx, picture, status.mode.color());
         }
         if shown == 0.0 {
             return None;
         }
         let top = pos2(self.middle, picture.top() - (1.0 - shown) * (self.size.y + 8.0));
-        let area = egui::Area::new(egui::Id::unique("session bar"))
-            .order(egui::Order::Foreground)
-            .pivot(Align2::CENTER_TOP)
-            .fixed_pos(top)
-            .constrain(false)
-            .fade_in(false)
-            .show(ctx, |ui| {
-                // On top of the other computer's screen it looks the same in light and dark mode.
-                *ui.visuals_mut() = egui::Visuals::dark();
-                egui::Frame::new()
-                    .fill(BACKGROUND)
-                    .stroke(Stroke::new(1.0, OUTLINE))
-                    .corner_radius(10.0)
-                    .inner_margin(4.0)
-                    // Part of the bar, so that a click right at the edge does not go to the other computer.
-                    .outer_margin(Margin { top: 4, ..Margin::ZERO })
-                    .shadow(ui.visuals().popup_shadow)
-                    .show(ui, |ui| ui.horizontal(|ui| contents(ui, status, options)).inner)
-                    .inner
-            });
+        let area = floating(ctx, "session bar", top, |ui| contents(ui, status, options));
         self.size = area.response.rect.size();
-        area.inner
+        let mut action = area.inner;
+        if status.active && status.mode == Mode::Pointing {
+            let below = top + vec2(0.0, self.size.y);
+            let tools = floating(ctx, "session tools", below, |ui| tools(ui, pen));
+            action = action.or(tools.inner);
+            let size = tools.response.rect.size();
+            self.size = vec2(self.size.x.max(size.x), self.size.y + size.y);
+        }
+        action
     }
 }
 
+/// A row of buttons in front of everything, below `top` and centered on it.
+fn floating<R>(
+    ctx: &egui::Context,
+    id: &str,
+    top: Pos2,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Area::new(egui::Id::unique(id))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(top)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            // On top of the other computer's screen it looks the same in light and dark mode.
+            *ui.visuals_mut() = egui::Visuals::dark();
+            egui::Frame::new()
+                .fill(BACKGROUND)
+                .stroke(Stroke::new(1.0, OUTLINE))
+                .corner_radius(10.0)
+                .inner_margin(4.0)
+                // Part of the row, so that a click right at the edge does not go to the other computer.
+                .outer_margin(Margin { top: 4, ..Margin::ZERO })
+                .shadow(ui.visuals().popup_shadow)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        contents(ui)
+                    })
+                    .inner
+                })
+                .inner
+        })
+}
+
+/// What to point and draw with.
+fn tools(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
+    for (tool, icon, tip) in [
+        (Tool::Ping, icons::HERE, "Point. Click to say \"here\"."),
+        (Tool::Draw(Shape::Pen), icons::PEN, "Draw freely"),
+        (Tool::Draw(Shape::Line), icons::LINE, "Line"),
+        (Tool::Draw(Shape::Arrow), icons::ARROW, "Arrow"),
+        (Tool::Draw(Shape::Box), icons::BOX, "Box"),
+        (Tool::Draw(Shape::Circle), icons::CIRCLE, "Circle"),
+    ] {
+        let look = if pen.tool == tool { Look::Chosen } else { Look::Plain };
+        if button(ui, icon, look, tip).clicked() {
+            pen.tool = tool;
+        }
+    }
+    separator(ui);
+    for color in MarkColor::ALL {
+        if color_button(ui, color, pen.color == color).clicked() {
+            pen.color = color;
+        }
+    }
+    separator(ui);
+    let (look, tip) = if pen.fades {
+        (Look::On, "Drawings fade after 4 seconds")
+    } else {
+        (Look::Off, "Drawings stay until you clear them")
+    };
+    if button(ui, icons::FADE, look, tip).clicked() {
+        pen.fades = !pen.fades;
+    }
+    let undo = button(ui, icons::UNDO, Look::Plain, "Undo the last one").clicked();
+    let clear = button(ui, icons::CLEAR, Look::Plain, "Clear everything").clicked();
+    undo.then_some(Mark::Undo).or(clear.then_some(Mark::Clear)).map(Action::Mark)
+}
+
+fn color_button(ui: &mut Ui, color: MarkColor, chosen: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, HEIGHT), Sense::click());
+    let [r, g, b] = color.rgb();
+    ui.painter().circle_filled(rect.center(), 8.0, Color32::from_rgb(r, g, b));
+    if chosen || response.hovered() {
+        let ring = if chosen { Color32::WHITE } else { DIMMED };
+        ui.painter().circle_stroke(rect.center(), 11.0, Stroke::new(2.0, ring));
+    }
+    let name = format!("{color:?}");
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, &name));
+    response.on_hover_text(&name)
+}
+
 /// Says what the mode is while the bar is hidden.
-fn paint_line(ctx: &egui::Context, picture: Rect, view_only: bool) {
+fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32) {
     let width = (picture.width() * 0.19).clamp(100.0, 220.0);
     let line = Rect::from_min_size(picture.center_top() - vec2(width / 2.0, 0.0), vec2(width, 4.0));
     let corners = CornerRadius { sw: 4, se: 4, ..CornerRadius::ZERO };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("mode line")));
     painter.rect_filled(line.expand(1.0), corners, Color32::from_black_alpha(90));
-    painter.rect_filled(line, corners, if view_only { VIEWING } else { CONTROLLING });
+    painter.rect_filled(line, corners, color);
 }
 
 fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action> {
     let mut action = None;
-    ui.spacing_mut().item_spacing.x = 2.0;
     ui.add_space(8.0);
     ui.scope(|ui| {
         ui.set_max_width(170.0);
@@ -246,8 +345,8 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Actio
     });
     ui.add_space(8.0);
     if status.active {
-        if let Some(view_only) = mode_switch(ui, status.view_only) {
-            action = Some(Action::ViewOnly(view_only));
+        if let Some(mode) = mode_switch(ui, status.mode) {
+            action = Some(Action::SetMode(mode));
         }
         separator(ui);
         if status.screens.all.len() > 1
@@ -258,7 +357,7 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Actio
         if files_button(ui, status).clicked() {
             action = Some(Action::ToggleFiles);
         }
-        toggles(ui, status.view_only, options);
+        toggles(ui, status.mode == Mode::Controlling, options);
         separator(ui);
     }
     let tip = if options.pinned { "The bar stays open" } else { "Keep the bar open" };
@@ -281,11 +380,11 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Actio
 }
 
 /// Clipboard and shortcuts. They only work while controlling, but can be changed before that.
-fn toggles(ui: &mut Ui, view_only: bool, options: &mut Options) {
-    let later = if view_only { " once you take control" } else { "" };
-    let look = |on| match (on, view_only) {
-        (true, false) => Look::On,
-        (true, true) => Look::Dimmed,
+fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
+    let later = if controlling { "" } else { " once you take control" };
+    let look = |on| match (on, controlling) {
+        (true, true) => Look::On,
+        (true, false) => Look::Dimmed,
         (false, _) => Look::Off,
     };
     let tip = if options.share_clipboard {
@@ -299,7 +398,7 @@ fn toggles(ui: &mut Ui, view_only: bool, options: &mut Options) {
     if !options.can_send_shortcuts {
         return;
     }
-    let paused = options.send_shortcuts && options.shortcuts_released && !view_only;
+    let paused = options.send_shortcuts && options.shortcuts_released && controlling;
     let tip = if paused {
         "Shortcuts: paused. Tap Right Ctrl to send them again.".to_owned()
     } else if options.send_shortcuts {
@@ -354,33 +453,39 @@ fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {
     chosen
 }
 
-/// Returns whether to only view, if the user has changed that.
-fn mode_switch(ui: &mut Ui, view_only: bool) -> Option<bool> {
-    let mut chosen = None;
-    egui::Frame::new().fill(Color32::from_rgb(16, 18, 21)).corner_radius(8.0).inner_margin(2.0).show(
-        ui,
-        |ui| {
-            let viewing = "Your mouse and keyboard do nothing on the other computer";
-            if mode(ui, icons::EYE, "Viewing", view_only, VIEWING, "Only view", viewing) {
-                chosen = Some(true);
-            }
-            let controlling = "Your mouse and keyboard work on the other computer";
-            if mode(ui, icons::POINTER, "Controlling", !view_only, CONTROLLING, "Take control", controlling) {
-                chosen = Some(false);
-            }
-        },
-    );
-    chosen
+/// Returns the mode that the user has chosen, if it is another one.
+fn mode_switch(ui: &mut Ui, current: Mode) -> Option<Mode> {
+    let frame = egui::Frame::new().fill(Color32::from_rgb(16, 18, 21)).corner_radius(8.0).inner_margin(2.0);
+    frame
+        .show(ui, |ui| Mode::ALL.into_iter().filter(|mode| mode_button(ui, *mode, *mode == current)).last())
+        .inner
 }
 
-/// One side of the switch, which has a label only while it is on. Returns whether it was turned on.
-fn mode(ui: &mut Ui, icon: Icon, name: &str, on: bool, color: Color32, tip: &str, tip_on: &str) -> bool {
+/// One part of the switch, which has a label only while it is on. Returns whether it was turned on.
+fn mode_button(ui: &mut Ui, mode: Mode, on: bool) -> bool {
+    let (icon, name, tip, tip_on) = match mode {
+        Mode::Viewing => {
+            (icons::EYE, "Viewing", "Only view", "Your mouse and keyboard do nothing on the other computer")
+        }
+        Mode::Pointing => (
+            icons::HERE,
+            "Pointing",
+            "Point and draw",
+            "The other person sees your pointer and what you draw. Nothing gets clicked.",
+        ),
+        Mode::Controlling => (
+            icons::POINTER,
+            "Controlling",
+            "Take control",
+            "Your mouse and keyboard work on the other computer",
+        ),
+    };
     let font = egui::FontId::proportional(14.0);
     let label = on.then(|| ui.painter().layout_no_wrap(name.to_owned(), font, Color32::WHITE));
     let width = ICON + 16.0 + label.as_ref().map_or(0.0, |label| label.size().x + 9.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT - 4.0), Sense::click());
     let fill = match (on, response.hovered()) {
-        (true, _) => color,
+        (true, _) => mode.color(),
         (false, true) => HOVERED,
         (false, false) => Color32::TRANSPARENT,
     };
@@ -402,6 +507,8 @@ fn mode(ui: &mut Ui, icon: Icon, name: &str, on: bool, color: Color32, tip: &str
 enum Look {
     Plain,
     On,
+    /// The one of several that is used.
+    Chosen,
     /// Crossed out.
     Off,
     Dimmed,
@@ -415,11 +522,13 @@ fn button(ui: &mut Ui, icon: Icon, look: Look, tip: &str) -> Response {
         Look::Leave if response.hovered() => LEAVING,
         _ if response.hovered() => HOVERED,
         Look::On => ON,
+        Look::Chosen => POINTING,
         _ => BACKGROUND,
     };
     let color = match look {
         Look::Off | Look::Dimmed => DIMMED,
         Look::On => Color32::from_rgb(207, 227, 255),
+        Look::Chosen => Color32::WHITE,
         Look::Plain | Look::Leave => TEXT,
     };
     ui.painter().rect_filled(rect, 7.0, fill);

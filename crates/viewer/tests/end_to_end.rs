@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use cleandesk_agent::desktop::Backend;
 use cleandesk_proto::{
-    Access, CLIPBOARD_LIMIT, Device, InputEvent, Secret, ServerToViewer, ViewerToServer, keys,
+    Access, CLIPBOARD_LIMIT, Device, InputEvent, Mark, MarkColor, Secret, ServerToViewer, Shape,
+    ViewerToServer, keys,
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event};
@@ -336,4 +337,28 @@ async fn copying_files() {
         files.view().error.is_some_and(|error| error.contains("session is over"))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drawing_on_the_screen() {
+    let world = world(Access::Unattended, false).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, "Anna".into(), wake());
+    // The color in the middle of the picture, where nothing else moves by.
+    let is_blue = || {
+        session.take_picture().map(|picture| {
+            let pixel = &picture.rgba[(600 * 1280 + 480) * 4..][..3];
+            pixel[2] > 180 && pixel[1] > 100
+        })
+    };
+    let position = |x: u32, y: u32| ((x * 65535 / 1279) as u16, (y * 65535 / 719) as u16);
+    until("a picture", || is_blue() == Some(false)).await;
+    let (color, at) = (MarkColor::Blue, position(400, 600));
+    session.mark(Mark::Start { shape: Shape::Line, color, fades: false, at });
+    session.mark(Mark::Extend(vec![position(560, 600)]));
+    until("the line", || is_blue() == Some(true)).await;
+    session.mark(Mark::Clear);
+    until("no line", || is_blue() == Some(false)).await;
 }

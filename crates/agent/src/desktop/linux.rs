@@ -17,6 +17,8 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+use super::linux_overlay::Overlay;
+use super::marks;
 use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
@@ -26,7 +28,7 @@ const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A session does not wait longer than this for its notification to show.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn open() -> Result<Desktop> {
+pub async fn open(caller: &Caller) -> Result<Desktop> {
     let remote = RemoteDesktop::new().await.context("the desktop has no RemoteDesktop portal")?;
     let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
     let guard = PortalSession(Arc::new(remote.create_session(Default::default()).await?));
@@ -83,6 +85,11 @@ pub async fn open() -> Result<Desktop> {
     let (screens, screens_backend) = Screens::new(main);
     screens_backend.report(targets.iter().map(Target::screen).collect());
     let (frame_tx, frames) = frame_channel();
+    let marks = marks::start(caller.who().to_owned(), {
+        let screens = screens_backend.clone();
+        let all: Vec<_> = targets.iter().map(|target| target.position).collect();
+        move || Overlay::open(move || screens.pick(&all).copied())
+    });
     let capture =
         Capture { screencast, session: session.clone(), frames: frame_tx, screens: screens_backend };
     let shown = capture.start(&targets).await?;
@@ -99,7 +106,7 @@ pub async fn open() -> Result<Desktop> {
         run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });
-    Ok(Desktop { frames, input, clipboard, screens })
+    Ok(Desktop { frames, input, clipboard, screens, marks })
 }
 
 /// Closes the session when dropped. That also removes the portal's dialog if the viewer gives up

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{connect, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, SESSION_VERSION, Screen, Secret,
+    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, Mark, SESSION_VERSION, Screen, Secret,
     VIDEO_LIMIT, ViewerToAgent, read_msg, write_msg,
 };
 use openh264::decoder::Decoder;
@@ -136,6 +136,11 @@ impl Session {
     /// Shows another one of [`Self::screens`].
     pub fn select_screen(&self, screen: usize) {
         let _ = self.messages.send(ViewerToAgent::SelectScreen(screen as u32));
+    }
+
+    /// Shows something on top of the computer's screen.
+    pub fn mark(&self, mark: Mark) {
+        let _ = self.messages.send(ViewerToAgent::Mark(mark));
     }
 
     /// Where the pointer is on the shown screen, as in [`InputEvent::PointerMove`]. `None` if it is not

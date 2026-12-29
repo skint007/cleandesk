@@ -94,9 +94,14 @@ Every session starts with only viewing: you see the screen, but nothing you do r
 you do not get in the way of someone who is using it. Click the arrow in the session's bar to take control,
 and the eye to only watch again. While viewing, you also see the other computer's pointer.
 
+Between the two is pointing: the other person sees your pointer with your name on it and keeps their own mouse.
+A click makes a ripple there, to say "here", and with the other tools you can draw on their screen. Drawings
+fade after 4 seconds unless you turn that off, and are gone when you leave this mode. Clicks go through them.
+On Linux this needs a desktop with the layer shell protocol, such as KDE. It does not show on a lock screen.
+
 The bar hides after a moment. Rest the pointer in the middle of the top edge to get it back, or keep it
-open with the pin. The line that stays there is blue while viewing and orange while controlling. Hover over
-an icon to see what it does.
+open with the pin. The line that stays there is blue while viewing, purple while pointing and
+orange while controlling. Hover over an icon to see what it does.
 
 If the computer has more than one screen, the bar has a list to choose from.
 

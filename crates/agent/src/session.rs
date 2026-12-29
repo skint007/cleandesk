@@ -117,7 +117,7 @@ async fn session(
                 bail!("the request was declined or nobody answered");
             }
         }
-        tokio::time::timeout(OPEN_TIMEOUT, agent.backend.open())
+        tokio::time::timeout(OPEN_TIMEOUT, agent.backend.open(caller))
             .await
             .context("nobody approved screen sharing at the computer")?
     };
@@ -163,6 +163,8 @@ async fn session(
                     desktop.screens.selected.send_replace(screen as usize);
                     desktop.screens.all.mark_changed();
                 }
+                // Does not fail before the desktop is gone, which is noticed below.
+                Some(ViewerToAgent::Mark(mark)) => _ = desktop.marks.send(mark),
                 Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                 None => break Ok("the viewer left"),
             },

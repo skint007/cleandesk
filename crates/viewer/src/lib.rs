@@ -4,6 +4,7 @@ pub mod app;
 mod bar;
 mod clipboard;
 pub mod directory;
+mod drawing;
 pub mod files;
 mod files_panel;
 mod icons;

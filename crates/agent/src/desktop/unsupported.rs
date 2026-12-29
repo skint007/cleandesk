@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 
 use super::{Caller, Desktop};
 
-pub async fn open() -> Result<Desktop> {
+pub async fn open(_caller: &Caller) -> Result<Desktop> {
     bail!("controlling this operating system is not supported yet")
 }
 

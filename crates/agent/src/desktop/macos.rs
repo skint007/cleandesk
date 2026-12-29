@@ -31,7 +31,8 @@ use objc2_screen_capture_kit::*;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, polled_clipboard};
+use super::macos_overlay::Overlay;
+use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, marks, polled_clipboard};
 use crate::video::frame_channel;
 
 const FPS: i32 = 30;
@@ -43,7 +44,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
 /// macOS sends the first picture right away, even if nothing on the screen moves.
 const FIRST_FRAME: Duration = Duration::from_secs(5);
 
-pub async fn open() -> Result<Desktop> {
+pub async fn open(caller: &Caller) -> Result<Desktop> {
     if !CGPreflightScreenCaptureAccess() {
         // A running program does not notice being allowed. Let launchd start a new one.
         std::thread::spawn(|| {
@@ -69,6 +70,10 @@ pub async fn open() -> Result<Desktop> {
     let main = CGMainDisplayID();
     screens.selected.send_replace(displays().iter().position(|display| *display == main).unwrap_or(0));
     let screen_for_input = backend.clone();
+    let marks = marks::start(caller.who().to_owned(), {
+        let screens = backend.clone();
+        move || Ok(Overlay::new(move || screens.pick(&displays()).map(|display| CGDisplayBounds(*display))))
+    });
     std::thread::Builder::new().name("capture".into()).spawn(move || {
         let _awake = awake;
         let _capturing = capturing;
@@ -94,7 +99,7 @@ pub async fn open() -> Result<Desktop> {
     })?;
     let (clipboard, backend) = Clipboard::new();
     polled_clipboard::start(backend);
-    Ok(Desktop { frames, input, clipboard, screens })
+    Ok(Desktop { frames, input, clipboard, screens, marks })
 }
 
 /// Makes macOS show its permission dialogs, if it has not asked before.

@@ -10,9 +10,10 @@ use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
-use crate::bar::{Action, Bar, Options, Status};
+use crate::bar::{Action, Bar, Mode, Options, Status};
 use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
+use crate::drawing::{Pen, Tool};
 use crate::files::Files;
 use crate::files_panel;
 use crate::keyboard::{Grab, Target};
@@ -70,10 +71,11 @@ struct Remote {
     name: String,
     session: Session,
     texture: Option<TextureHandle>,
-    /// Watching without touching anything. Every session starts like this, so that connecting does not
-    /// interrupt someone who is using the computer.
-    view_only: bool,
-    /// When the user last clicked or pressed a key while only viewing.
+    /// Every session starts with viewing, so that connecting does not interrupt someone who is using the
+    /// computer.
+    mode: Mode,
+    pen: Pen,
+    /// When the user last tried to do something that needs control.
     refused: Option<Instant>,
     /// The screen that the user just chose, and when. Until it is visible, clicks do not count: they
     /// would be meant for the old picture, but land on the new screen.
@@ -454,7 +456,7 @@ impl eframe::App for App {
             if self.grab.take_refused() {
                 remote.refused = Some(Instant::now());
             }
-            let controlling = phase == Phase::Active && !remote.view_only;
+            let controlling = phase == Phase::Active && remote.mode == Mode::Controlling;
             // Dialog keys must keep working until there is something to see.
             self.grab.set(match phase {
                 Phase::Active if controlling => Target::Remote(remote.session.input().clone()),
@@ -506,7 +508,8 @@ impl Remote {
             name,
             session,
             texture: None,
-            view_only: true,
+            mode: Mode::Viewing,
+            pen: Pen::default(),
             refused: None,
             awaited_screen: None,
             last_pointer: None,
@@ -564,15 +567,21 @@ impl Remote {
                         |pos| usable && rect.contains(pos) && ctx.layer_id_at(pos) == Some(picture.layer_id);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-                    if self.view_only
+                    if self.mode != Mode::Controlling
                         && let Some(pointer) = self.session.pointer()
                     {
                         paint_pointer(ui, rect, pointer);
                     }
-                    if self.view_only {
-                        self.explain_view_only(ui, rect, &free);
-                    } else {
+                    if self.mode == Mode::Controlling {
                         self.send_pointer(ui, rect, &free);
+                    } else {
+                        // The first movement after taking control always counts, and buttons were let go.
+                        self.last_pointer = None;
+                        self.held_buttons.clear();
+                        if self.mode == Mode::Pointing {
+                            self.point(ui, rect, &free);
+                        }
+                        self.explain_mode(ui, rect, &free);
                     }
                 }
                 _ => {
@@ -602,13 +611,13 @@ impl Remote {
             name: &self.name,
             fps: self.fps.value,
             active,
-            view_only: self.view_only,
+            mode: self.mode,
             fullscreen: self.fullscreen,
             screens: &screens,
             show_files: self.show_files,
             copying: self.files.as_ref().and_then(Files::copying),
         };
-        match self.bar.show(ctx, place, &status, options) {
+        match self.bar.show(ctx, place, &status, options, &mut self.pen) {
             None => {}
             Some(Action::Leave) => return true,
             Some(Action::ToggleFullScreen) => {
@@ -618,10 +627,14 @@ impl Remote {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
             Some(Action::ToggleFiles) => self.toggle_files(),
-            Some(Action::ViewOnly(view_only)) => {
-                self.view_only = view_only;
+            Some(Action::SetMode(mode)) => {
+                if self.mode == Mode::Pointing {
+                    self.pen.put_away(&mut |mark| self.session.mark(mark));
+                }
+                self.mode = mode;
                 self.refused = None;
             }
+            Some(Action::Mark(mark)) => self.session.mark(mark),
             Some(Action::SelectScreen(screen)) => {
                 self.session.select_screen(screen);
                 self.awaited_screen = Some((screen, Instant::now()));
@@ -669,13 +682,38 @@ impl Remote {
         }
     }
 
-    /// Tells a user who clicks on the picture or types why nothing happens.
-    fn explain_view_only(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
-        // The first movement after taking control always counts, and buttons were let go.
-        self.last_pointer = None;
-        self.held_buttons.clear();
+    /// Shows on the other computer what the user points at and draws. `free` is the same as in
+    /// [`Self::send_pointer`].
+    fn point(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
+        let session = &self.session;
+        let send = &mut |mark| session.mark(mark);
+        // Taken out first, because `free` needs access to the same state.
+        let (events, pointer) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        for event in &events {
+            match event {
+                egui::Event::PointerMoved(pos) => self.pen.move_to(normalize(*pos, rect)),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    if !pressed {
+                        self.pen.release(send);
+                    } else if free(*pos) {
+                        self.pen.press(normalize(*pos, rect), send);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let on_picture = pointer.filter(|pos| free(*pos));
+        let shown = if self.pen.is_drawing() { pointer } else { on_picture };
+        self.pen.update(shown.map(|pos| normalize(pos, rect)), send);
+        if on_picture.is_some() && self.pen.tool != Tool::Ping {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+    }
+
+    /// Tells a user who types, or clicks while viewing, why nothing happens.
+    fn explain_mode(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
         let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
-        if pressed.is_some_and(free) {
+        if self.mode == Mode::Viewing && pressed.is_some_and(free) {
             self.refused = Some(Instant::now());
         }
         let Some(left) = self.refused.and_then(|at| HINT_TIME.checked_sub(at.elapsed())) else {
@@ -683,10 +721,14 @@ impl Remote {
         };
         ui.ctx().request_repaint_after(left);
         self.bar.introduce(left);
-        let text = "You are only viewing. Click the arrow in the bar above to take control.";
+        let doing = if self.mode == Mode::Pointing { "pointing" } else { "viewing" };
+        let text = format!("You are only {doing}. Click the arrow in the bar above to take control.");
         let font = egui::FontId::proportional(16.0);
-        let text = ui.painter().layout(text.to_owned(), font, Color32::WHITE, rect.width() - 48.0);
-        let area = Rect::from_center_size(rect.center_top() + vec2(0.0, 84.0), text.size());
+        let text = ui.painter().layout(text, font, Color32::WHITE, rect.width() - 48.0);
+        let area = Rect::from_center_size(
+            rect.center_top() + vec2(0.0, if self.mode == Mode::Pointing { 130.0 } else { 84.0 }),
+            text.size(),
+        );
         ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
         ui.painter().galley(area.min, text, Color32::WHITE);
     }

@@ -26,6 +26,33 @@ pub(crate) const EYE: Icon = &[
 ];
 pub(crate) const POINTER: Icon =
     &[Closed(&[(5.0, 3.5), (18.5, 11.5), (12.5, 13.1), (9.5, 18.7)]), Line(&[(13.0, 13.5), (17.5, 19.0)])];
+pub(crate) const HERE: Icon =
+    &[Circle((12.0, 12.0), 2.2), Circle((12.0, 12.0), 6.0), Circle((12.0, 12.0), 9.8)];
+pub(crate) const PEN: Icon = &[
+    Closed(&[(4.0, 20.0), (5.2, 15.4), (17.0, 3.6), (20.4, 7.0), (8.6, 18.8)]),
+    Line(&[(14.4, 6.2), (17.8, 9.6)]),
+];
+pub(crate) const LINE: Icon = &[Line(&[(5.0, 19.0), (19.0, 5.0)])];
+pub(crate) const ARROW: Icon =
+    &[Line(&[(5.0, 19.0), (19.0, 5.0)]), Line(&[(10.0, 5.0), (19.0, 5.0), (19.0, 14.0)])];
+pub(crate) const BOX: Icon = &[Box(4.0, 6.0, 16.0, 12.0, 1.0)];
+pub(crate) const CIRCLE: Icon = &[Circle((12.0, 12.0), 8.0)];
+pub(crate) const FADE: Icon = &[
+    Circle((12.0, 13.2), 7.5),
+    Line(&[(12.0, 9.2), (12.0, 13.2), (14.6, 15.2)]),
+    Line(&[(9.5, 2.6), (14.5, 2.6)]),
+];
+pub(crate) const UNDO: Icon = &[
+    Line(&[(8.0, 5.0), (4.0, 9.0), (8.0, 13.0)]),
+    Line(&[(4.0, 9.0), (14.0, 9.0)]),
+    Curve([(14.0, 9.0), (21.5, 9.0), (21.5, 20.0), (14.0, 20.0)]),
+    Line(&[(14.0, 20.0), (11.0, 20.0)]),
+];
+pub(crate) const CLEAR: Icon = &[
+    Line(&[(5.0, 7.0), (19.0, 7.0)]),
+    Line(&[(9.5, 7.0), (9.5, 4.5), (14.5, 4.5), (14.5, 7.0)]),
+    Line(&[(7.0, 7.0), (8.0, 20.0), (16.0, 20.0), (17.0, 7.0)]),
+];
 pub(crate) const SCREEN: Icon = &[
     Box(3.0, 4.5, 18.0, 12.0, 1.6),
     Line(&[(9.0, 20.0), (15.0, 20.0)]),
@@ -113,7 +140,27 @@ mod tests {
 
     #[test]
     fn icons_stay_on_their_grid() {
-        for icon in [EYE, POINTER, SCREEN, FOLDER, CLIPBOARD, KEYBOARD, PIN, FULL_SCREEN, WINDOW, LEAVE] {
+        for icon in [
+            EYE,
+            POINTER,
+            SCREEN,
+            FOLDER,
+            CLIPBOARD,
+            KEYBOARD,
+            PIN,
+            FULL_SCREEN,
+            WINDOW,
+            LEAVE,
+            HERE,
+            PEN,
+            LINE,
+            ARROW,
+            BOX,
+            CIRCLE,
+            FADE,
+            UNDO,
+            CLEAR,
+        ] {
             for part in icon {
                 let points = match part {
                     Line(points) | Closed(points) => points.to_vec(),

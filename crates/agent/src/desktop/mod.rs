@@ -4,6 +4,11 @@
 
 #[cfg(windows)]
 pub mod clipboard_helper;
+#[cfg(target_os = "linux")]
+mod linux_overlay;
+#[cfg(target_os = "macos")]
+mod macos_overlay;
+mod marks;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
@@ -14,12 +19,14 @@ mod polled_clipboard;
 mod test_pattern;
 #[cfg(windows)]
 mod windows_notice;
+#[cfg(windows)]
+mod windows_overlay;
 
 use std::any::Any;
 use std::sync::Arc;
 
 use anyhow::Result;
-use cleandesk_proto::{InputEvent, Screen};
+use cleandesk_proto::{InputEvent, Mark, Screen};
 use tokio::sync::{mpsc, watch};
 
 /// Holds the newest frame. Closes when capture ends.
@@ -42,7 +49,7 @@ impl Caller {
         Self { name: (!name.is_empty()).then_some(name), viewer: viewer.to_owned() }
     }
 
-    fn who(&self) -> &str {
+    pub fn who(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.viewer)
     }
 
@@ -66,6 +73,8 @@ pub struct Desktop {
     pub input: mpsc::Sender<InputEvent>,
     pub clipboard: Clipboard,
     pub screens: Screens,
+    /// Shows something on top of the selected screen.
+    pub marks: std::sync::mpsc::Sender<Mark>,
 }
 
 /// The computer's screens, one of which is captured and gets the pointer.
@@ -225,10 +234,10 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub async fn open(&self) -> Result<Desktop> {
+    pub async fn open(&self, caller: &Caller) -> Result<Desktop> {
         match self {
-            Self::Native => native::open().await,
-            Self::TestPattern { input, .. } => Ok(test_pattern::open(input.clone())),
+            Self::Native => native::open(caller).await,
+            Self::TestPattern { input, .. } => Ok(test_pattern::open(input.clone(), caller)),
         }
     }
 

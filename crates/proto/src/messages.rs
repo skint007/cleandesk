@@ -148,6 +148,8 @@ pub enum ViewerToAgent {
     /// Show another screen: a position in the last [`AgentToViewer::Screens`]. Pointer positions refer
     /// to this screen from then on.
     SelectScreen(u32),
+    /// Show something on top of the chosen screen.
+    Mark(Mark),
     /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
     /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
     Files {
@@ -191,6 +193,72 @@ pub enum AgentToViewer {
 pub struct Screen {
     pub width: u32,
     pub height: u32,
+}
+
+/// A position on the shown screen, on the same scale as [`InputEvent::PointerMove`].
+pub type Point = (u16, u16);
+
+/// What a viewer shows on top of the other computer's screen, without touching anything there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mark {
+    /// The viewer's own pointer, with their name. `None` takes it away.
+    Pointer {
+        at: Option<Point>,
+        color: MarkColor,
+    },
+    /// A ripple that says "here".
+    Ping {
+        at: Point,
+        color: MarkColor,
+    },
+    /// Starts a drawing.
+    Start {
+        shape: Shape,
+        color: MarkColor,
+        /// Whether it goes away by itself some time after [`Self::Finish`].
+        fades: bool,
+        at: Point,
+    },
+    /// Continues the drawing: more points of a [`Shape::Pen`], while of other shapes the last point is the
+    /// one opposite the start.
+    Extend(Vec<Point>),
+    Finish,
+    /// Removes the newest drawing.
+    Undo,
+    /// Removes all drawings.
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    Pen,
+    Line,
+    /// Points at its end.
+    Arrow,
+    Box,
+    Circle,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarkColor {
+    #[default]
+    Red,
+    Yellow,
+    Green,
+    Blue,
+}
+
+impl MarkColor {
+    pub const ALL: [Self; 4] = [Self::Red, Self::Yellow, Self::Green, Self::Blue];
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Red => [255, 90, 79],
+            Self::Yellow => [255, 201, 60],
+            Self::Green => [61, 220, 132],
+            Self::Blue => [77, 163, 255],
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
