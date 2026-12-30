@@ -4,12 +4,13 @@
 mod db;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cleandesk_proto::net::{self, Halves, read_live, spawn_writer};
+use cleandesk_proto::net::{self, Halves, Limit, Place, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Secret,
     ServerToAgent, ServerToViewer, ViewerToServer, write_msg,
@@ -25,6 +26,9 @@ const OFFER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a change from the command line can take to reach connected viewers.
 const RECHECK: Duration = Duration::from_secs(5);
 const MAX_NAME_CHARS: usize = 64;
+/// Connections that one viewer can have at the same time. One for each computer that they use would do.
+const MAX_CONNECTIONS: usize = 16;
+const CHOICE_INTERVAL: Duration = Duration::from_millis(200);
 
 struct Server {
     db: Db,
@@ -34,6 +38,8 @@ struct Server {
     next_id: AtomicU64,
     /// Ticks whenever the directory changes.
     changed: watch::Sender<()>,
+    /// Of each viewer, by name.
+    connections: Limit<String>,
 }
 
 struct OnlineAgent {
@@ -51,21 +57,22 @@ pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
         offers: Mutex::default(),
         next_id: AtomicU64::new(1),
         changed: watch::Sender::new(()),
+        connections: Limit::new(MAX_CONNECTIONS),
     });
-    let handle = move |login, halves| {
+    let handle = move |login, halves, place| {
         let server = server.clone();
-        async move { server.handle(login, halves).await }
+        async move { server.handle(login, halves, place).await }
     };
     match net::listen(listener, DIRECTORY_VERSION, handle).await {}
 }
 
 impl Server {
-    async fn handle(&self, login: Login, (reader, mut writer): Halves) -> Result<()> {
+    async fn handle(&self, login: Login, (reader, mut writer): Halves, place: Place<IpAddr>) -> Result<()> {
         match login {
             Login::Enroll { code, name, os, access } => {
                 let reply = match clean_name(&name) {
                     None => LoginReply::Refused("the computer needs a name".into()),
-                    Some(name) => match self.db.enroll(&code, &name, &os, access)? {
+                    Some(name) => match self.db.enroll(&code, &name, &clean_os(&os), access)? {
                         Some((id, key)) => {
                             info!(name, id, "computer enrolled");
                             self.changed.send_replace(());
@@ -77,10 +84,11 @@ impl Server {
                 write_msg(&mut writer, &reply).await
             }
             Login::Agent { id, key, os, address, locked } => {
-                if !self.db.login_device(&id, &key, &os, locked)? {
+                if !self.db.login_device(&id, &key, &clean_os(&os), locked)? {
                     let reason = "this computer is not in the directory; enrol it again".into();
                     return write_msg(&mut writer, &LoginReply::Refused(reason)).await;
                 }
+                drop(place);
                 write_msg(&mut writer, &LoginReply::Agent).await?;
                 self.run_agent(id, address, reader, writer).await
             }
@@ -90,6 +98,12 @@ impl Server {
                     write_msg(&mut writer, &LoginReply::Refused(reason)).await
                 }
                 Some(viewer) => {
+                    // Not an answer that says no, because the viewer would not try again.
+                    let _connection = self
+                        .connections
+                        .admit(viewer.name.clone())
+                        .with_context(|| format!("{} has too many connections", viewer.name))?;
+                    drop(place);
                     let reply = LoginReply::Viewer { name: viewer.name.clone(), admin: viewer.admin };
                     write_msg(&mut writer, &reply).await?;
                     info!(viewer = viewer.name, "viewer connected");
@@ -123,12 +137,16 @@ impl Server {
                     AgentToServer::Ping => {}
                     AgentToServer::SetAccess(access) => {
                         info!(id, ?access, "chosen at the computer");
-                        self.db.choose_access(&id, access)?;
+                        let changed = self.db.choose_access(&id, access)?;
                         // The computer waits for this. An admin can have changed it again already, which it
                         // hears of right after.
                         let _ = confirm.try_send(ServerToAgent::Access(access));
                         self.tell_access(&id)?;
-                        self.changed.send_replace(());
+                        if changed {
+                            self.changed.send_replace(());
+                            // Nobody chooses faster than this, and each change is written to the disk.
+                            tokio::time::sleep(CHOICE_INTERVAL).await;
+                        }
                     }
                     AgentToServer::OfferReady { offer } => {
                         let mut offers = lock(&self.offers);
@@ -312,6 +330,11 @@ impl Drop for PendingOffer<'_> {
     fn drop(&mut self) {
         lock(&self.server.offers).remove(&self.offer);
     }
+}
+
+/// A computer's own words, which everybody sees.
+fn clean_os(os: &str) -> String {
+    clean_name(os).unwrap_or_else(|| "Unknown".into())
 }
 
 fn clean_name(name: &str) -> Option<String> {

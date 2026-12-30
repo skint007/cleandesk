@@ -7,9 +7,9 @@ use cleandesk_agent::desktop::Backend;
 use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_proto::net;
 use cleandesk_proto::{
-    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, InputEvent, Login,
-    LoginReply, Mark, MarkColor, Secret, ServerToAgent, ServerToViewer, Shape, ViewerToServer, keys,
-    read_msg, write_msg,
+    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, FileRequest,
+    InputEvent, Login, LoginReply, Mark, MarkColor, SESSION_VERSION, Secret, ServerToAgent, ServerToViewer,
+    Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys, read_msg, write_msg,
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event};
@@ -177,6 +177,43 @@ async fn tickets_and_sessions_are_exclusive() {
     let (address, fresh) = ticket(&mut directory, &device).await;
     let second = Session::open(address, fresh, String::new(), wake());
     assert!(ended(&second).await.contains("guest is already connected"));
+}
+
+/// The number of connections that stay open out of many.
+async fn stay_open<T>(connections: Vec<anyhow::Result<(T, net::Halves)>>) -> usize {
+    let mut open = 0;
+    for mut connection in connections.into_iter().flatten() {
+        let next = read_msg::<ServerToViewer>(&mut connection.1.0, VIDEO_LIMIT);
+        // They get the directory right away.
+        open += usize::from(matches!(tokio::time::timeout(Duration::from_secs(2), next).await, Ok(Ok(_))));
+    }
+    open
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_can_use_up_all_connections() {
+    let world = world(Access::Unattended, false).await;
+    // One viewer with many connections. Others are not affected.
+    let login = Login::Viewer { token: world.guest.clone() };
+    let mut connections = Vec::new();
+    for _ in 0..40 {
+        connections.push(net::ask::<_, LoginReply>(&world.server, DIRECTORY_VERSION, &login).await);
+    }
+    let mut directory = viewer(&world, &world.admin);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let open = stay_open(connections).await;
+    assert!((1..=16).contains(&open), "{open}");
+
+    // Requests for files without the key of a session.
+    let (address, _) = ticket(&mut directory, &device).await;
+    let mut waiting = Vec::new();
+    for _ in 0..30 {
+        let request = FileRequest::List { folder: None };
+        let first = ViewerToAgent::Files { key: Secret::generate(), request };
+        waiting.push(net::open_another(&address, SESSION_VERSION, &first).await);
+    }
+    let let_in = waiting.iter().filter(|connection| connection.is_ok()).count();
+    assert!(let_in <= 8, "{let_in}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -228,13 +228,14 @@ impl Db {
     }
 
     /// For someone at the computer.
-    pub fn choose_access(&self, id: &str, access: Access) -> Result<()> {
+    pub fn choose_access(&self, id: &str, access: Access) -> Result<bool> {
         let unattended = access == Access::Unattended;
-        self.conn().execute(
-            "UPDATE devices SET unattended = ?2, locked = NOT ?2 WHERE id = ?1",
+        let changed = self.conn().execute(
+            "UPDATE devices SET unattended = ?2, locked = NOT ?2
+             WHERE id = ?1 AND (unattended != ?2 OR locked != NOT ?2)",
             params![id, unattended],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn rename_device(&self, id: &str, name: &str) -> Result<()> {
@@ -321,7 +322,8 @@ mod tests {
         // An admin can change it either way at first.
         assert!(db.set_access(&id, Access::Ask).unwrap());
         assert!(db.set_access(&id, Access::Unattended).unwrap());
-        db.choose_access(&id, Access::Ask).unwrap();
+        assert!(db.choose_access(&id, Access::Ask).unwrap());
+        assert!(!db.choose_access(&id, Access::Ask).unwrap());
         assert!(!db.set_access(&id, Access::Unattended).unwrap());
         assert_eq!(now(), (Access::Ask, true));
         // Given back.

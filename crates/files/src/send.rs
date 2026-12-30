@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use cleandesk_proto::{FileMsg, write_msg};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWrite};
 
-use crate::{CHUNK, Progress};
+use crate::{CHUNK, MAX_DEPTH, Progress};
 
 /// Sends files and folders with everything in them. What cannot be read is left out and mentioned in the
 /// note at the end, unless there is nothing else.
@@ -105,7 +105,7 @@ impl Plan {
     fn new(items: &[PathBuf], waiting: Weak<()>) -> Result<Self> {
         let mut plan = Self { steps: Vec::new(), total: 0, skipped: Skipped::default(), waiting };
         for item in items {
-            if let Err(e) = plan.add(item, true) {
+            if let Err(e) = plan.add(item, 0) {
                 plan.skipped.add(item, &e);
             }
             if plan.waiting.strong_count() == 0 {
@@ -118,7 +118,12 @@ impl Plan {
         Ok(plan)
     }
 
-    fn add(&mut self, path: &Path, chosen: bool) -> Result<()> {
+    /// `depth` is 0 for what was chosen, and goes up with every folder around it.
+    fn add(&mut self, path: &Path, depth: usize) -> Result<()> {
+        let chosen = depth == 0;
+        if depth > MAX_DEPTH {
+            bail!("it is inside too many folders");
+        }
         let details = std::fs::metadata(path)?;
         if details.is_file() {
             // Now rather than later, so that a single file that cannot be read is an error.
@@ -132,14 +137,24 @@ impl Plan {
             if !chosen && std::fs::symlink_metadata(path)?.is_symlink() {
                 bail!("it is a link to a folder");
             }
-            let entries = std::fs::read_dir(path)?;
-            self.steps.push(Step::Enter(name_of(path)));
-            for entry in entries.flatten() {
+            // All of them first, so that the folder is closed before we look into those inside it. Programs can only
+            // have a few hundred open.
+            let mut inside = Vec::new();
+            for entry in std::fs::read_dir(path)? {
                 if self.waiting.strong_count() == 0 {
                     break;
                 }
-                let path = entry.path();
-                if let Err(e) = self.add(&path, false) {
+                match entry {
+                    Ok(entry) => inside.push(entry.path()),
+                    Err(e) => self.skipped.add(path, &anyhow!("could not read all of it: {e}")),
+                }
+            }
+            self.steps.push(Step::Enter(name_of(path)));
+            for path in inside {
+                if self.waiting.strong_count() == 0 {
+                    break;
+                }
+                if let Err(e) = self.add(&path, depth + 1) {
                     self.skipped.add(&path, &e);
                 }
             }

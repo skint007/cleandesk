@@ -246,7 +246,11 @@ async fn enroll(
     }
     let mut config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
     // What someone here has chosen stays.
-    config.ask_first = Config::load(path).is_ok_and(|before| before.ask_first);
+    config.ask_first = match Config::load(path) {
+        Ok(before) => before.ask_first,
+        // It is there but damaged, so nobody knows. Being asked too often does no harm.
+        Err(_) => path.exists(),
+    };
     config.save(path)?;
     println!("Added to the directory.");
     Ok(())

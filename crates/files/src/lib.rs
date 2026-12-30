@@ -14,12 +14,16 @@ use anyhow::Result;
 use cleandesk_proto::{FileMsg, FileRequest, read_msg, write_msg};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub use list::list;
+pub use list::{MAX_ENTRIES, list};
 pub use receive::{Received, receive};
 pub use send::send;
 
 /// How much of a file goes into one message.
 const CHUNK: usize = 256 * 1024;
+/// Longest name of a file or folder that is accepted from the other side, in bytes. Windows allows up to 765.
+pub const MAX_NAME: usize = 1024;
+/// How deep folders can be inside each other. Each one needs some of the stack while its contents are looked at.
+const MAX_DEPTH: usize = 200;
 /// Largest message while sending files.
 const TRANSFER_LIMIT: usize = CHUNK + 64 * 1024;
 

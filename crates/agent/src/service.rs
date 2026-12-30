@@ -6,12 +6,13 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -28,7 +29,10 @@ use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::*;
 use windows_sys::Win32::Security::*;
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, READ_CONTROL,
+};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -102,14 +106,31 @@ pub fn install() -> Result<()> {
 pub fn uninstall() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("run this as an administrator")?;
-    remove(&manager)?;
-    firewall(&["delete", "rule", &format!("name={NAME}")]).ok();
+    if remove(&manager)? {
+        println!("The CleanDesk agent has been removed.");
+    } else {
+        println!("The CleanDesk agent was not installed as a service.");
+    }
+    if let Err(e) = firewall(&["delete", "rule", &format!("name={NAME}")]) {
+        // Also if there is none. Nothing listens there any more in any case.
+        println!("There may still be a firewall rule called {NAME}: {e:#}");
+    }
     Ok(())
 }
 
-fn remove(manager: &ServiceManager) -> Result<()> {
+/// Returns whether there was one.
+fn remove(manager: &ServiceManager) -> Result<bool> {
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
-    let Ok(service) = manager.open_service(NAME, access) else { return Ok(()) };
+    let service = match manager.open_service(NAME, access) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+        {
+            return Ok(false);
+        }
+        // Most likely access is denied. The service is still there then.
+        Err(e) => return Err(e).context("could not open the service; run this as an administrator"),
+    };
     if service.query_status()?.current_state != ServiceState::Stopped {
         service.stop()?;
         for _ in 0..50 {
@@ -120,7 +141,7 @@ fn remove(manager: &ServiceManager) -> Result<()> {
         }
     }
     service.delete()?;
-    Ok(())
+    Ok(true)
 }
 
 /// Full access for SYSTEM and Administrators, also for everything inside, and nothing for others.
@@ -170,9 +191,18 @@ fn create_private(dir: &Path) -> io::Result<()> {
 /// Whether this is a real directory that belongs to administrators and that only they and SYSTEM can
 /// use.
 fn is_private(dir: &Path) -> bool {
+    // Opened once for both questions. By its path, someone could put another one there in between. One that
+    // belongs to administrators cannot be replaced by others afterwards.
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir);
+    let Ok(opened) = opened else { return false };
     // Links and junctions do not count as directories here.
-    let real = std::fs::symlink_metadata(dir).is_ok_and(|data| data.is_dir());
-    real && access_description(dir).is_some_and(|text| describes_private(&text))
+    let real = opened
+        .metadata()
+        .is_ok_and(|data| data.is_dir() && data.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+    real && access_description(&opened).is_some_and(|text| describes_private(&text))
 }
 
 /// `P` means that nothing is inherited. Windows does not keep the entries in any particular order.
@@ -185,13 +215,12 @@ fn describes_private(description: &str) -> bool {
 }
 
 /// Owner and permissions, in Windows' text format.
-fn access_description(path: &Path) -> Option<String> {
-    let path = wide(&path.to_string_lossy());
+fn access_description(opened: &impl AsRawHandle) -> Option<String> {
     let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     unsafe {
         let mut descriptor = null_mut();
-        let error = GetNamedSecurityInfoW(
-            path.as_ptr(),
+        let error = GetSecurityInfo(
+            opened.as_raw_handle(),
             SE_FILE_OBJECT,
             parts,
             null_mut(),
@@ -257,34 +286,47 @@ fn service_main(_args: Vec<OsString>) {
     }
 }
 
+/// Tells [`supervise`] to stop.
+static STOP: OnceLock<Sender<()>> = OnceLock::new();
+
 fn supervise() -> Result<()> {
     let (stop_tx, stop) = channel();
-    let status = service_control_handler::register(NAME, move |event| match event {
+    let _ = STOP.set(stop_tx);
+    // Must not own anything. The library frees it after the first of these events, but Windows can send another
+    // one until we have stopped.
+    let status = service_control_handler::register(NAME, |event| match event {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            let _ = stop_tx.send(());
+            if let Some(stop) = STOP.get() {
+                let _ = stop.send(());
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
-    let report = |state, accepted| {
+    let report = |state, accepted, wait| {
         status.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
             controls_accepted: accepted,
             exit_code: ServiceExitCode::Win32(0),
             checkpoint: 0,
-            wait_hint: Duration::default(),
+            wait_hint: wait,
             process_id: None,
         })
     };
-    report(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN)?;
-    let result = keep_running(&stop);
-    report(ServiceState::Stopped, ServiceControlAccept::empty())?;
+    let accepted = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN;
+    report(ServiceState::Running, accepted, Duration::ZERO)?;
+    let result = keep_running(&stop, || {
+        // Ending the agent can take a moment.
+        report(ServiceState::StopPending, ServiceControlAccept::empty(), Duration::from_secs(10))
+    });
+    report(ServiceState::Stopped, ServiceControlAccept::empty(), Duration::ZERO)?;
     result
 }
 
-fn keep_running(stop: &Receiver<()>) -> Result<()> {
+/// Calls `stopping` before it ends the agent.
+fn keep_running(stop: &Receiver<()>, stopping: impl FnOnce() -> windows_service::Result<()>) -> Result<()> {
     let program = std::env::current_exe()?;
     let log = config::data_dir()?.join("agent.log");
     let command = format!("\"{}\" run --log-file \"{}\"", program.display(), log.display());
@@ -312,7 +354,10 @@ fn keep_running(stop: &Receiver<()>) -> Result<()> {
         // Also the delay before trying again after a failure.
         match stop.recv_timeout(Duration::from_secs(1)) {
             Err(RecvTimeoutError::Timeout) => {}
-            _ => return Ok(()),
+            _ => {
+                stopping()?;
+                return Ok(());
+            }
         }
     }
 }
@@ -518,10 +563,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cleandesk-{}", Secret::generate().expose()));
         assert!(!is_private(&dir));
         std::fs::create_dir(&dir).unwrap();
-        assert!(!is_private(&dir), "{:?}", access_description(&dir));
+        assert!(!is_private(&dir));
         std::fs::remove_dir(&dir).unwrap();
         create_private(&dir).unwrap();
-        assert!(is_private(&dir), "{:?}", access_description(&dir));
+        assert!(is_private(&dir));
         assert!(create_private(&dir).is_err());
         std::fs::remove_dir(&dir).unwrap();
     }

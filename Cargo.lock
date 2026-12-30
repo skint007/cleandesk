@@ -861,6 +861,7 @@ dependencies = [
  "anyhow",
  "cleandesk-proto",
  "dirs",
+ "rustix 1.1.7",
  "tempfile",
  "tokio",
  "windows-sys 0.101.0",

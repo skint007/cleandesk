@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{Halves, read_live, spawn_writer};
+use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
 use cleandesk_proto::{
     Access, AgentToViewer, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys, write_msg,
 };
@@ -23,12 +24,13 @@ pub(crate) async fn serve(
     agent: Arc<Agent>,
     first: ViewerToAgent,
     (mut reader, mut writer): Halves,
+    place: Place<IpAddr>,
 ) -> Result<()> {
     let agent = &*agent;
     let (ticket, name) = match first {
         ViewerToAgent::Open { ticket, name } => (ticket, name),
         ViewerToAgent::Files { key, request } => {
-            agent.files.serve(&key, request, reader, writer).await;
+            agent.files.serve(&key, request, reader, writer, place).await;
             return Ok(());
         }
         _ => bail!("expected a ticket"),
@@ -36,6 +38,7 @@ pub(crate) async fn serve(
     let Some(offer) = agent.redeem(&ticket) else {
         return write_msg(&mut writer, &AgentToViewer::Ended("this ticket is not valid".into())).await;
     };
+    drop(place);
     let caller = Caller::new(&name, &offer.viewer);
 
     let (tx, queue) = mpsc::channel(2);

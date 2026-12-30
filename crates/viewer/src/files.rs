@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_files::{Progress, Received, receive, send};
+use cleandesk_files::{MAX_ENTRIES, MAX_NAME, Progress, Received, receive, send};
 use cleandesk_proto::net::{self, Halves};
 use cleandesk_proto::{
     CONTROL_LIMIT, FileMsg, FileRequest, Listing, SESSION_VERSION, Secret, VIDEO_LIMIT, ViewerToAgent,
-    read_msg,
+    read_msg, shortened,
 };
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
@@ -262,8 +262,8 @@ impl Inner {
     async fn list(&self, folder: Option<String>) -> Result<Listing> {
         let (mut input, _output) = self.request(FileRequest::List { folder }).await?;
         match read_msg(&mut input, VIDEO_LIMIT).await? {
-            FileMsg::Listing(listing) => Ok(listing),
-            FileMsg::Failed(reason) => bail!(reason),
+            FileMsg::Listing(listing) if is_reasonable(&listing) => Ok(listing),
+            FileMsg::Failed(reason) => bail!(shortened(reason)),
             _ => bail!("the computer sent something other than a list of files"),
         }
     }
@@ -283,8 +283,8 @@ impl Inner {
         // It also answers early, if it cannot save them.
         let answer = async {
             match read_msg(&mut input, CONTROL_LIMIT).await? {
-                FileMsg::Done { note } => Ok(note),
-                FileMsg::Failed(reason) => bail!(reason),
+                FileMsg::Done { note } => Ok(note.map(shortened)),
+                FileMsg::Failed(reason) => bail!(shortened(reason)),
                 _ => bail!("the computer did not confirm that it has the files"),
             }
         };
@@ -306,5 +306,35 @@ impl Inner {
     async fn request(&self, request: FileRequest) -> Result<Halves> {
         let first = ViewerToAgent::Files { key: self.key.clone(), request };
         net::open_another(&self.address, SESSION_VERSION, &first).await
+    }
+}
+
+/// Whether it can be shown. An agent that is no longer our friend could send millions of characters.
+fn is_reasonable(listing: &Listing) -> bool {
+    // The longest path on any system, which is that of Windows, in bytes.
+    const MAX_PATH: usize = 3 * 32 * 1024;
+    listing.entries.len() <= MAX_ENTRIES
+        && listing.entries.iter().all(|entry| entry.name.len() <= MAX_NAME)
+        && listing.path.len() <= MAX_PATH
+        && listing.parent.as_ref().is_none_or(|parent| parent.len() <= MAX_PATH)
+        && listing.separator.len() <= 4
+}
+
+#[cfg(test)]
+mod tests {
+    use cleandesk_proto::Entry;
+
+    use super::*;
+
+    #[test]
+    fn listings_have_limits() {
+        let entry = |length: usize| Entry { name: "x".repeat(length), folder: false, size: 0 };
+        let listing =
+            |entries| Listing { path: "/home".into(), separator: "/".into(), entries, ..Listing::default() };
+        assert!(is_reasonable(&listing(vec![entry(255); MAX_ENTRIES])));
+        assert!(!is_reasonable(&listing(vec![entry(1); MAX_ENTRIES + 1])));
+        assert!(!is_reasonable(&listing(vec![entry(1), entry(1 << 20)])));
+        assert!(!is_reasonable(&Listing { path: "x".repeat(1 << 20), ..listing(vec![]) }));
+        assert!(!is_reasonable(&Listing { parent: Some("x".repeat(1 << 20)), ..listing(vec![]) }));
     }
 }

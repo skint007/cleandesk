@@ -9,12 +9,14 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
+use ashpd::desktop::remote_desktop::{
+    Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions, SelectedDevices,
+};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream};
 use ashpd::desktop::{PersistMode, Session};
 use cleandesk_proto::{InputEvent, MouseButton, Screen, write_private};
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use super::linux_overlay::Overlay;
@@ -28,48 +30,12 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A session does not wait longer than this for its notification to show.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an approval that needs nobody can still take after the viewer has left.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn open(caller: &Caller) -> Result<Desktop> {
-    let remote = RemoteDesktop::new().await.context("the desktop has no RemoteDesktop portal")?;
-    let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
-    let guard = PortalSession(Arc::new(remote.create_session(Default::default()).await?));
+    let Approved { remote, screencast, guard, portal_clipboard, granted } = approved().await?;
     let session = guard.0.clone();
-
-    let portal_clipboard = clipboard::request(&session).await;
-
-    let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
-    remote
-        .select_devices(
-            &session,
-            SelectDevicesOptions::default()
-                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                .set_restore_token(token.as_deref()),
-        )
-        .await?;
-    screencast
-        .select_sources(
-            &session,
-            SelectSourcesOptions::default()
-                .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
-                // Not in the picture, so that the viewer can show its own pointer without a round trip.
-                // We only pass on where it is.
-                .set_cursor_mode(CursorMode::METADATA)
-                .set_multiple(true),
-        )
-        .await?;
-    let granted = remote
-        .start(&session, None, Default::default())
-        .await?
-        .response()
-        .context("screen sharing was not approved at the computer")?;
-
-    // Each token works once, so the replacement has to be saved every time.
-    if let (Some(path), Some(token)) = (token_path(), granted.restore_token())
-        && let Err(e) = write_private(&path, token.as_bytes())
-    {
-        warn!("the desktop will ask for approval again next time: {e:#}");
-    }
     let mut targets: Vec<Target> = granted.streams().iter().map(Target::new).collect();
     if targets.is_empty() {
         bail!("no screen was selected at the computer");
@@ -107,6 +73,94 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         drop(guard);
     });
     Ok(Desktop { frames, input, clipboard, screens, marks })
+}
+
+/// Asks the desktop, with the token from the last time if there is one.
+///
+/// Each token works once. If the viewer left before we have the next one, and we stopped there, nobody could
+/// connect any more until someone approves it at the computer. So this goes on for a moment then. Not for longer,
+/// because the desktop shows a dialog if it does not accept the token, and that has to go away.
+async fn approved() -> Result<Approved> {
+    const LEFT: &str = "the viewer left before the desktop had answered";
+    // The next one has to wait for the new token.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let (viewer, mut left) = oneshot::channel::<()>();
+    let approval = tokio::spawn(async move {
+        let _turn = tokio::select! {
+            biased;
+            _ = &mut left => bail!(LEFT),
+            turn = ONE_AT_A_TIME.lock() => turn,
+        };
+        let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
+        let more_time = if token.is_some() { FINISH_TIMEOUT } else { Duration::ZERO };
+        let too_late = async {
+            let _ = left.await;
+            if !more_time.is_zero() {
+                tokio::time::sleep(more_time).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = too_late => bail!(LEFT),
+            approved = approve(token) => approved,
+        }
+    });
+    let approved = approval.await?;
+    drop(viewer);
+    approved
+}
+
+/// What the desktop has allowed.
+struct Approved {
+    remote: RemoteDesktop,
+    screencast: Screencast,
+    guard: PortalSession,
+    portal_clipboard: Option<clipboard::Portal>,
+    granted: SelectedDevices,
+}
+
+/// Asks the desktop for the screens and for control. With a valid token, it does not ask anybody.
+async fn approve(token: Option<String>) -> Result<Approved> {
+    let remote = RemoteDesktop::new().await.context("the desktop has no RemoteDesktop portal")?;
+    let screencast = Screencast::new().await.context("the desktop has no ScreenCast portal")?;
+    let guard = PortalSession(Arc::new(remote.create_session(Default::default()).await?));
+    let session = guard.0.clone();
+
+    let portal_clipboard = clipboard::request(&session).await;
+
+    remote
+        .select_devices(
+            &session,
+            SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(token.as_deref()),
+        )
+        .await?;
+    screencast
+        .select_sources(
+            &session,
+            SelectSourcesOptions::default()
+                .set_sources(SourceType::MONITOR | SourceType::VIRTUAL)
+                // Not in the picture, so that the viewer can show its own pointer without a round trip.
+                // We only pass on where it is.
+                .set_cursor_mode(CursorMode::METADATA)
+                .set_multiple(true),
+        )
+        .await?;
+    let granted = remote
+        .start(&session, None, Default::default())
+        .await?
+        .response()
+        .context("screen sharing was not approved at the computer")?;
+
+    // The replacement has to be saved every time.
+    if let (Some(path), Some(token)) = (token_path(), granted.restore_token())
+        && let Err(e) = write_private(&path, token.as_bytes())
+    {
+        warn!("the desktop will ask for approval again next time: {e:#}");
+    }
+    Ok(Approved { remote, screencast, guard, portal_clipboard, granted })
 }
 
 /// Closes the session when dropped. That also removes the portal's dialog if the viewer gives up
@@ -321,7 +375,8 @@ async fn inject(
 }
 
 mod clipboard {
-    use ashpd::desktop::clipboard::{Clipboard as Portal, SelectionOwnerChanged, SetSelectionOptions};
+    pub use ashpd::desktop::clipboard::Clipboard as Portal;
+    use ashpd::desktop::clipboard::{SelectionOwnerChanged, SetSelectionOptions};
     use cleandesk_proto::{CLIPBOARD_LIMIT, SECRET_CLIPBOARD_TYPE};
     use futures_util::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -746,6 +801,8 @@ pub async fn ask(caller: &Caller) -> Result<bool> {
     let answer = async {
         loop {
             tokio::select! {
+                biased;
+                // First, because a click also closes the question.
                 Some(signal) = actions.next() => {
                     if let Ok(args) = signal.args() && args.id == id {
                         return args.action == "allow";
