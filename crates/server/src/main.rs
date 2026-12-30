@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use cleandesk_proto::{Purpose, SERVER_PORT, net};
+use cleandesk_proto::{Purpose, SERVER_PORT, ServerSetting, net};
 use cleandesk_server::Db;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -55,6 +55,12 @@ enum Command {
     MakeAdmin { name: String },
     /// Take that back. They keep what is shared with them
     MakeMember { name: String },
+    /// Choose whether computers can get updates from this server. For when the viewer cannot connect, because it
+    /// needs an update itself
+    OfferUpdates {
+        #[arg(action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
     /// Let a viewer who is not an admin see and connect to a computer
     Share {
         viewer: String,
@@ -124,6 +130,7 @@ async fn main() -> Result<()> {
                 bail!("{name} is the only admin; make someone else an admin first");
             }
         }
+        Command::OfferUpdates { on } => db.change_setting(ServerSetting::OfferUpdates(on))?,
         Command::Share { viewer, computer } => {
             println!("{viewer} can now connect to {}", db.share(&viewer, &computer, true)?);
         }

@@ -212,7 +212,13 @@ impl App {
                 Event::Message(ServerToViewer::People(people)) => self.people = people,
                 Event::Message(ServerToViewer::Server(server)) => self.server = Some(server),
                 Event::Message(ServerToViewer::Code { purpose, code, minutes }) => {
-                    self.code = Some(Code { purpose, code, minutes });
+                    // It becomes part of a command. Whoever has broken into the server must not get to choose what
+                    // people run on their computers.
+                    if code.is_plain_code() {
+                        self.code = Some(Code { purpose, code, minutes });
+                    } else {
+                        self.notice = Some("The server has sent something that is not a code.".into());
+                    }
                 }
                 Event::Message(ServerToViewer::Rejected(reason)) => self.notice = Some(sentence(&reason)),
                 Event::Message(ServerToViewer::ConnectReady { device, address, ticket }) => {
