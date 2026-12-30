@@ -445,7 +445,9 @@ impl Server {
         let mut devices = self.db.devices_for(viewer)?;
         let agents = lock(&self.agents);
         for device in &mut devices {
-            device.online = agents.contains_key(&device.id);
+            let agent = agents.get(&device.id);
+            device.online = agent.is_some();
+            device.address = agent.map(|agent| agent.address.clone());
         }
         Ok(devices)
     }

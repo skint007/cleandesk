@@ -59,6 +59,8 @@ pub struct Device {
     pub version: Option<String>,
     /// Who can share this computer, besides admins. Viewers who are not admins only see it if it is them.
     pub owner: Option<PersonId>,
+    /// Where it accepts sessions, as `ip:port`. `None` while it is offline.
+    pub address: Option<String>,
 }
 
 /// Someone who uses the viewer, as the server describes them to themselves.

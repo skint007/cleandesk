@@ -13,7 +13,9 @@ mod pointer;
 pub mod session;
 mod settings;
 mod shortcuts;
+mod theme;
 pub mod updates;
+mod widgets;
 pub mod window;
 
 use std::sync::Arc;
