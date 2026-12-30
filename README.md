@@ -24,7 +24,8 @@ screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on
 
 ## Set up
 
-After an update, the server, viewers and agents may refuse each other until all of them have it.
+After an update, the server, viewers and agents may refuse each other until all of them have it. Computers can
+[update themselves](#updates).
 
 Build with `cargo build --release`. The programs end up in `target/release`. Linux needs the PipeWire
 and Clang development packages. On x86 computers, `nasm` has to be installed too, or video encoding would take
@@ -106,6 +107,25 @@ Mac, so the permissions carry over. Anyone who can read `~/Library/Application S
 sign a program that inherits them.
 
 Then start `cleandesk-viewer` and enter the server and the access token.
+
+## Updates
+
+Agents and viewers can get new versions from your server by themselves. They look every ten minutes. An agent
+installs a new version as soon as nobody is connected, and goes back to the one before if the new one does not stay
+connected to the server. A viewer installs it right away and uses it the next time it starts. What a package manager
+has installed stays with the package manager. The server itself is not updated this way.
+
+The programs only accept updates that you have signed. The key stays on your own computer, so someone who breaks
+into the server cannot use it to take over the others. To set this up, once:
+
+1. Create the key: `cargo run -p cleandesk-release -- new-key FILE`. Keep a copy somewhere safe. Whoever has it can
+   take over your computers, and without it they accept no more updates.
+2. Put the public key that this prints in `crates/update/publisher.pub`. The programs you build from then on accept
+   your updates, and only yours.
+3. Install these programs everywhere, one last time by hand.
+4. On the server, set `CLEANDESK_UPDATES` to a folder, as the packaged service does.
+
+To publish a version, change it in `Cargo.toml`, commit, and run `packaging/release.sh`. The file says what it needs.
 
 ## Access
 

@@ -10,6 +10,7 @@ edition = "2024"
 cleandesk-proto = { path = "crates/proto" }
 cleandesk-clipboard = { path = "crates/clipboard" }
 cleandesk-files = { path = "crates/files" }
+cleandesk-update = { path = "crates/update" }
 
 [profile.dev]
 opt-level = 1

@@ -7,6 +7,8 @@ After=network-online.target tailscaled.service
 [Service]
 ExecStart=/usr/local/bin/cleandesk-server serve
 Environment=CLEANDESK_DB=/var/lib/cleandesk/server.db
+# Newer versions for the other computers, from packaging/release.sh.
+Environment=CLEANDESK_UPDATES=/srv/cleandesk-updates
 DynamicUser=yes
 StateDirectory=cleandesk
 # Also covers Tailscale not being ready yet at boot.

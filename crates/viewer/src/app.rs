@@ -20,6 +20,7 @@ use crate::keyboard::{Grab, Target};
 use crate::pointer::{Pointer, normalize};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
+use crate::updates::{self, News, Updates};
 use crate::{Settings, Wake, window};
 
 /// How long the explanation stays after a click that does nothing.
@@ -36,6 +37,7 @@ pub struct App {
     /// Showing the settings form rather than the directory.
     editing: bool,
     directory: Option<Directory>,
+    updates: Option<Updates>,
     link: Link,
     admin: bool,
     devices: Vec<Device>,
@@ -128,6 +130,7 @@ impl App {
             editing: settings.is_none(),
             settings,
             directory: None,
+            updates: None,
             link: Link::Connecting,
             admin: false,
             devices: Vec::new(),
@@ -146,6 +149,9 @@ impl App {
         self.devices.clear();
         self.directory =
             self.settings.clone().map(|settings| Directory::connect(settings, self.wake.clone()));
+        // Also if the server refuses us, because a newer version may be what is missing.
+        self.updates =
+            self.settings.as_ref().map(|settings| Updates::follow(&settings.server, self.wake.clone()));
     }
 
     fn send(&self, request: ViewerToServer) {
@@ -429,6 +435,23 @@ impl App {
     fn show_notice(&mut self, ui: &mut Ui) {
         if let Some(notice) = &self.notice {
             banner(ui, notice);
+        }
+        match self.updates.as_ref().and_then(Updates::news) {
+            None => {}
+            Some(News::Available(version)) => {
+                ui.weak(format!("CleanDesk {version} is available. Update it the way you installed it."));
+            }
+            Some(News::Installed) => {
+                ui.horizontal(|ui| {
+                    ui.label("A new version of CleanDesk is installed.");
+                    if ui.button("Restart now").clicked() {
+                        match updates::start_again() {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => self.notice = Some(format!("Could not start it: {e:#}")),
+                        }
+                    }
+                });
+            }
         }
     }
 

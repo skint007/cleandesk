@@ -22,6 +22,10 @@ pub const DIRECTORY_VERSION: u16 = 2;
 /// does not need a new server.
 pub const SESSION_VERSION: u16 = 5;
 
+/// Says that a connection to the server is for updates, in place of [`DIRECTORY_VERSION`]. Programs of every
+/// version have to be able to get a newer one, so neither this nor [`UpdateRequest`] may ever change.
+pub const UPDATES_VERSION: u16 = 0x5550;
+
 /// Longest text that is shared, in bytes.
 pub const CLIPBOARD_LIMIT: usize = 1024 * 1024;
 /// KDE's mark for passwords, which other password managers on Linux use too.

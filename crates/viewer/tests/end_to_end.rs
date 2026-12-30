@@ -42,7 +42,7 @@ async fn world(access: Access, approve: bool) -> World {
     let guest = db.add_viewer("guest", false).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = listener.local_addr().unwrap().to_string();
-    tokio::spawn(cleandesk_server::serve(listener, db));
+    tokio::spawn(cleandesk_server::serve(listener, db, config_dir.path().join("updates")));
 
     let config = cleandesk_agent::enroll(&server, code, "test pc".into(), access).await.unwrap();
     let db = Db::open(&db_path).unwrap();

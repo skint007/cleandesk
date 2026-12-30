@@ -11,7 +11,6 @@ pub mod service;
 mod session;
 #[cfg(target_os = "linux")]
 pub mod setup;
-#[cfg(target_os = "linux")]
 pub mod update;
 mod video;
 
@@ -132,8 +131,7 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         // There is no icon.
         std::future::pending().await
     };
-    #[cfg(target_os = "linux")]
-    tokio::spawn(update::follow(agent.clone()));
+    tokio::spawn(update::stay_current(agent.clone()));
     let sessions = net::listen(listener, SESSION_VERSION, {
         let agent = agent.clone();
         move |first, halves, place| session::serve(agent.clone(), first, halves, place)

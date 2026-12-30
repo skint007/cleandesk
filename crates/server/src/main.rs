@@ -28,6 +28,10 @@ enum Command {
         bind: Option<IpAddr>,
         #[arg(long, default_value_t = SERVER_PORT)]
         port: u16,
+        /// Folder with newer versions for the other computers, from `packaging/release.sh` [default: updates,
+        /// next to the database]
+        #[arg(long, env = "CLEANDESK_UPDATES")]
+        updates: Option<PathBuf>,
     },
     /// Create a code that adds one computer to the directory. Valid for an hour
     EnrollCode,
@@ -68,7 +72,7 @@ async fn main() -> Result<()> {
     let db = Db::open(&path)?;
 
     match cli.command {
-        Command::Serve { bind, port } => {
+        Command::Serve { bind, port, updates } => {
             let address = net::listen_address(bind, port)?;
             if !net::is_private(address.ip()) {
                 warn!("{} is outside the tailnet, so traffic will not be encrypted", address.ip());
@@ -76,7 +80,8 @@ async fn main() -> Result<()> {
             let listener =
                 TcpListener::bind(address).await.with_context(|| format!("could not listen on {address}"))?;
             info!("listening on {address}, database {}", path.display());
-            cleandesk_server::serve(listener, db).await?;
+            let updates = updates.unwrap_or_else(|| path.with_file_name("updates"));
+            cleandesk_server::serve(listener, db, updates).await?;
         }
         Command::EnrollCode => println!("{}", db.create_enroll_code()?.expose()),
         Command::AddViewer { name, admin } => println!("{}", db.add_viewer(&name, admin)?.expose()),

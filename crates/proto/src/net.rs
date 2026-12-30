@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::{CONTROL_LIMIT, Hello, PEER_TIMEOUT, PING_INTERVAL, read_msg, write_msg};
+use crate::{CONTROL_LIMIT, Hello, PEER_TIMEOUT, PING_INTERVAL, UPDATES_VERSION, read_msg, write_msg};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the other side has for everything up to and including the first message.
@@ -121,6 +121,18 @@ pub async fn open_another<T: Serialize>(address: &str, version: u16, first: &T) 
     in_time(HANDSHAKE_TIMEOUT, address, greet_again(connect(address).await?, version, first)).await
 }
 
+/// Connects to a server to ask it for updates, whatever version it speaks otherwise. See [`crate::UpdateRequest`].
+pub async fn open_updates(address: &str) -> Result<Halves> {
+    let stream = connect(address).await?;
+    let exchange = async {
+        let (mut reader, mut writer) = stream.into_split();
+        write_msg(&mut writer, &Hello { version: UPDATES_VERSION }).await?;
+        let _: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
+        Ok((reader, writer))
+    };
+    in_time(HANDSHAKE_TIMEOUT, address, exchange).await
+}
+
 async fn connect(address: &str) -> Result<TcpStream> {
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
         .await
@@ -172,6 +184,37 @@ where
     T: DeserializeOwned + Send,
     F: Future<Output = Result<()>> + Send,
 {
+    let handle = move |first: First<T>, halves, place| {
+        let handle = handle.clone();
+        async move {
+            match first {
+                First::Message(first) => handle(first, halves, place).await,
+                First::Updates => bail!("this side has no updates"),
+            }
+        }
+    };
+    listen_for_updates_too(listener, version, handle).await
+}
+
+/// What a connection is for.
+#[derive(Debug)]
+pub enum First<T> {
+    /// The first message of a peer that speaks the same version.
+    Message(T),
+    /// The peer wants updates, see [`open_updates`]. Its request has not been read yet.
+    Updates,
+}
+
+/// Like [`listen`], but peers can also ask for updates, whatever version they speak otherwise.
+pub async fn listen_for_updates_too<T, F>(
+    listener: TcpListener,
+    version: u16,
+    handle: impl Fn(First<T>, Halves, Place<IpAddr>) -> F + Clone + Send + Sync + 'static,
+) -> std::convert::Infallible
+where
+    T: DeserializeOwned + Send,
+    F: Future<Output = Result<()>> + Send,
+{
     let handshakes = Limit::new(MAX_HANDSHAKES);
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -201,13 +244,19 @@ async fn receive<T: DeserializeOwned>(
     stream: TcpStream,
     version: u16,
     limit: Duration,
-) -> Result<(T, Halves)> {
+) -> Result<(First<T>, Halves)> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
     let first = tokio::time::timeout(limit, async {
         write_msg(&mut writer, &Hello { version }).await?;
-        check_version(&mut reader, version).await?;
-        read_msg(&mut reader, CONTROL_LIMIT).await
+        let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
+        if hello.version == UPDATES_VERSION {
+            return Ok(First::Updates);
+        }
+        if let Some(reason) = hello.mismatch(version) {
+            bail!(VersionMismatch(reason));
+        }
+        Ok(First::Message(read_msg(&mut reader, CONTROL_LIMIT).await?))
     })
     .await
     .context("no first message within the time limit")??;
@@ -396,6 +445,29 @@ mod tests {
         assert!(e.to_string().contains("speaks protocol 3, the other side speaks 4"), "{e}");
         // The peer did not take it for a message either.
         assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn updates_are_there_for_every_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(listen_for_updates_too(
+            listener,
+            3,
+            |first: First<String>, (_, mut writer), _| async move {
+                write_msg(&mut writer, &matches!(first, First::Updates)).await
+            },
+        ));
+        let (mut reader, _writer) = open_updates(&address).await.unwrap();
+        assert!(read_msg::<bool>(&mut reader, CONTROL_LIMIT).await.unwrap());
+        let (updates, _): (bool, _) = ask(&address, 3, &String::new()).await.unwrap();
+        assert!(!updates);
+        assert!(open(&address, 4, &String::new()).await.unwrap_err().is::<VersionMismatch>());
+
+        // Others just close the connection.
+        let (address, _received) = peer(3).await;
+        let (mut reader, _writer) = open_updates(&address).await.unwrap();
+        assert!(read_msg::<bool>(&mut reader, CONTROL_LIMIT).await.is_err());
     }
 
     #[tokio::test]

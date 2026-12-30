@@ -95,10 +95,6 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    #[cfg(target_os = "linux")]
-    if matches!(cli.command, Command::Run { .. }) {
-        cleandesk_agent::update::remember_program();
-    }
     match &cli.command {
         #[cfg(windows)]
         Command::Install => {
@@ -115,6 +111,7 @@ fn main() -> Result<()> {
             if let Ok(log) = log {
                 log_to(log);
             }
+            cleandesk_agent::update::enable(&Config::default_path()?);
             return cleandesk_agent::service::run();
         }
         // Their output goes to the agent, so nothing may be logged there.
@@ -125,6 +122,9 @@ fn main() -> Result<()> {
             log_to(log);
         }
         _ => tracing_subscriber::fmt().init(),
+    }
+    if matches!(cli.command, Command::Run { .. }) {
+        cleandesk_agent::update::enable(&config_path(&cli)?);
     }
     let runtime = tokio::runtime::Runtime::new()?;
     #[cfg(target_os = "macos")]
@@ -159,11 +159,12 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+fn config_path(cli: &Cli) -> Result<PathBuf> {
+    cli.config.clone().map_or_else(Config::default_path, Ok)
+}
+
 async fn run(cli: Cli) -> Result<()> {
-    let path = match cli.config {
-        Some(path) => path,
-        None => Config::default_path()?,
-    };
+    let path = config_path(&cli)?;
 
     match cli.command {
         #[cfg(target_os = "linux")]
