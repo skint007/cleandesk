@@ -94,6 +94,12 @@ impl ScreensBackend {
         self.state.borrow().shown()
     }
 
+    /// Its position in the list. After a change, the viewer needs a picture that says the new one.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn position(&self) -> usize {
+        self.state.borrow().position()
+    }
+
     /// Waits until another screen has to be shown than this one.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub async fn other_than(&self, shown: ScreenId) -> ScreenId {
@@ -173,6 +179,7 @@ mod tests {
         // One to the left of it.
         backend.report(screens(&[20, 30]));
         assert_eq!((backend.shown(), seen(&mut session).await), (Some(20), (vec![20, 30], 0)));
+        assert_eq!(backend.position(), 0);
         backend.report(screens(&[5, 10, 20, 30]));
         assert_eq!((backend.shown(), seen(&mut session).await), (Some(20), (vec![5, 10, 20, 30], 2)));
     }

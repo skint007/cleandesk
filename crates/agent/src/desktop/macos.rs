@@ -325,6 +325,7 @@ fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce(
     // Before the first picture, which would be dropped if its screen was not in the list yet.
     report_screens(screens);
     let wanted = shown_display(screens).context("no display is available")?;
+    let position = screens.position();
     let display = find_display(wanted)?;
     let (events_tx, events) = channel();
     let output = Output::new(wanted.into(), screens.clone(), frames.clone(), events_tx);
@@ -386,7 +387,10 @@ fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce(
             Ok(StreamEvent::Stopped { by_user: true, .. }) => return Ok(End::StoppedByUser),
             Ok(StreamEvent::Stopped { reason, .. }) => bail!(reason),
             Err(RecvTimeoutError::Timeout) if frames.is_closed() => break Ok(End::NobodyWatching),
-            Err(RecvTimeoutError::Timeout) if screens.shown() != Some(wanted.into()) => {
+            // Also when its position has changed, because the pictures say it.
+            Err(RecvTimeoutError::Timeout)
+                if screens.shown() != Some(wanted.into()) || screens.position() != position =>
+            {
                 break Ok(End::OtherScreen);
             }
             Err(RecvTimeoutError::Timeout) if on_start.is_some() && started.elapsed() > FIRST_FRAME => {
@@ -602,7 +606,7 @@ impl Injector {
         let event = match event {
             InputEvent::PointerMove { x, y } => {
                 self.pointer = (x, y);
-                self.display = shown_display(&self.screens);
+                self.display = self.shown_display();
                 self.position = self.locate(self.pointer);
                 let dragging = self.held_buttons.first().copied();
                 let kind = match dragging.map(|(button, _)| button) {
@@ -625,7 +629,7 @@ impl Injector {
             InputEvent::PointerButton { button, pressed } => {
                 if pressed {
                     // Another display can have taken its place since the pointer last moved.
-                    self.display = shown_display(&self.screens);
+                    self.display = self.shown_display();
                 }
                 // The resolution may have changed too.
                 self.position = self.locate(self.pointer);
@@ -689,9 +693,16 @@ impl Injector {
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     }
 
+    /// If the shown display has just gone, another one takes its place right away.
+    fn shown_display(&self) -> Option<CGDirectDisplayID> {
+        report_screens(&self.screens);
+        shown_display(&self.screens)
+    }
+
     /// The point on the desktop for a position on the display that the viewer points at.
     fn locate(&self, (x, y): (u16, u16)) -> CGPoint {
-        let display = self.display.or_else(|| shown_display(&self.screens));
+        let there = self.display.filter(|display| displays().contains(display));
+        let display = there.or_else(|| self.shown_display());
         let area = CGDisplayBounds(display.unwrap_or_else(|| CGMainDisplayID()));
         let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
         CGPoint::new(area.origin.x + scale(x, area.size.width), area.origin.y + scale(y, area.size.height))

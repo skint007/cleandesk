@@ -220,14 +220,15 @@ fn capture(frames: &watch::Sender<Option<Arc<Frame>>>, screens: &ScreensBackend)
         match result {
             Ok(frame) => {
                 failing = false;
-                let unchanged = published == Some(id)
+                let shown = Some((id, screens.position()));
+                let unchanged = published == shown
                     && frames
                         .borrow()
                         .as_ref()
                         .is_some_and(|last| last.width == frame.width && last.bgra == frame.bgra);
                 if !unchanged {
                     screens.publish(frames, id, frame);
-                    published = Some(id);
+                    published = shown;
                 }
             }
             Err(e) => {
@@ -347,7 +348,11 @@ fn inject(event: InputEvent, screens: &ScreensBackend) -> io::Result<()> {
     let notches = |v: f32| (v * 120.0).round() as i32;
     let inputs = match event {
         InputEvent::PointerMove { x, y } => {
-            let Some((_, area)) = shown_screen(screens, &screen_areas()) else { return Ok(()) };
+            let areas = screen_areas();
+            // If the shown screen has just gone, another one takes its place right away. A click can follow, which
+            // must not end up where the pointer was before.
+            report_screens(screens, &areas);
+            let Some((_, area)) = shown_screen(screens, &areas) else { return Ok(()) };
             let (x, y) = locate(x, y, &area);
             vec![mouse(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]
         }
