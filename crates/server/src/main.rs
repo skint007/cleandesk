@@ -1,9 +1,10 @@
-use std::net::IpAddr;
+use std::io::IsTerminal;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use cleandesk_proto::{SERVER_PORT, net};
+use cleandesk_proto::{Purpose, SERVER_PORT, ServerSetting, net};
 use cleandesk_server::Db;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -33,8 +34,11 @@ enum Command {
         #[arg(long, env = "CLEANDESK_UPDATES")]
         updates: Option<PathBuf>,
     },
-    /// Create a code that adds one computer to the directory. Valid for an hour
+    /// Create a code that adds one computer to the directory. Works once, for an hour unless an admin changed that
     EnrollCode,
+    /// Create a code that lets someone use the viewer, who only sees computers that are shared with them. Works
+    /// once, for as long as the other codes
+    Invite,
     /// Allow someone to use the viewer, and print their access token
     AddViewer {
         name: String,
@@ -47,6 +51,16 @@ enum Command {
     ListViewers,
     /// Revoke a viewer's access
     RemoveViewer { name: String },
+    /// Let a viewer connect to every computer, and manage the server
+    MakeAdmin { name: String },
+    /// Take that back. They keep what is shared with them
+    MakeMember { name: String },
+    /// Choose whether computers can get updates from this server. For when the viewer cannot connect, because it
+    /// needs an update itself
+    OfferUpdates {
+        #[arg(action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
     /// Let a viewer who is not an admin see and connect to a computer
     Share {
         viewer: String,
@@ -80,10 +94,19 @@ async fn main() -> Result<()> {
             let listener =
                 TcpListener::bind(address).await.with_context(|| format!("could not listen on {address}"))?;
             info!("listening on {address}, database {}", path.display());
+            db.set_address(listener.local_addr()?)?;
             let updates = updates.unwrap_or_else(|| path.with_file_name("updates"));
             cleandesk_server::serve(listener, db, updates).await?;
         }
-        Command::EnrollCode => println!("{}", db.create_enroll_code()?.expose()),
+        Command::EnrollCode => {
+            let code = db.create_code(Purpose::Computer)?.0;
+            println!("{}", code.expose());
+            // Only for people. A script should not have the code in its log.
+            if std::io::stdout().is_terminal() {
+                println!("{}", enroll_help(db.address()?.and_then(net::reachable), code.expose()));
+            }
+        }
+        Command::Invite => println!("{}", db.create_code(Purpose::Person)?.0.expose()),
         Command::AddViewer { name, admin } => println!("{}", db.add_viewer(&name, admin)?.expose()),
         Command::ListViewers => {
             for viewer in db.viewers()? {
@@ -101,6 +124,13 @@ async fn main() -> Result<()> {
                 bail!("there is no viewer called {name}");
             }
         }
+        Command::MakeAdmin { name } => _ = db.set_admin(&find(&db, &name)?, true)?,
+        Command::MakeMember { name } => {
+            if !db.set_admin(&find(&db, &name)?, false)? {
+                bail!("{name} is the only admin; make someone else an admin first");
+            }
+        }
+        Command::OfferUpdates { on } => db.change_setting(ServerSetting::OfferUpdates(on))?,
         Command::Share { viewer, computer } => {
             println!("{viewer} can now connect to {}", db.share(&viewer, &computer, true)?);
         }
@@ -109,4 +139,43 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What to do with a code.
+fn enroll_help(server: Option<SocketAddr>, code: &str) -> String {
+    let server = match server {
+        // In quotes, because of the brackets.
+        Some(address) if address.is_ipv6() => format!("\"{address}\""),
+        Some(address) => address.to_string(),
+        None => "SERVER".into(),
+    };
+    let options = format!("--server {server} --code {code}");
+    // PowerShell needs the start to find a program in the current folder.
+    format!(
+        "\nTo add a computer, run this on it.\n\
+         Linux, from the package:\n  cleandesk-agent setup {options}\n\
+         Windows, as an administrator, where the program is:\n  .\\cleandesk-agent.exe enroll {options}\n  \
+         .\\cleandesk-agent.exe install\n\
+         Mac, in a copy of the source code:\n  cargo run --release -p cleandesk-agent -- enroll {options}\n  \
+         packaging/macos/install.sh"
+    )
+}
+
+/// The ID of the viewer with this name.
+fn find(db: &Db, name: &str) -> Result<String> {
+    let viewer = db.viewers()?.into_iter().find(|viewer| viewer.name == name);
+    Ok(viewer.with_context(|| format!("there is no viewer called {name}"))?.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_can_be_copied() {
+        let help = enroll_help(Some("100.64.0.1:9000".parse().unwrap()), "7k3m-9p2x");
+        assert!(help.contains("cleandesk-agent setup --server 100.64.0.1:9000 --code 7k3m-9p2x\n"), "{help}");
+        let help = enroll_help(Some("[fd7a:115c:a1e0::1]:7420".parse().unwrap()), "7k3m-9p2x");
+        assert!(help.contains("--server \"[fd7a:115c:a1e0::1]:7420\" --code"), "{help}");
+    }
 }

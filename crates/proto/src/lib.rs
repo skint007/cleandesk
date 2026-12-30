@@ -12,12 +12,12 @@ mod wire;
 
 pub use files::write_private;
 pub use messages::*;
-pub use secret::Secret;
+pub use secret::{Kind, Secret};
 pub use wire::{CONTROL_LIMIT, SESSION_LIMIT, VIDEO_LIMIT, read_msg, write_msg};
 
 /// Version of the messages to and from the server. Bump it when they change; peers with different
 /// versions refuse each other.
-pub const DIRECTORY_VERSION: u16 = 2;
+pub const DIRECTORY_VERSION: u16 = 3;
 /// The same for the messages between viewer and agent. Separate, so that a new feature in sessions
 /// does not need a new server.
 pub const SESSION_VERSION: u16 = 5;

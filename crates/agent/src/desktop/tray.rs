@@ -4,6 +4,9 @@ use cleandesk_proto::Access;
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use tokio::sync::{mpsc, watch};
 
+/// For the tooltip, so that everyone can tell which version they have.
+pub(crate) const PROGRAM: &str = concat!("CleanDesk ", env!("CARGO_PKG_VERSION"));
+
 /// What there is to know about this computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {

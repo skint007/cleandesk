@@ -70,6 +70,14 @@ pub fn listen_address(bind: Option<IpAddr>, port: u16) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
+/// Where others reach a program of this computer that listens there. `None` if Tailscale would have to be up for that.
+pub fn reachable(mut address: SocketAddr) -> Option<SocketAddr> {
+    if address.ip().is_unspecified() {
+        address.set_ip(tailnet_ip()?);
+    }
+    Some(address)
+}
+
 /// Adds the default server port to `host` if it has none.
 pub fn server_address(host: &str) -> String {
     let host = host.trim();
@@ -291,6 +299,12 @@ impl<K: Hash + Eq + Clone> Limit<K> {
 pub struct Place<K: Hash + Eq> {
     counts: Arc<Mutex<HashMap<K, usize>>>,
     who: K,
+}
+
+impl<K: Hash + Eq> Place<K> {
+    pub fn who(&self) -> &K {
+        &self.who
+    }
 }
 
 impl<K: Hash + Eq> Drop for Place<K> {

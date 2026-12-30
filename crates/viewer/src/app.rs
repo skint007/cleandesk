@@ -1,11 +1,13 @@
 //! The window. Everything here runs on the UI thread; [`crate::directory`] and [`crate::session`]
 //! do the waiting.
 
+mod settings_page;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cleandesk_proto::{Access, Device, Secret, ServerToViewer, ViewerToServer};
+use cleandesk_proto::{Access, Device, Person, PersonId, ServerInfo, ServerToViewer, ViewerToServer, You};
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
@@ -22,6 +24,7 @@ use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::updates::{self, News, Updates};
 use crate::{Settings, Wake, window};
+use settings_page::{Code, Form, Joining, Page};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
@@ -34,13 +37,18 @@ pub struct App {
     settings_path: PathBuf,
     settings: Option<Settings>,
     form: Form,
-    /// Showing the settings form rather than the directory.
-    editing: bool,
+    /// `None` while showing the directory.
+    page: Option<Page>,
+    joining: Option<Joining>,
     directory: Option<Directory>,
     updates: Option<Updates>,
     link: Link,
-    admin: bool,
+    you: Option<You>,
     devices: Vec<Device>,
+    people: Vec<Person>,
+    /// Only for admins.
+    server: Option<ServerInfo>,
+    code: Option<Code>,
     filter: String,
     /// The computer we asked the server to connect us to.
     requested: Option<Device>,
@@ -61,16 +69,12 @@ enum Link {
     Down(String),
 }
 
-#[derive(Default)]
-struct Form {
-    server: String,
-    token: String,
-    name: String,
-}
-
 enum Dialog {
     Rename(Device, String),
     Remove(Device),
+    SetOwner(Device, Option<PersonId>),
+    SetAdmin(Person, bool),
+    RemovePerson(Person),
 }
 
 struct Remote {
@@ -124,16 +128,20 @@ impl App {
             settings_path,
             form: Form {
                 server: settings.as_ref().map(|s| s.server.clone()).unwrap_or_default(),
-                token: String::new(),
+                key: String::new(),
                 name: settings.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
             },
-            editing: settings.is_none(),
+            page: None,
+            joining: None,
             settings,
             directory: None,
             updates: None,
             link: Link::Connecting,
-            admin: false,
+            you: None,
             devices: Vec::new(),
+            people: Vec::new(),
+            server: None,
+            code: None,
             filter: String::new(),
             requested: None,
             notice: None,
@@ -147,6 +155,8 @@ impl App {
     fn connect(&mut self) {
         self.link = Link::Connecting;
         self.devices.clear();
+        self.people.clear();
+        (self.you, self.server, self.code) = (None, None, None);
         self.directory =
             self.settings.clone().map(|settings| Directory::connect(settings, self.wake.clone()));
         // Also if the server refuses us, because a newer version may be what is missing.
@@ -160,26 +170,57 @@ impl App {
         }
     }
 
+    fn is_admin(&self) -> bool {
+        self.you.as_ref().is_some_and(|you| you.admin)
+    }
+
+    /// The server has said who we are.
+    fn become_one(&mut self, you: You) {
+        if self.is_admin() && !you.admin {
+            // Not for us any more. What we may still see comes next.
+            self.devices.clear();
+            self.people.clear();
+            (self.server, self.code, self.dialog) = (None, None, None);
+        }
+        self.you = Some(you);
+    }
+
     fn receive(&mut self) {
+        self.finish_joining();
         while let Some(event) = self.directory.as_mut().and_then(|d| d.events.try_recv().ok()) {
             match event {
-                Event::Connected { admin } => {
+                Event::Connected(you) => {
                     self.link = Link::Up;
-                    self.admin = admin;
+                    self.become_one(you);
                 }
                 Event::Disconnected(reason) => {
                     self.link = Link::Down(reason);
                     self.requested = None;
+                    // What they ask for would get lost.
+                    self.dialog = None;
                 }
                 Event::Refused(reason) => {
                     self.directory = None;
                     self.link = Link::Down(reason.clone());
                     self.notice = Some(reason);
-                    self.editing = true;
+                    self.page = None;
+                    self.dialog = None;
                 }
                 Event::Message(ServerToViewer::Ping) => {}
                 Event::Message(ServerToViewer::Directory(devices)) => self.devices = devices,
-                Event::Message(ServerToViewer::Rejected(reason)) => self.notice = Some(reason),
+                Event::Message(ServerToViewer::You(you)) => self.become_one(you),
+                Event::Message(ServerToViewer::People(people)) => self.people = people,
+                Event::Message(ServerToViewer::Server(server)) => self.server = Some(server),
+                Event::Message(ServerToViewer::Code { purpose, code, minutes }) => {
+                    // It becomes part of a command. Whoever has broken into the server must not get to choose what
+                    // people run on their computers.
+                    if code.is_plain_code() {
+                        self.code = Some(Code { purpose, code, minutes });
+                    } else {
+                        self.notice = Some("The server has sent something that is not a code.".into());
+                    }
+                }
+                Event::Message(ServerToViewer::Rejected(reason)) => self.notice = Some(sentence(&reason)),
                 Event::Message(ServerToViewer::ConnectReady { device, address, ticket }) => {
                     if let Some(requested) = self.requested.take_if(|r| r.id == device) {
                         let name = self.settings.as_ref().map(|s| s.name.clone()).unwrap_or_default();
@@ -196,67 +237,12 @@ impl App {
         }
     }
 
-    fn show_settings(&mut self, ui: &mut Ui) {
-        ui.add_space(ui.available_height() * 0.15);
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(360.0);
-            ui.heading("Connect to your server");
-            ui.add_space(12.0);
-            self.show_notice(ui);
-            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                let label = ui.label("Server");
-                ui.add(egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address"))
-                    .labelled_by(label.id);
-                let label = ui.label("Access token");
-                let hint = if self.settings.is_some() { "Leave empty to keep the current one" } else { "" };
-                ui.add(egui::TextEdit::singleline(&mut self.form.token).password(true).hint_text(hint))
-                    .labelled_by(label.id);
-                ui.weak("Create one on the server with: cleandesk-server add-viewer NAME --admin");
-                let label = ui.label("Your name");
-                ui.add(egui::TextEdit::singleline(&mut self.form.name).hint_text("Optional").char_limit(40))
-                    .labelled_by(label.id);
-                ui.weak("Shown to people when you ask to connect to their computer");
-                ui.add_space(8.0);
-
-                let token = match self.form.token.trim() {
-                    "" => self.settings.as_ref().map(|s| s.token.clone()),
-                    token => Some(Secret::from(token.to_owned())),
-                };
-                let ready = !self.form.server.trim().is_empty() && token.is_some();
-                let submit = ui.add_enabled(ready, primary_button("Connect")).clicked()
-                    || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if submit && let Some(token) = token {
-                    let server = self.form.server.trim().to_owned();
-                    let saved = self.settings.take();
-                    let settings = Settings {
-                        name: self.form.name.trim().to_owned(),
-                        server: server.clone(),
-                        token: token.clone(),
-                        ..saved.unwrap_or_else(|| Settings::new(server, token))
-                    };
-                    self.notice = settings
-                        .save(&self.settings_path)
-                        .err()
-                        .map(|e| format!("Settings were not saved: {e:#}"));
-                    self.settings = Some(settings);
-                    self.form.token.clear();
-                    self.editing = false;
-                    self.connect();
-                }
-                if self.directory.is_some() && ui.button("Cancel").clicked() {
-                    self.editing = false;
-                    self.notice = None;
-                }
-            });
-        });
-    }
-
     fn show_directory(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading("Computers");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Settings").clicked() {
-                    self.editing = true;
+                    self.page = Some(Page::Connection);
                     self.notice = None;
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter").desired_width(180.0));
@@ -277,17 +263,15 @@ impl App {
             }
         }
         if self.devices.is_empty() {
-            if matches!(self.link, Link::Up) && !self.admin {
+            if matches!(self.link, Link::Up) && !self.is_admin() {
                 ui.add_space(24.0);
                 ui.label("No computers have been shared with you yet.");
             } else if matches!(self.link, Link::Up) {
                 ui.add_space(24.0);
-                ui.label("No computers yet. To add one:");
-                ui.label(RichText::new("1. On the server:   cleandesk-server enroll-code").monospace());
-                ui.label(
-                    RichText::new("2. On the computer: cleandesk-agent enroll --server SERVER --code CODE")
-                        .monospace(),
-                );
+                ui.label("No computers yet.");
+                if ui.add(primary_button("Add a computer")).clicked() {
+                    self.page = Some(Page::AddComputer);
+                }
             }
             return;
         }
@@ -345,7 +329,7 @@ impl App {
                         self.requested = Some(device.clone());
                         self.send(ViewerToServer::Connect { device: device.id.clone() });
                     }
-                    if self.admin {
+                    if self.is_admin() {
                         self.show_device_controls(ui, device, link_up);
                     } else {
                         ui.weak(access_label(device.access));
@@ -360,6 +344,10 @@ impl App {
             ui.menu_button("Edit", |ui| {
                 if ui.button("Rename").clicked() {
                     self.dialog = Some(Dialog::Rename(device.clone(), device.name.clone()));
+                    ui.close();
+                }
+                if ui.button("Owner").clicked() {
+                    self.dialog = Some(Dialog::SetOwner(device.clone(), device.owner.clone()));
                     ui.close();
                 }
                 if ui.button("Remove from directory").clicked() {
@@ -419,6 +407,59 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui.button("Remove").clicked() {
                             request = Some(ViewerToServer::Remove { device: device.id.clone() });
+                        }
+                        done = ui.button("Cancel").clicked();
+                    });
+                }
+                Dialog::SetOwner(device, owner) => {
+                    ui.heading(format!("Who owns {}?", device.name));
+                    ui.label("The owner can connect to it, and share it with others.");
+                    let name = |id: &Option<PersonId>| {
+                        let person = self.people.iter().find(|person| Some(&person.id) == id.as_ref());
+                        person.map_or("Nobody", |person| &person.name)
+                    };
+                    egui::ComboBox::from_id_salt("owner").selected_text(name(owner)).show_ui(ui, |ui| {
+                        ui.selectable_value(owner, None, "Nobody");
+                        for person in &self.people {
+                            ui.selectable_value(owner, Some(person.id.clone()), &person.name);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add(primary_button("Save")).clicked() {
+                            let (device, owner) = (device.id.clone(), owner.clone());
+                            request = Some(ViewerToServer::SetOwner { device, owner });
+                        }
+                        done = ui.button("Cancel").clicked();
+                    });
+                }
+                Dialog::SetAdmin(person, admin) => {
+                    let (question, effect, action) = if *admin {
+                        let effect = "They can then connect to every computer, and manage people and the server.";
+                        (format!("Make {} an admin?", person.name), effect, "Make admin")
+                    } else {
+                        let effect = "They then only see their own computers and those that are shared with them. \
+                                      Sessions that are already open go on.";
+                        (format!("Make {} a member?", person.name), effect, "Make member")
+                    };
+                    ui.heading(question);
+                    ui.label(effect);
+                    ui.horizontal(|ui| {
+                        if ui.button(action).clicked() {
+                            let person = person.id.clone();
+                            request = Some(ViewerToServer::SetAdmin { person, admin: *admin });
+                        }
+                        done = ui.button("Cancel").clicked();
+                    });
+                }
+                Dialog::RemovePerson(person) => {
+                    ui.heading(format!("Remove {}?", person.name));
+                    ui.label(
+                        "They can no longer use the server, and need a new invite to come back. A session that is \
+                         already open goes on.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Remove").clicked() {
+                            request = Some(ViewerToServer::RemovePerson { person: person.id.clone() });
                         }
                         done = ui.button("Cancel").clicked();
                     });
@@ -530,9 +571,14 @@ impl eframe::App for App {
             }
             return;
         }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(20.0))
-            .show(ui, |ui| if self.editing { self.show_settings(ui) } else { self.show_directory(ui) });
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(20.0)).show(
+            ui,
+            |ui| match self.page {
+                _ if self.directory.is_none() => self.show_welcome(ui),
+                Some(page) => self.show_settings(ui, page),
+                None => self.show_directory(ui),
+            },
+        );
         self.show_dialog(&ctx);
         // Keeps "last seen" current.
         ctx.request_repaint_after(Duration::from_secs(30));
@@ -831,6 +877,12 @@ fn banner(ui: &mut Ui, text: &str) {
     );
 }
 
+/// Reasons start with a small letter, because they usually come after something else.
+fn sentence(reason: &str) -> String {
+    let mut chars = reason.chars();
+    chars.next().map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), chars.as_str()))
+}
+
 fn access_label(access: Access) -> &'static str {
     match access {
         Access::Ask => "Ask first",
@@ -865,6 +917,12 @@ mod tests {
         assert_eq!(downloads(None, home()), PathBuf::from("/home/anna/Downloads"));
         // How people turn the separate folder off.
         assert_eq!(downloads(Some("/home/anna/".into()), home()), PathBuf::from("/home/anna/Downloads"));
+    }
+
+    #[test]
+    fn reasons_become_sentences() {
+        assert_eq!(sentence("only an admin can do this"), "Only an admin can do this.");
+        assert_eq!(sentence(""), "");
     }
 
     #[test]

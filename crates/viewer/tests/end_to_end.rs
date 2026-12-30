@@ -8,11 +8,12 @@ use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_proto::net;
 use cleandesk_proto::{
     Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, FileRequest,
-    InputEvent, Login, LoginReply, Mark, MarkColor, SESSION_VERSION, Secret, ServerToAgent, ServerToViewer,
-    Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys, read_msg, write_msg,
+    InputEvent, Login, LoginReply, Mark, MarkColor, Purpose, SESSION_VERSION, Secret, ServerSetting,
+    ServerSettings, ServerToAgent, ServerToViewer, Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys,
+    read_msg, write_msg,
 };
 use cleandesk_server::Db;
-use cleandesk_viewer::directory::{Directory, Event};
+use cleandesk_viewer::directory::{Directory, Event, join};
 use cleandesk_viewer::files::{Files, Status};
 use cleandesk_viewer::session::{Phase, Session};
 use cleandesk_viewer::{Settings, Wake};
@@ -37,7 +38,7 @@ async fn world(access: Access, approve: bool) -> World {
     let config_dir = tempfile::tempdir().unwrap();
     let db_path = config_dir.path().join("server.db");
     let db = Db::open(&db_path).unwrap();
-    let code = db.create_enroll_code().unwrap();
+    let code = db.create_code(Purpose::Computer).unwrap().0;
     let admin = db.add_viewer("admin", true).unwrap();
     let guest = db.add_viewer("guest", false).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -278,12 +279,13 @@ async fn guests_only_reach_what_is_shared_with_them() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unsharing_stops_a_connection_that_is_being_prepared() {
     let world = world(Access::Ask, false).await;
-    let code = world.db.create_enroll_code().unwrap();
+    let code = world.db.create_code(Purpose::Computer).unwrap().0;
     let config = cleandesk_agent::enroll(&world.server, code, "slow pc".into(), Access::Ask).await.unwrap();
     world.db.share("guest", "slow pc", true).unwrap();
     // A computer that takes its time to confirm.
     let address = "127.0.0.1:1".into();
-    let login = Login::Agent { id: config.id, key: config.key, os: "Linux".into(), address, locked: false };
+    let (os, version) = ("Linux".into(), "1.0.0".into());
+    let login = Login::Agent { id: config.id, key: config.key, os, address, locked: false, version };
     let (_, (mut from_server, mut to_server)): (LoginReply, _) =
         net::ask(&world.server, DIRECTORY_VERSION, &login).await.unwrap();
 
@@ -562,4 +564,146 @@ async fn whoever_is_connected_cannot_be_let_in_for_good() {
     // Without anybody connected, it works.
     choose(Choice::Access(Access::Unattended));
     until("the confirmation", || !status().locked).await;
+}
+
+/// Waits for a message from the server that `pick` accepts.
+async fn message<T>(directory: &mut Directory, mut pick: impl FnMut(ServerToViewer) -> Option<T>) -> T {
+    next(directory, |event| match event {
+        Event::Message(message) => pick(message),
+        _ => None,
+    })
+    .await
+}
+
+async fn rejected(directory: &mut Directory) -> String {
+    message(directory, |message| match message {
+        ServerToViewer::Rejected(reason) => Some(reason),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inviting_someone_and_making_them_an_admin() {
+    let world = world(Access::Unattended, false).await;
+    let mut admin = viewer(&world, &world.admin);
+    admin.send(ViewerToServer::CreateCode(Purpose::Person));
+    let code = message(&mut admin, |message| match message {
+        ServerToViewer::Code { purpose: Purpose::Person, code, minutes: 60 } => Some(code),
+        _ => None,
+    })
+    .await;
+    let taken = join(&world.server, code.clone(), "Guest".into()).await.unwrap_err().to_string();
+    assert!(taken.contains("already someone called"), "{taken}");
+    let token = join(&world.server, code.clone(), "Anna".into()).await.unwrap();
+    assert!(join(&world.server, code, "Ben".into()).await.unwrap_err().to_string().contains("used"));
+
+    let mut anna = viewer(&world, &token);
+    let you = next(&mut anna, |event| match event {
+        Event::Connected(you) => Some(you),
+        _ => None,
+    })
+    .await;
+    assert!(you.name == "Anna" && !you.admin);
+    // Those who are not admins cannot help themselves.
+    for request in [
+        ViewerToServer::SetAdmin { person: you.id.clone(), admin: true },
+        ViewerToServer::CreateCode(Purpose::Person),
+        ViewerToServer::RemovePerson { person: you.id.clone() },
+        ViewerToServer::ChangeSetting(ServerSetting::OfferUpdates(false)),
+    ] {
+        anna.send(request);
+        assert!(rejected(&mut anna).await.contains("only an admin"));
+    }
+
+    // While she is connected.
+    let id = you.id;
+    admin.send(ViewerToServer::SetAdmin { person: id.clone(), admin: true });
+    message(&mut anna, |message| matches!(message, ServerToViewer::You(you) if you.admin).then_some(()))
+        .await;
+    let info = message(&mut anna, |message| match message {
+        ServerToViewer::Server(info) => Some(info),
+        _ => None,
+    })
+    .await;
+    assert_eq!((info.address, info.settings), (world.server.clone(), ServerSettings::default()));
+    let device = device_where(&mut anna, |d| d.online).await;
+    assert_eq!(device.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+
+    admin.send(ViewerToServer::SetAdmin { person: id.clone(), admin: false });
+    message(&mut anna, |message| {
+        matches!(message, ServerToViewer::Directory(devices) if devices.is_empty()).then_some(())
+    })
+    .await;
+    // The viewer forgets everything then, so it is told again what it may still see, even if that is the same.
+    world.db.share("Anna", "test pc", true).unwrap();
+    device_where(&mut anna, |d| d.online).await;
+    admin.send(ViewerToServer::SetAdmin { person: id.clone(), admin: true });
+    message(&mut anna, |message| matches!(message, ServerToViewer::You(you) if you.admin).then_some(()))
+        .await;
+    admin.send(ViewerToServer::SetAdmin { person: id.clone(), admin: false });
+    message(&mut anna, |message| matches!(message, ServerToViewer::You(you) if !you.admin).then_some(()))
+        .await;
+    device_where(&mut anna, |d| d.online).await;
+    admin.send(ViewerToServer::RemovePerson { person: id });
+    next(&mut anna, |event| matches!(event, Event::Refused(_)).then_some(())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owners_share_their_computer() {
+    let world = world(Access::Unattended, false).await;
+    let token = world.db.add_viewer("Anna", false).unwrap();
+    let anna_id = world.db.viewer(&token).unwrap().unwrap().id;
+    let guest_id = world.db.viewer(&world.guest).unwrap().unwrap().id;
+    let mut admin = viewer(&world, &world.admin);
+    let mut guest = viewer(&world, &world.guest);
+    let device = device_where(&mut admin, |d| d.online).await.id;
+    device_where(&mut guest, |d| d.online).await;
+    let mut anna = viewer(&world, &token);
+    let share = |shared| ViewerToServer::Share { device: device.clone(), person: guest_id.clone(), shared };
+    anna.send(share(false));
+    rejected(&mut anna).await;
+
+    admin.send(ViewerToServer::SetOwner { device: device.clone(), owner: Some(anna_id.clone()) });
+    device_where(&mut anna, |d| d.owner.as_ref() == Some(&anna_id)).await;
+    anna.send(share(false));
+    message(&mut guest, |message| {
+        matches!(message, ServerToViewer::Directory(devices) if devices.is_empty()).then_some(())
+    })
+    .await;
+    anna.send(share(true));
+    let shared = device_where(&mut guest, |d| d.online).await;
+    assert_eq!(shared.owner, None);
+
+    admin.send(ViewerToServer::ChangeSetting(ServerSetting::MembersShare(false)));
+    message(&mut anna, |message| matches!(message, ServerToViewer::You(you) if !you.may_share).then_some(()))
+        .await;
+    anna.send(share(false));
+    rejected(&mut anna).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codes_cannot_be_guessed() {
+    let world = world(Access::Ask, false).await;
+    for _ in 0..10 {
+        let wrong = join(&world.server, Secret::generate_code(), "Anna".into()).await.unwrap_err();
+        assert!(wrong.to_string().contains("wrong, used"), "{wrong}");
+    }
+    // Not even with the right one, for either purpose.
+    let (code, _) = world.db.create_code(Purpose::Person).unwrap();
+    let refused = join(&world.server, code, "Anna".into()).await.unwrap_err().to_string();
+    assert!(refused.contains("too many"), "{refused}");
+    let (code, _) = world.db.create_code(Purpose::Computer).unwrap();
+    let refused = cleandesk_agent::enroll(&world.server, code, "pc".into(), Access::Ask).await.unwrap_err();
+    assert!(refused.to_string().contains("too many"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_a_newer_server_says_so() {
+    // The viewer then looks for updates there.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap().to_string();
+    tokio::spawn(net::listen(listener, DIRECTORY_VERSION + 1, |_: Login, _, _| async { Ok(()) }));
+    let error = join(&server, Secret::generate_code(), "Anna".into()).await.unwrap_err();
+    assert!(error.is::<net::VersionMismatch>(), "{error:#}");
 }

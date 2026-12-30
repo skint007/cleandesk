@@ -1,21 +1,23 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::{Access, Device, DeviceId, Secret};
+use cleandesk_proto::{
+    Access, Device, DeviceId, Person, PersonId, Purpose, Secret, ServerSetting, ServerSettings,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-const ENROLL_CODE_SECONDS: i64 = 60 * 60;
-
-/// Devices, viewers and enrolment codes. Secrets are stored only as hashes; they are 160 random
-/// bits, so a plain SHA-256 is enough.
+/// Devices, viewers and codes. Secrets are stored only as hashes. Most are 160 random bits, so a plain SHA-256 is
+/// enough. Codes are shorter, but whoever can read the database would have to find one before it expires.
 pub struct Db(Mutex<Connection>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Viewer {
+    pub id: PersonId,
     pub name: String,
     pub admin: bool,
 }
@@ -36,8 +38,10 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
+    fn init(mut conn: Connection) -> Result<Self> {
+        // The command line and the server can both be the first to open it after an update.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS devices (
                  id TEXT PRIMARY KEY,
                  key_hash TEXT NOT NULL,
@@ -55,6 +59,14 @@ impl Db {
                  code_hash TEXT PRIMARY KEY,
                  expires INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS invite_codes (
+                 code_hash TEXT PRIMARY KEY,
+                 expires INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 name TEXT PRIMARY KEY,
+                 value NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS shares (
                  viewer TEXT NOT NULL,
                  device TEXT NOT NULL,
@@ -62,11 +74,25 @@ impl Db {
              );",
         )?;
         // Added later.
-        let known =
-            conn.prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'locked'")?.exists([])?;
-        if !known {
-            conn.execute("ALTER TABLE devices ADD COLUMN locked INTEGER NOT NULL DEFAULT 0", [])?;
+        for (table, column, kind) in [
+            ("devices", "locked", "INTEGER NOT NULL DEFAULT 0"),
+            ("devices", "version", "TEXT"),
+            ("devices", "owner", "TEXT"),
+            ("viewers", "id", "TEXT"),
+        ] {
+            let known = "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2";
+            if !tx.prepare(known)?.exists([table, column])? {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), [])?;
+            }
         }
+        let without_id: Vec<String> = tx
+            .prepare("SELECT name FROM viewers WHERE id IS NULL")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for name in without_id {
+            tx.execute("UPDATE viewers SET id = ?2 WHERE name = ?1", params![name, new_id()])?;
+        }
+        tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -74,15 +100,60 @@ impl Db {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn create_enroll_code(&self) -> Result<Secret> {
-        let code = Secret::generate();
+    pub fn settings(&self) -> Result<ServerSettings> {
         let conn = self.conn();
-        conn.execute("DELETE FROM enroll_codes WHERE expires < ?1", [now()])?;
+        let mut query = conn.prepare("SELECT name, value FROM settings")?;
+        let mut settings = ServerSettings::default();
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            match row.get::<_, String>(0)?.as_str() {
+                "offer_updates" => settings.offer_updates = row.get(1)?,
+                "code_minutes" => settings.code_minutes = row.get(1)?,
+                "members_share" => settings.members_share = row.get(1)?,
+                // From a newer version.
+                _ => {}
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn change_setting(&self, setting: ServerSetting) -> Result<()> {
+        let (name, value) = match setting {
+            ServerSetting::OfferUpdates(on) => ("offer_updates", i64::from(on)),
+            ServerSetting::CodeMinutes(minutes) => ("code_minutes", minutes.into()),
+            ServerSetting::MembersShare(on) => ("members_share", on.into()),
+        };
+        self.conn()
+            .execute("INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)", params![name, value])?;
+        Ok(())
+    }
+
+    /// Notes where the server can be reached, for the command line.
+    pub fn set_address(&self, address: SocketAddr) -> Result<()> {
+        let change = "INSERT OR REPLACE INTO settings (name, value) VALUES ('address', ?1)";
+        self.conn().execute(change, [address.to_string()])?;
+        Ok(())
+    }
+
+    /// Where the server was when it last ran. `None` if it has not run yet.
+    pub fn address(&self) -> Result<Option<SocketAddr>> {
+        let query = "SELECT value FROM settings WHERE name = 'address'";
+        let address: Option<String> = self.conn().query_row(query, [], |row| row.get(0)).optional()?;
+        Ok(address.and_then(|address| address.parse().ok()))
+    }
+
+    /// Returns a code that works once, and for how many minutes.
+    pub fn create_code(&self, purpose: Purpose) -> Result<(Secret, u32)> {
+        let minutes = self.settings()?.code_minutes;
+        let code = Secret::generate_code();
+        let table = codes(purpose);
+        let conn = self.conn();
+        conn.execute(&format!("DELETE FROM {table} WHERE expires < ?1"), [now()])?;
         conn.execute(
-            "INSERT INTO enroll_codes (code_hash, expires) VALUES (?1, ?2)",
-            params![hash(&code), now() + ENROLL_CODE_SECONDS],
+            &format!("INSERT INTO {table} (code_hash, expires) VALUES (?1, ?2)"),
+            params![hash(&code.normalized()), now() + i64::from(minutes) * 60],
         )?;
-        Ok(code)
+        Ok((code, minutes))
     }
 
     /// Uses up `code` and creates a device. `None` if the code is unknown, used or expired.
@@ -97,12 +168,12 @@ impl Db {
         let tx = conn.transaction()?;
         let used = tx.execute(
             "DELETE FROM enroll_codes WHERE code_hash = ?1 AND expires >= ?2",
-            params![hash(code), now()],
+            params![hash(&code.normalized()), now()],
         )?;
         if used == 0 {
             return Ok(None);
         }
-        let id = Secret::generate().expose()[..12].to_owned();
+        let id = new_id();
         let key = Secret::generate();
         tx.execute(
             "INSERT INTO devices (id, key_hash, name, os, unattended) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -114,11 +185,19 @@ impl Db {
 
     /// Checks a device's key and records that it is here now. `locked` says that someone there chose to be asked.
     /// The opposite changes nothing: the computer could have lost what they chose.
-    pub fn login_device(&self, id: &str, key: &Secret, os: &str, locked: bool) -> Result<bool> {
+    pub fn login_device(
+        &self,
+        id: &str,
+        key: &Secret,
+        os: &str,
+        version: &str,
+        locked: bool,
+    ) -> Result<bool> {
         let updated = self.conn().execute(
-            "UPDATE devices SET os = ?3, last_seen = ?4, locked = locked OR ?5, unattended = unattended AND NOT ?5
+            "UPDATE devices SET os = ?3, last_seen = ?4, locked = locked OR ?5, unattended = unattended AND NOT ?5,
+                 version = ?6
              WHERE id = ?1 AND key_hash = ?2",
-            params![id, hash(key), os, now(), locked],
+            params![id, hash(key), os, now(), locked, version],
         )?;
         Ok(updated == 1)
     }
@@ -128,12 +207,17 @@ impl Db {
         Ok(())
     }
 
-    /// The devices that `viewer` may see and connect to: all for an admin, otherwise what was shared with them.
+    /// The devices that `viewer` may see and connect to: all for an admin, otherwise their own and what was shared
+    /// with them.
     pub fn devices_for(&self, viewer: &Viewer) -> Result<Vec<Device>> {
         let mut devices = self.devices()?;
         if !viewer.admin {
             let shared = self.shared_with(&viewer.name)?;
-            devices.retain(|device| shared.contains(&device.id));
+            devices.retain_mut(|device| {
+                // Whose it is otherwise is none of their business.
+                device.owner.take_if(|owner| *owner != viewer.id);
+                device.owner.is_some() || shared.contains(&device.id)
+            });
         }
         Ok(devices)
     }
@@ -146,7 +230,68 @@ impl Db {
     }
 
     pub fn may_connect(&self, viewer: &Viewer, device: &str) -> Result<bool> {
-        Ok(viewer.admin || self.shared_with(&viewer.name)?.contains(device))
+        Ok(viewer.admin || self.owns(viewer, device)? || self.shared_with(&viewer.name)?.contains(device))
+    }
+
+    fn owns(&self, viewer: &Viewer, device: &str) -> Result<bool> {
+        let query = "SELECT 1 FROM devices WHERE id = ?1 AND owner = ?2";
+        Ok(self.conn().prepare(query)?.exists([device, viewer.id.as_str()])?)
+    }
+
+    /// Whether `viewer` may choose who else can connect to a device.
+    pub fn may_share(&self, viewer: &Viewer, device: &str) -> Result<bool> {
+        Ok(viewer.admin || (self.settings()?.members_share && self.owns(viewer, device)?))
+    }
+
+    /// Everyone, for `viewer` to choose whom to share with. Says only about the devices that they may share with whom
+    /// those are shared. Empty if there are none.
+    pub fn people_for(&self, viewer: &Viewer) -> Result<Vec<Person>> {
+        let own: HashSet<DeviceId> = if viewer.admin {
+            HashSet::new()
+        } else if self.settings()?.members_share {
+            let devices = self.devices()?.into_iter();
+            devices
+                .filter(|device| device.owner.as_ref() == Some(&viewer.id))
+                .map(|device| device.id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        if !viewer.admin && own.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut people = Vec::new();
+        for Viewer { id, name, admin } in self.viewers()? {
+            let mut shared: Vec<_> = self.shared_with(&name)?.into_iter().collect();
+            shared.retain(|device| viewer.admin || own.contains(device));
+            shared.sort();
+            people.push(Person { id, name, admin, shared });
+        }
+        Ok(people)
+    }
+
+    /// Like [`Self::share`], but with IDs. Changes nothing for an admin, or if one of the two is gone. Also not for
+    /// the owner, who would otherwise keep access when the computer gets another one.
+    pub fn set_shared(&self, person: &str, device: &str, shared: bool) -> Result<()> {
+        let change = if shared {
+            "INSERT OR IGNORE INTO shares (viewer, device)
+             SELECT viewers.name, devices.id FROM viewers, devices
+             WHERE viewers.id = ?1 AND NOT viewers.admin AND devices.id = ?2 AND devices.owner IS NOT viewers.id"
+        } else {
+            "DELETE FROM shares WHERE viewer = (SELECT name FROM viewers WHERE id = ?1) AND device = ?2"
+        };
+        self.conn().execute(change, [person, device])?;
+        Ok(())
+    }
+
+    /// Changes nothing if there is no such person.
+    pub fn set_owner(&self, device: &str, owner: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE devices SET owner = ?2
+             WHERE id = ?1 AND (?2 IS NULL OR EXISTS (SELECT 1 FROM viewers WHERE id = ?2))",
+            params![device, owner],
+        )?;
+        Ok(())
     }
 
     /// Lets a viewer that is not an admin see and connect to a device, or takes that back.
@@ -193,7 +338,8 @@ impl Db {
     pub fn devices(&self) -> Result<Vec<Device>> {
         let conn = self.conn();
         let mut query = conn.prepare(
-            "SELECT id, name, os, unattended, last_seen, locked FROM devices ORDER BY name COLLATE NOCASE, id",
+            "SELECT id, name, os, unattended, last_seen, locked, version, owner FROM devices
+             ORDER BY name COLLATE NOCASE, id",
         )?;
         let rows = query.query_map([], |row| {
             Ok(Device {
@@ -204,6 +350,8 @@ impl Db {
                 online: false,
                 last_seen: row.get(4)?,
                 locked: row.get(5)?,
+                version: row.get(6)?,
+                owner: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -252,42 +400,138 @@ impl Db {
     }
 
     pub fn add_viewer(&self, name: &str, admin: bool) -> Result<Secret> {
-        let token = Secret::generate();
-        let added = self.conn().execute(
-            "INSERT OR IGNORE INTO viewers (name, token_hash, admin) VALUES (?1, ?2, ?3)",
-            params![name, hash(&token), admin],
-        )?;
-        if added == 0 {
-            bail!("there is already a viewer called {name}");
-        }
+        let mut conn = self.conn();
+        // Nobody else can take the name until this is done.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let token = insert_viewer(&tx, name, admin)?
+            .with_context(|| format!("there is already a viewer called {name}"))?;
+        tx.commit()?;
         Ok(token)
+    }
+
+    /// Uses up `code` and adds someone who is not an admin.
+    pub fn join(&self, code: &Secret, name: &str) -> Result<Joined> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let used = tx.execute(
+            "DELETE FROM invite_codes WHERE code_hash = ?1 AND expires >= ?2",
+            params![hash(&code.normalized()), now()],
+        )?;
+        if used == 0 {
+            return Ok(Joined::WrongCode);
+        }
+        // Without a commit, the code can be used again.
+        let Some(token) = insert_viewer(&tx, name, false)? else { return Ok(Joined::NameTaken) };
+        tx.commit()?;
+        Ok(Joined::Yes(token))
     }
 
     pub fn viewer(&self, token: &Secret) -> Result<Option<Viewer>> {
         Ok(self
             .conn()
-            .query_row("SELECT name, admin FROM viewers WHERE token_hash = ?1", [hash(token)], |row| {
-                Ok(Viewer { name: row.get(0)?, admin: row.get(1)? })
-            })
+            .query_row("SELECT id, name, admin FROM viewers WHERE token_hash = ?1", [hash(token)], to_viewer)
             .optional()?)
     }
 
     pub fn viewers(&self) -> Result<Vec<Viewer>> {
         let conn = self.conn();
-        let mut query = conn.prepare("SELECT name, admin FROM viewers ORDER BY name")?;
-        let rows = query.query_map([], |row| Ok(Viewer { name: row.get(0)?, admin: row.get(1)? }))?;
+        let mut query = conn.prepare("SELECT id, name, admin FROM viewers ORDER BY name COLLATE NOCASE")?;
+        let rows = query.query_map([], to_viewer)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Returns whether there is someone with that name.
     pub fn remove_viewer(&self, name: &str) -> Result<bool> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let removed = tx.execute("DELETE FROM viewers WHERE name = ?1", [name])? > 0;
-        // Someone else can get the same name later.
-        tx.execute("DELETE FROM shares WHERE viewer = ?1", [name])?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = delete_viewer(&tx, name)?;
         tx.commit()?;
         Ok(removed)
     }
+
+    /// Like [`Self::remove_viewer`], but never the last admin. Returns whether it was allowed.
+    pub fn remove_person(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if is_last_admin(&tx, id)? {
+            return Ok(false);
+        }
+        let query = "SELECT name FROM viewers WHERE id = ?1";
+        if let Some(name) = tx.query_row(query, [id], |row| row.get::<_, String>(0)).optional()? {
+            delete_viewer(&tx, &name)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Returns whether it was allowed: there always has to be an admin.
+    /// What was shared with someone before they became an admin counts again when they no longer are.
+    pub fn set_admin(&self, id: &str, admin: bool) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !admin && is_last_admin(&tx, id)? {
+            return Ok(false);
+        }
+        tx.execute("UPDATE viewers SET admin = ?2 WHERE id = ?1", params![id, admin])?;
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
+pub enum Joined {
+    Yes(Secret),
+    WrongCode,
+    /// The code still works.
+    NameTaken,
+}
+
+/// The table with the codes for this.
+fn codes(purpose: Purpose) -> &'static str {
+    match purpose {
+        Purpose::Person => "invite_codes",
+        Purpose::Computer => "enroll_codes",
+    }
+}
+
+fn new_id() -> String {
+    Secret::generate().expose()[..12].to_owned()
+}
+
+fn to_viewer(row: &rusqlite::Row<'_>) -> rusqlite::Result<Viewer> {
+    Ok(Viewer { id: row.get(0)?, name: row.get(1)?, admin: row.get(2)? })
+}
+
+/// `None` if the name is taken. Nobody should be able to pass for someone else with a capital letter.
+fn insert_viewer(conn: &Connection, name: &str, admin: bool) -> Result<Option<Secret>> {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM viewers")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    if names.iter().any(|other| other.to_lowercase() == name.to_lowercase()) {
+        return Ok(None);
+    }
+    let token = Secret::generate();
+    let added = conn.execute(
+        "INSERT OR IGNORE INTO viewers (id, name, token_hash, admin) VALUES (?1, ?2, ?3, ?4)",
+        params![new_id(), name, hash(&token), admin],
+    )?;
+    Ok((added > 0).then_some(token))
+}
+
+fn delete_viewer(conn: &Connection, name: &str) -> Result<bool> {
+    conn.execute(
+        "UPDATE devices SET owner = NULL WHERE owner = (SELECT id FROM viewers WHERE name = ?1)",
+        [name],
+    )?;
+    // Someone else can get the same name later.
+    conn.execute("DELETE FROM shares WHERE viewer = ?1", [name])?;
+    Ok(conn.execute("DELETE FROM viewers WHERE name = ?1", [name])? > 0)
+}
+
+fn is_last_admin(conn: &Connection, id: &str) -> Result<bool> {
+    let query =
+        "SELECT 1 FROM viewers WHERE id = ?1 AND admin AND (SELECT count(*) FROM viewers WHERE admin) = 1";
+    Ok(conn.prepare(query)?.exists([id])?)
 }
 
 fn hash(secret: &Secret) -> String {
@@ -302,21 +546,26 @@ fn now() -> i64 {
 mod tests {
     use super::*;
 
+    fn add_viewer(db: &Db, name: &str, admin: bool) -> Viewer {
+        let token = db.add_viewer(name, admin).unwrap();
+        db.viewer(&token).unwrap().unwrap()
+    }
+
     #[test]
     fn enroll_code_works_once() {
         let db = Db::in_memory().unwrap();
-        let code = db.create_enroll_code().unwrap();
+        let code = db.create_code(Purpose::Computer).unwrap().0;
         let (id, key) = db.enroll(&code, "pc", "Linux", Access::Ask).unwrap().unwrap();
         assert!(db.enroll(&code, "other", "Linux", Access::Ask).unwrap().is_none());
-        assert!(db.login_device(&id, &key, "Linux", false).unwrap());
-        assert!(!db.login_device(&id, &Secret::generate(), "Linux", false).unwrap());
+        assert!(db.login_device(&id, &key, "Linux", "1.0.0", false).unwrap());
+        assert!(!db.login_device(&id, &Secret::generate(), "Linux", "1.0.0", false).unwrap());
         assert_eq!(db.device_access(&id).unwrap(), Some(Access::Ask));
     }
 
     #[test]
     fn someone_at_the_computer_has_the_last_word() {
         let db = Db::in_memory().unwrap();
-        let code = db.create_enroll_code().unwrap();
+        let code = db.create_code(Purpose::Computer).unwrap().0;
         let (id, key) = db.enroll(&code, "pc", "Linux", Access::Unattended).unwrap().unwrap();
         let now = || (db.devices().unwrap()[0].access, db.devices().unwrap()[0].locked);
         // An admin can change it either way at first.
@@ -330,10 +579,10 @@ mod tests {
         db.choose_access(&id, Access::Unattended).unwrap();
         assert_eq!(now(), (Access::Unattended, false));
         // Chosen while the server could not be reached.
-        assert!(db.login_device(&id, &key, "Linux", true).unwrap());
+        assert!(db.login_device(&id, &key, "Linux", "1.0.0", true).unwrap());
         assert_eq!(now(), (Access::Ask, true));
         // The computer has forgotten it.
-        assert!(db.login_device(&id, &key, "Linux", false).unwrap());
+        assert!(db.login_device(&id, &key, "Linux", "1.0.0", false).unwrap());
         assert_eq!(now(), (Access::Ask, true));
     }
 
@@ -343,7 +592,9 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE devices (id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, name TEXT NOT NULL,
                  os TEXT NOT NULL, unattended INTEGER NOT NULL, last_seen INTEGER);
-             INSERT INTO devices VALUES ('a', 'h', 'pc', 'Linux', 1, NULL);",
+             INSERT INTO devices VALUES ('a', 'h', 'pc', 'Linux', 1, NULL);
+             CREATE TABLE viewers (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, admin INTEGER NOT NULL);
+             INSERT INTO viewers VALUES ('me', 'h', 1), ('guest', 'i', 0);",
         )
         .unwrap();
         let db = Db::init(Db::init(conn).unwrap().0.into_inner().unwrap()).unwrap();
@@ -351,12 +602,17 @@ mod tests {
             (db.devices().unwrap()[0].access, db.devices().unwrap()[0].locked),
             (Access::Unattended, false)
         );
+        let ids: HashSet<_> = db.viewers().unwrap().into_iter().map(|viewer| viewer.id).collect();
+        assert!(ids.len() == 2 && ids.iter().all(|id| id.len() == 12), "{ids:?}");
+        // They stay the same.
+        let db = Db::init(db.0.into_inner().unwrap()).unwrap();
+        assert!(db.viewers().unwrap().iter().all(|viewer| ids.contains(&viewer.id)));
     }
 
     #[test]
     fn expired_code_is_refused() {
         let db = Db::in_memory().unwrap();
-        let code = db.create_enroll_code().unwrap();
+        let code = db.create_code(Purpose::Computer).unwrap().0;
         db.conn().execute("UPDATE enroll_codes SET expires = 1", []).unwrap();
         assert!(db.enroll(&code, "pc", "Linux", Access::Ask).unwrap().is_none());
     }
@@ -365,14 +621,12 @@ mod tests {
     fn others_only_see_what_is_shared_with_them() {
         let db = Db::in_memory().unwrap();
         let add = |name: &str| {
-            let code = db.create_enroll_code().unwrap();
+            let code = db.create_code(Purpose::Computer).unwrap().0;
             db.enroll(&code, name, "Linux", Access::Ask).unwrap().unwrap().0
         };
         let (pc, den, other_den) = (add("PC"), add("den"), add("Den"));
-        let admin = Viewer { name: "me".into(), admin: true };
-        let guest = Viewer { name: "guest".into(), admin: false };
-        db.add_viewer("me", true).unwrap();
-        db.add_viewer("guest", false).unwrap();
+        let admin = add_viewer(&db, "me", true);
+        let guest = add_viewer(&db, "guest", false);
         let seen = |viewer: &Viewer| -> Vec<_> {
             db.devices_for(viewer).unwrap().into_iter().map(|device| device.id).collect()
         };
@@ -398,7 +652,7 @@ mod tests {
         assert_eq!(seen(&guest), [pc]);
         // Whoever gets the name next starts with nothing.
         db.remove_viewer("guest").unwrap();
-        db.add_viewer("guest", false).unwrap();
+        let guest = add_viewer(&db, "guest", false);
         assert!(seen(&guest).is_empty());
     }
 
@@ -407,7 +661,7 @@ mod tests {
         let dir = std::env::temp_dir().join(Secret::generate().expose());
         let db = Db::open(&dir.join("server.db")).unwrap();
         let other = Db::open(&dir.join("server.db")).unwrap();
-        let code = db.create_enroll_code().unwrap();
+        let code = db.create_code(Purpose::Computer).unwrap().0;
         db.enroll(&code, "pc", "Linux", Access::Ask).unwrap().unwrap();
         let mut left = 0;
         for _ in 0..200 {
@@ -433,8 +687,127 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let token = db.add_viewer("me", true).unwrap();
         assert!(db.add_viewer("me", false).is_err());
-        assert_eq!(db.viewer(&token).unwrap(), Some(Viewer { name: "me".into(), admin: true }));
+        assert!(db.add_viewer("Me", false).is_err());
+        let me = db.viewer(&token).unwrap().unwrap();
+        assert_eq!((me.name.as_str(), me.admin), ("me", true));
         assert!(db.remove_viewer("me").unwrap());
         assert_eq!(db.viewer(&token).unwrap(), None);
+    }
+
+    #[test]
+    fn invite_codes_work_once_and_only_for_people() {
+        let db = Db::in_memory().unwrap();
+        db.add_viewer("Me", true).unwrap();
+        let (code, minutes) = db.create_code(Purpose::Person).unwrap();
+        assert_eq!(minutes, 60);
+        assert!(db.enroll(&code, "pc", "Linux", Access::Ask).unwrap().is_none());
+        // Can be tried again with another name.
+        assert!(matches!(db.join(&code, "me").unwrap(), Joined::NameTaken));
+        let typed = Secret::from(code.expose().to_uppercase().replace('-', ""));
+        let Joined::Yes(token) = db.join(&typed, "Anna").unwrap() else { panic!("refused") };
+        let anna = db.viewer(&token).unwrap().unwrap();
+        assert_eq!((anna.name.as_str(), anna.admin), ("Anna", false));
+        assert!(matches!(db.join(&code, "Ben").unwrap(), Joined::WrongCode));
+
+        let (code, _) = db.create_code(Purpose::Computer).unwrap();
+        assert!(matches!(db.join(&code, "Ben").unwrap(), Joined::WrongCode));
+        let (code, _) = db.create_code(Purpose::Person).unwrap();
+        db.conn().execute("UPDATE invite_codes SET expires = 1", []).unwrap();
+        assert!(matches!(db.join(&code, "Ben").unwrap(), Joined::WrongCode));
+    }
+
+    #[test]
+    fn owners_share_only_their_own_computers() {
+        let db = Db::in_memory().unwrap();
+        let [pc, den] = ["pc", "den"].map(|name| {
+            let (code, _) = db.create_code(Purpose::Computer).unwrap();
+            db.enroll(&code, name, "Linux", Access::Ask).unwrap().unwrap().0
+        });
+        let admin = add_viewer(&db, "me", true);
+        let [anna, ben] = ["Anna", "Ben"].map(|name| add_viewer(&db, name, false));
+        assert!(db.people_for(&anna).unwrap().is_empty());
+        db.set_owner(&pc, Some(&anna.id)).unwrap();
+        db.set_owner(&den, Some("nobody")).unwrap();
+        assert_eq!(db.devices().unwrap().iter().filter(|device| device.owner.is_some()).count(), 1);
+        assert!(db.may_connect(&anna, &pc).unwrap() && !db.may_connect(&anna, &den).unwrap());
+        assert!(db.may_share(&anna, &pc).unwrap() && !db.may_share(&anna, &den).unwrap());
+        assert!(!db.may_share(&ben, &pc).unwrap() && db.may_share(&admin, &den).unwrap());
+
+        db.set_shared(&ben.id, &pc, true).unwrap();
+        db.set_shared(&ben.id, &den, true).unwrap();
+        db.set_shared(&admin.id, &pc, true).unwrap();
+        assert!(db.shared_with("me").unwrap().is_empty());
+        // Or they would keep it when someone else becomes the owner.
+        db.set_shared(&anna.id, &pc, true).unwrap();
+        assert!(db.shared_with("Anna").unwrap().is_empty());
+        // Neither learns more than they need.
+        let shown = |viewer| {
+            let people = db.people_for(viewer).unwrap().into_iter();
+            people.map(|person| (person.name, person.shared.len())).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&anna), [("Anna".into(), 0), ("Ben".into(), 1), ("me".into(), 0)]);
+        assert_eq!(shown(&admin)[1], ("Ben".into(), 2));
+        assert!(shown(&ben).is_empty());
+        assert!(db.devices_for(&ben).unwrap().iter().all(|device| device.owner.is_none()));
+
+        db.change_setting(ServerSetting::MembersShare(false)).unwrap();
+        assert!(!db.may_share(&anna, &pc).unwrap() && shown(&anna).is_empty());
+        // What is shared already stays, and so does their own computer.
+        assert!(db.may_connect(&ben, &pc).unwrap() && db.may_connect(&anna, &pc).unwrap());
+        db.remove_viewer("Anna").unwrap();
+        assert!(db.devices().unwrap().iter().all(|device| device.owner.is_none()));
+    }
+
+    #[test]
+    fn there_is_always_an_admin() {
+        let db = Db::in_memory().unwrap();
+        let (me, anna) = (add_viewer(&db, "me", true), add_viewer(&db, "Anna", false));
+        assert!(!db.set_admin(&me.id, false).unwrap() && !db.remove_person(&me.id).unwrap());
+        assert!(db.set_admin(&anna.id, true).unwrap() && db.set_admin(&me.id, false).unwrap());
+        assert!(!db.remove_person(&anna.id).unwrap() && db.remove_person(&me.id).unwrap());
+        assert_eq!(db.viewers().unwrap(), [Viewer { admin: true, ..anna }]);
+    }
+
+    #[test]
+    fn settings_are_kept() {
+        let db = Db::in_memory().unwrap();
+        assert_eq!(db.settings().unwrap(), ServerSettings::default());
+        db.change_setting(ServerSetting::OfferUpdates(false)).unwrap();
+        db.change_setting(ServerSetting::CodeMinutes(1440)).unwrap();
+        let settings = ServerSettings { offer_updates: false, code_minutes: 1440, members_share: true };
+        assert_eq!(db.settings().unwrap(), settings);
+        assert_eq!(db.create_code(Purpose::Person).unwrap().1, 1440);
+        assert_eq!(db.address().unwrap(), None);
+        let address = "[fd7a:115c:a1e0::1]:9000".parse().unwrap();
+        db.set_address(address).unwrap();
+        assert_eq!((db.address().unwrap(), db.settings().unwrap()), (Some(address), settings));
+    }
+
+    #[test]
+    fn several_can_open_a_database_from_before_together() {
+        for _ in 0..20 {
+            let dir = std::env::temp_dir().join(Secret::generate().expose());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("server.db");
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE viewers (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, admin INTEGER NOT NULL);
+                 INSERT INTO viewers VALUES ('me', 'h', 1);",
+            )
+            .unwrap();
+            drop(old);
+            let together = std::sync::Barrier::new(4);
+            let ids: HashSet<PersonId> = std::thread::scope(|scope| {
+                let open = || {
+                    together.wait();
+                    Db::open(&path).unwrap().viewers().unwrap().remove(0).id
+                };
+                let threads: Vec<_> = (0..4).map(|_| scope.spawn(open)).collect();
+                threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(ids.len(), 1);
+        }
     }
 }

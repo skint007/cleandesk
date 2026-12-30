@@ -172,6 +172,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
         os: os_name(),
         address: address.to_owned(),
         locked: config.ask_first,
+        version: env!("CARGO_PKG_VERSION").into(),
     };
     let (reply, (mut reader, writer)) = net::ask(&config.server, DIRECTORY_VERSION, &login).await?;
     match reply {

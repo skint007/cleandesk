@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::native::wide;
-use super::tray::{Choice, Entry, Status, Tray};
+use super::tray::{Choice, Entry, PROGRAM, Status, Tray};
 use super::windows_notice::{dpi_aware, prefers_dark};
 use crate::lock;
 
@@ -130,7 +130,7 @@ impl Icon {
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = WM_ICON;
         // With an end, and room for names of any length.
-        let tip = wide(&format!("CleanDesk: {}", status.title()));
+        let tip = wide(&format!("{PROGRAM}: {}", status.title()));
         let length = (tip.len() - 1).min(data.szTip.len() - 1);
         data.szTip[..length].copy_from_slice(&tip[..length]);
         unsafe {
