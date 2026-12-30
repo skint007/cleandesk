@@ -18,16 +18,16 @@ pub fn start(backend: ClipboardBackend) {
             Ok(clipboard) => clipboard,
             Err(e) => return warn!("the clipboard is not available: {e:#}"),
         };
-        while runtime.block_on(backend.period_after(None)).is_some() {
-            // What was copied before does not count.
+        while let Some(Some(period)) = runtime.block_on(backend.period_after(None)) {
+            // What was copied before this period does not count.
             let mut seen = change_count();
             let mut latest = seen;
-            while let Some(period) = backend.period() {
+            while backend.period() == Some(period) {
                 let next = async { tokio::time::timeout(INTERVAL, backend.received()).await };
                 match runtime.block_on(next) {
                     Ok(Some(text)) => {
                         if !clipboard.write(text) {
-                            backend.forget();
+                            backend.not_set();
                         }
                         seen = change_count();
                         latest = seen;

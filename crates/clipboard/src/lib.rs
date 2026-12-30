@@ -13,26 +13,37 @@ use tracing::info;
 pub struct Filter {
     /// What last went in either direction, so that text does not travel back to where it came from.
     last: Option<String>,
+    /// What `last` was before the text that was received last, unless something was copied since.
+    before: Option<Option<String>>,
 }
 
 impl Filter {
     /// What to send to the other computer after `text` was copied on this one.
     pub fn copied(&mut self, text: String) -> Option<String> {
-        usable(text).filter(|text| self.last.as_ref() != Some(text)).inspect(|text| self.remember(text))
+        let text = usable(text).filter(|text| self.last.as_ref() != Some(text))?;
+        self.last = Some(text.clone());
+        self.before = None;
+        Some(text)
     }
 
     /// What to put on this computer's clipboard after `text` came from the other one.
     pub fn received(&mut self, text: String) -> Option<String> {
-        usable(text).inspect(|text| self.remember(text))
+        let text = usable(text)?;
+        self.before = Some(self.last.replace(text.clone()));
+        Some(text)
+    }
+
+    /// To be called if the text from [`Self::received`] did not get to the clipboard. What was there before
+    /// still is.
+    pub fn not_set(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.last = before;
+        }
     }
 
     /// Any text is new from now on.
     pub fn forget(&mut self) {
-        self.last = None;
-    }
-
-    fn remember(&mut self, text: &str) {
-        self.last = Some(text.to_owned());
+        *self = Self::default();
     }
 }
 
@@ -63,6 +74,20 @@ mod tests {
         assert_eq!(filter.copied("a\nb".into()).as_deref(), Some("a\nb"));
         filter.forget();
         assert_eq!(filter.copied("a\nb".into()).as_deref(), Some("a\nb"));
+    }
+
+    #[test]
+    fn text_that_could_not_be_set() {
+        let mut filter = Filter::default();
+        filter.received("old".into());
+        filter.received("new".into());
+        filter.not_set();
+        // Still there, so it is nothing new. The other one is, if somebody copies it here.
+        assert_eq!(filter.copied("old".into()), None);
+        assert_eq!(filter.copied("new".into()).as_deref(), Some("new"));
+        // Too late to matter.
+        filter.not_set();
+        assert_eq!(filter.copied("new".into()), None);
     }
 
     #[test]

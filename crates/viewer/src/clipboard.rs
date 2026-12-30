@@ -39,8 +39,7 @@ impl LocalClipboard {
                         if let Some(text) = filter.received(text)
                             && !clipboard.write(text)
                         {
-                            // It is not there, so it is new if it is copied here.
-                            filter.forget();
+                            filter.not_set();
                         }
                     }
                     Request::Read { session } => {

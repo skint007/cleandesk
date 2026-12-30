@@ -105,12 +105,11 @@ impl ClipboardBackend {
         });
     }
 
-    /// To be called if text from [`Self::received`] did not get to the clipboard, so that it counts as new when it
-    /// is copied here.
+    /// To be called if text from [`Self::received`] did not get to the clipboard.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    pub fn forget(&self) {
+    pub fn not_set(&self) {
         self.0.send_if_modified(|state| {
-            state.filter.forget();
+            state.filter.not_set();
             false
         });
     }
