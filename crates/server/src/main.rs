@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -94,8 +95,10 @@ async fn main() -> Result<()> {
         Command::EnrollCode => {
             let code = db.create_code(Purpose::Computer)?.0;
             println!("{}", code.expose());
-            // Not where a script would read the code.
-            eprintln!("{}", enroll_help(reachable(db.address()?), code.expose()));
+            // Only for people. A script should not have the code in its log.
+            if std::io::stdout().is_terminal() {
+                println!("{}", enroll_help(reachable(db.address()?), code.expose()));
+            }
         }
         Command::Invite => println!("{}", db.create_code(Purpose::Person)?.0.expose()),
         Command::AddViewer { name, admin } => println!("{}", db.add_viewer(&name, admin)?.expose()),

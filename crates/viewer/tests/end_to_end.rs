@@ -697,3 +697,13 @@ async fn codes_cannot_be_guessed() {
     let refused = cleandesk_agent::enroll(&world.server, code, "pc".into(), Access::Ask).await.unwrap_err();
     assert!(refused.to_string().contains("too many"), "{refused}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_a_newer_server_says_so() {
+    // The viewer then looks for updates there.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap().to_string();
+    tokio::spawn(net::listen(listener, DIRECTORY_VERSION + 1, |_: Login, _, _| async { Ok(()) }));
+    let error = join(&server, Secret::generate_code(), "Anna".into()).await.unwrap_err();
+    assert!(error.is::<net::VersionMismatch>(), "{error:#}");
+}

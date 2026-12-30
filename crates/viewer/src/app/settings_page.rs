@@ -1,5 +1,6 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
+use cleandesk_proto::net::VersionMismatch;
 use cleandesk_proto::{
     Device, Kind, Person, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings, ViewerToServer, You,
 };
@@ -132,7 +133,7 @@ impl App {
         let server = egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address");
         field(ui, "Server", server);
         // A code works only once, and is typed by hand.
-        let hidden = self.form.key.trim().len() > CODE_LENGTH;
+        let hidden = is_long(&self.form.key, ui);
         let hint = if self.settings.is_some() { "Leave empty to keep the current one" } else { "" };
         let key = egui::TextEdit::singleline(&mut self.form.key).password(hidden).hint_text(hint);
         field(ui, "Invite code or access token", key);
@@ -162,11 +163,6 @@ impl App {
         if submit && let Some(key) = key {
             self.notice = None;
             if kind == Some(Kind::Code) {
-                if self.settings.is_none() {
-                    // Already now, because a newer version may be what is missing. Each time, because the address may
-                    // have been wrong before.
-                    self.updates = Some(Updates::follow(&server, self.wake.clone()));
-                }
                 let (tx, answer) = oneshot::channel();
                 let (to, wake) = (server.clone(), self.wake.clone());
                 self.joining = Some(Joining { server, name: name.clone(), answer });
@@ -191,7 +187,13 @@ impl App {
         let Some(Joining { server, name, .. }) = self.joining.take() else { return };
         match answer {
             Ok(token) => self.use_server(server, token, name),
-            Err(e) => self.notice = Some(format!("Could not use the invite code: {e:#}")),
+            Err(e) => {
+                if e.is::<VersionMismatch>() {
+                    // That server has what is missing, not the one that we use so far.
+                    self.updates = Some(Updates::follow(&server, self.wake.clone()));
+                }
+                self.notice = Some(format!("Could not use the invite code: {e:#}"));
+            }
         }
     }
 
@@ -467,6 +469,16 @@ impl App {
             }
         });
     }
+}
+
+/// Whether a key is too long for a code, so that nobody should see it. Also if it is only just being pasted.
+fn is_long(key: &str, ui: &Ui) -> bool {
+    let pasted = |event: &egui::Event| match event {
+        egui::Event::Paste(text) => text.trim().len(),
+        _ => 0,
+    };
+    let pasted: usize = ui.input(|i| i.events.iter().map(pasted).sum());
+    key.trim().len() + pasted > CODE_LENGTH
 }
 
 fn version() -> String {
