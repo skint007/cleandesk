@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToViewer, CLIPBOARD_LIMIT, InputEvent, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
-    ViewerToAgent,
+    ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
 use openh264::decoder::Decoder;
@@ -19,6 +19,7 @@ use crate::files::Files;
 
 /// Agents send at most 3840. Graphics cards have a limit too, and going over it is fatal.
 const MAX_SIDE: usize = 4096;
+const MAX_SCREENS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
@@ -89,7 +90,7 @@ impl Session {
                         Ok(reason) => reason,
                         Err(e) => format!("{e:#}"),
                     };
-                lock(&shared).phase = Phase::Ended(reason);
+                lock(&shared).phase = Phase::Ended(shortened(reason));
                 wake();
             }
         })
@@ -212,6 +213,9 @@ async fn run(
                     continue;
                 }
                 AgentToViewer::Screens { all, selected } => {
+                    if all.len() > MAX_SCREENS {
+                        bail!("the computer says that it has {} screens", all.len());
+                    }
                     let mut shared = lock(shared);
                     shared.screens = Screens { all, selected: selected as usize };
                     // That was on the screen before. A new position follows.
@@ -269,8 +273,9 @@ fn decode(
     while let Some((screen, data)) = video.blocking_recv() {
         if let Some(yuv) = decoder.decode(&data)? {
             let (width, height) = yuv.dimensions();
-            if width.max(height) > MAX_SIDE {
-                bail!("the picture is too large ({width}x{height})");
+            // An empty one would be fatal for the graphics library, just as one that is too large.
+            if width.max(height) > MAX_SIDE || width.min(height) == 0 {
+                bail!("the picture has an impossible size ({width}x{height})");
             }
             // Ready to show, so that the window does not have to convert it.
             let mut image = ColorImage::filled([width, height], Color32::TRANSPARENT);

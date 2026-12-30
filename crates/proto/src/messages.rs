@@ -23,6 +23,18 @@ impl Hello {
     }
 }
 
+/// Shortens text from another computer that is only there to be read, such as an error. Showing millions of
+/// characters would take all of the memory. Keeps the end too, because that is often the reason.
+pub fn shortened(text: String) -> String {
+    const EACH_END: usize = 250;
+    let start = text.char_indices().nth(EACH_END).map(|(index, _)| index);
+    let end = text.char_indices().nth_back(EACH_END - 1).map(|(index, _)| index);
+    match (start, end) {
+        (Some(start), Some(end)) if start < end => format!("{}…{}", &text[..start], &text[end..]),
+        _ => text,
+    }
+}
+
 /// Whether someone at the computer has to approve each session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Access {
@@ -369,4 +381,20 @@ pub enum MouseButton {
     Middle,
     Back,
     Forward,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_texts_keep_both_ends() {
+        for length in [0, 1, 250, 251, 499, 500] {
+            assert_eq!(shortened("ä".repeat(length)), "ä".repeat(length));
+        }
+        let long = format!("/{}: access denied", "folder/".repeat(100_000));
+        let short = shortened(long);
+        assert!(short.starts_with("/folder/") && short.ends_with("access denied"));
+        assert_eq!(short.chars().count(), 501);
+    }
 }

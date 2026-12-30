@@ -95,6 +95,59 @@ async fn an_interrupted_file_is_removed() {
     assert_eq!(names(to.path()), ["complete"]);
 }
 
+/// What comes of these messages, and what is in the folder afterwards.
+async fn receive_all(msgs: Vec<FileMsg>) -> (Result<Received>, Vec<String>) {
+    let to = dir();
+    let (mut here, mut there) = duplex(1000);
+    let sending = tokio::spawn(async move {
+        for msg in msgs {
+            if write_msg(&mut here, &msg).await.is_err() {
+                return;
+            }
+        }
+    });
+    let result = receive(to.path().to_owned(), &mut there, |_| ()).await;
+    drop(there);
+    sending.await.unwrap();
+    (result, names(to.path()))
+}
+
+#[tokio::test]
+async fn the_other_side_cannot_fill_the_disk() {
+    let file = || FileMsg::File { name: "small".into(), modified: None };
+    let mut msgs = vec![FileMsg::Total(10), file()];
+    msgs.extend((0..300).map(|_| FileMsg::Data(vec![0; CHUNK])));
+    let (result, names) = receive_all(msgs).await;
+    assert!(result.unwrap_err().to_string().contains("much more"));
+    assert_eq!(names, [""; 0]);
+    let (result, _) = receive_all(vec![FileMsg::Total(u64::MAX / 2)]).await;
+    assert!(result.unwrap_err().to_string().contains("not enough space"));
+    // Not the way out of it either.
+    let (result, _) = receive_all(vec![FileMsg::Total(10), file(), FileMsg::End, FileMsg::Total(99)]).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn endless_names_are_refused() {
+    let started = std::time::Instant::now();
+    let name = "x".repeat(300_000);
+    let (result, names) = receive_all(vec![FileMsg::File { name, modified: None }]).await;
+    assert!(result.is_err() && names.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn very_deep_folders_are_left_out() {
+    let (from, to) = (dir(), dir());
+    let mut deepest = from.path().join("top");
+    for _ in 0..230 {
+        deepest.push("d");
+    }
+    fs::create_dir_all(&deepest).unwrap();
+    let received = transfer(vec![from.path().join("top")], to.path()).await.unwrap();
+    assert!(received.note.unwrap().contains("too many folders"));
+}
+
 #[tokio::test]
 async fn unreadable_items_are_mentioned() {
     let (from, to) = (dir(), dir());

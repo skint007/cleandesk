@@ -3,7 +3,7 @@ use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use anyhow::{Context, Result};
 use cleandesk_proto::{Entry, Listing};
 
-const MAX_ENTRIES: usize = 10_000;
+pub const MAX_ENTRIES: usize = 10_000;
 
 /// Lists a folder, or the user's own one. An empty path means the list of drives on Windows.
 pub fn list(folder: Option<&str>) -> Result<Listing> {
@@ -15,7 +15,11 @@ pub fn list(folder: Option<&str>) -> Result<Listing> {
     let mut entries = Vec::new();
     let mut incomplete = false;
     let found = std::fs::read_dir(&folder).with_context(|| format!("could not open {}", folder.display()))?;
-    for entry in found.flatten() {
+    for entry in found {
+        let Ok(entry) = entry else {
+            incomplete = true;
+            continue;
+        };
         if entries.len() == MAX_ENTRIES {
             incomplete = true;
             break;

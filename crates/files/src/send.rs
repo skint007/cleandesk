@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use cleandesk_proto::{FileMsg, write_msg};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWrite};
@@ -88,6 +88,9 @@ fn name_of(path: &Path) -> String {
     }
 }
 
+/// Each folder needs some of the stack while its contents are looked at.
+const MAX_DEPTH: usize = 200;
+
 enum Step {
     Enter(String),
     File(PathBuf),
@@ -105,7 +108,7 @@ impl Plan {
     fn new(items: &[PathBuf], waiting: Weak<()>) -> Result<Self> {
         let mut plan = Self { steps: Vec::new(), total: 0, skipped: Skipped::default(), waiting };
         for item in items {
-            if let Err(e) = plan.add(item, true) {
+            if let Err(e) = plan.add(item, 0) {
                 plan.skipped.add(item, &e);
             }
             if plan.waiting.strong_count() == 0 {
@@ -118,7 +121,12 @@ impl Plan {
         Ok(plan)
     }
 
-    fn add(&mut self, path: &Path, chosen: bool) -> Result<()> {
+    /// `depth` is 0 for what was chosen, and goes up with every folder around it.
+    fn add(&mut self, path: &Path, depth: usize) -> Result<()> {
+        let chosen = depth == 0;
+        if depth > MAX_DEPTH {
+            bail!("it is inside too many folders");
+        }
         let details = std::fs::metadata(path)?;
         if details.is_file() {
             // Now rather than later, so that a single file that cannot be read is an error.
@@ -134,12 +142,18 @@ impl Plan {
             }
             let entries = std::fs::read_dir(path)?;
             self.steps.push(Step::Enter(name_of(path)));
-            for entry in entries.flatten() {
+            for entry in entries {
                 if self.waiting.strong_count() == 0 {
                     break;
                 }
-                let path = entry.path();
-                if let Err(e) = self.add(&path, false) {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(e) => {
+                        self.skipped.add(path, &anyhow!("could not read all of it: {e}"));
+                        continue;
+                    }
+                };
+                if let Err(e) = self.add(&path, depth + 1) {
                     self.skipped.add(&path, &e);
                 }
             }

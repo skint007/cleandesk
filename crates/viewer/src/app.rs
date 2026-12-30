@@ -444,8 +444,12 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    fn logic(&mut self, _: &egui::Context, _: &mut eframe::Frame) {
+        // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(remote) = &mut self.remote {
             let phase = remote.session.phase();
@@ -651,7 +655,7 @@ impl Remote {
     fn toggle_files(&mut self) {
         self.show_files = !self.show_files;
         if self.files.is_none() {
-            let downloads = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+            let downloads = downloads(dirs::download_dir(), dirs::home_dir());
             self.files = self.session.files(self.wake.clone(), downloads);
             if let Some(files) = &self.files {
                 files.open(None);
@@ -734,6 +738,13 @@ impl Remote {
     }
 }
 
+/// Where files from the other computer go. Never the home folder itself: that computer chooses the names, and
+/// there are some that a program there would run or trust, such as `.profile`.
+fn downloads(chosen: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    let home = home.unwrap_or_default();
+    chosen.filter(|folder| *folder != home).unwrap_or_else(|| home.join("Downloads"))
+}
+
 impl Fps {
     fn update(&mut self, total: u64) {
         let elapsed = self.since.elapsed().as_secs_f64();
@@ -810,6 +821,15 @@ fn last_seen(seen: Option<i64>, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_never_go_to_the_home_folder_itself() {
+        let home = || Some(PathBuf::from("/home/anna"));
+        assert_eq!(downloads(Some("/data/new".into()), home()), PathBuf::from("/data/new"));
+        assert_eq!(downloads(None, home()), PathBuf::from("/home/anna/Downloads"));
+        // How people turn the separate folder off.
+        assert_eq!(downloads(Some("/home/anna/".into()), home()), PathBuf::from("/home/anna/Downloads"));
+    }
 
     #[test]
     fn last_seen_text() {

@@ -135,7 +135,7 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
     tokio::spawn(update::follow(agent.clone()));
     let sessions = net::listen(listener, SESSION_VERSION, {
         let agent = agent.clone();
-        move |first, halves| session::serve(agent.clone(), first, halves)
+        move |first, halves, place| session::serve(agent.clone(), first, halves, place)
     });
     tokio::select! {
         never = sessions => match never {},

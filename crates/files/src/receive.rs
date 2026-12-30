@@ -3,11 +3,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::{FileMsg, Secret, read_msg};
+use cleandesk_proto::{FileMsg, Secret, read_msg, shortened};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 
-use crate::{Progress, TRANSFER_LIMIT};
+use crate::{MAX_NAME, Progress, TRANSFER_LIMIT};
+
+const MAX_ITEMS: usize = 1_000_000;
+/// Left free, because systems do not work well with a full disk.
+const RESERVE: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Received {
@@ -31,12 +35,23 @@ pub async fn receive(
     let mut file: Option<Incoming> = None;
     // The folders that we are in, from the outside in.
     let mut inside: Vec<PathBuf> = Vec::new();
+    let mut items = 0;
+    let mut limit = most(0);
     loop {
         let msg = read_msg(input, TRANSFER_LIMIT).await?;
         let current = inside.last().unwrap_or(&folder);
         match msg {
-            FileMsg::Total(total) => progress.total = total,
+            // Only at the start, so that it cannot be raised later.
+            FileMsg::Total(total) if progress == Progress::default() && items == 0 => {
+                progress.total = total;
+                let space = available(&folder).unwrap_or(u64::MAX).saturating_sub(RESERVE);
+                if total > space {
+                    bail!("there is not enough space in {}", folder.display());
+                }
+                limit = most(total).min(space);
+            }
             FileMsg::Folder { name } if file.is_none() => {
+                count(&mut items, &name)?;
                 let path = create_folder(current, &safe_name(&name, cfg!(windows)))?;
                 if inside.is_empty() {
                     saved.push(path.clone());
@@ -44,11 +59,15 @@ pub async fn receive(
                 inside.push(path);
             }
             FileMsg::File { name, modified } if file.is_none() => {
+                count(&mut items, &name)?;
                 file = Some(Incoming::create(current, &name, modified).await?);
             }
             FileMsg::Data(data) => {
-                file.as_mut().context("contents without a file")?.write(&data).await?;
                 progress.done += data.len() as u64;
+                if progress.done > limit {
+                    bail!("the other side sent much more than it had announced");
+                }
+                file.as_mut().context("contents without a file")?.write(&data).await?;
             }
             FileMsg::End => match file.take() {
                 Some(file) => {
@@ -60,13 +79,53 @@ pub async fn receive(
                 None => _ = inside.pop().context("the end of nothing")?,
             },
             FileMsg::Done { note } if file.is_none() && inside.is_empty() => {
-                return Ok(Received { saved, note });
+                return Ok(Received { saved, note: note.map(shortened) });
             }
-            FileMsg::Failed(reason) => bail!(reason),
+            FileMsg::Failed(reason) => bail!(shortened(reason)),
             _ => bail!("the other side sent files in the wrong order"),
         }
         on_progress(progress);
     }
+}
+
+/// How much can still be written there. `None` if the system does not say.
+fn available(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    return rustix::fs::statvfs(folder).ok().map(|space| space.f_bavail.saturating_mul(space.f_frsize));
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let folder: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0;
+        // SAFETY: the path ends with a zero, and there is room for the one number that we ask for.
+        let known = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                folder.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (known != 0).then_some(free)
+    }
+}
+
+/// Files can grow while they are being sent, so the total is not exact. But it must not be possible to fill the
+/// disk with a small file.
+fn most(announced: u64) -> u64 {
+    announced.saturating_add(announced / 4).saturating_add(64 * 1024 * 1024)
+}
+
+fn count(items: &mut usize, name: &str) -> Result<()> {
+    *items += 1;
+    if *items > MAX_ITEMS {
+        bail!("there are more than {MAX_ITEMS} files and folders");
+    }
+    // No system allows names that are anywhere near as long.
+    if name.len() > MAX_NAME {
+        bail!("the other side sent a name of {} bytes", name.len());
+    }
+    Ok(())
 }
 
 /// A file that is not complete yet. Has a temporary name, and is deleted if it stays that way.
@@ -158,11 +217,14 @@ fn numbered(name: &str, number: usize, windows: bool) -> String {
         _ => (name, String::new()),
     };
     let end = if number == 0 { extension } else { format!(" ({number}){extension}") };
-    let mut stem = stem.to_owned();
-    while length(&stem) + length(&end) > MAX_LENGTH {
-        stem.pop();
-    }
-    stem + &end
+    let mut left = MAX_LENGTH.saturating_sub(length(&end));
+    let fitting = stem.chars().take_while(|c| {
+        let needed = if windows { c.len_utf16() } else { c.len_utf8() };
+        let fits = needed <= left;
+        left = left.saturating_sub(needed);
+        fits
+    });
+    fitting.chain(end.chars()).collect()
 }
 
 /// Turns a name from another computer into one that is valid here and stays inside its folder.
@@ -195,6 +257,13 @@ fn safe_name(name: &str, windows: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_announced_size_is_almost_a_limit() {
+        assert!(most(0) >= 1024 * 1024);
+        assert!(most(1 << 40) < 2 << 40);
+        assert_eq!(most(u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn long_names_are_shortened() {

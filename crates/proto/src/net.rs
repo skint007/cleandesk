@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -16,7 +17,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the other side has for everything up to and including the first message.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Unfinished logins allowed from one address.
+/// Connections allowed from one address that have not shown yet that they may be there.
 const MAX_HANDSHAKES: usize = 8;
 
 /// This computer's Tailscale address, or `None` if Tailscale is not up.
@@ -24,21 +25,27 @@ const MAX_HANDSHAKES: usize = 8;
 /// The address range alone proves nothing: internet providers and hotels use it too.
 pub fn tailnet_ip() -> Option<IpAddr> {
     let interfaces = if_addrs::get_if_addrs().ok()?;
-    interfaces
-        .iter()
-        .filter(|interface| is_tailscale_interface(&interface.name))
-        .map(|interface| interface.ip())
-        .filter(|ip| is_tailnet(*ip))
-        .min_by_key(IpAddr::is_ipv6)
+    let addresses: Vec<_> = interfaces.iter().map(|interface| (&*interface.name, interface.ip())).collect();
+    tailscale_address(&addresses, cfg!(target_os = "macos"))
 }
 
-fn is_tailscale_interface(name: &str) -> bool {
-    if cfg!(target_os = "macos") {
-        // macOS does not let programs name their tunnels.
-        name.starts_with("utun")
-    } else {
-        name.to_lowercase().starts_with("tailscale")
-    }
+/// Picks it from the names and addresses of all interfaces.
+fn tailscale_address(addresses: &[(&str, IpAddr)], macos: bool) -> Option<IpAddr> {
+    let is_tailscale = |name: &str| {
+        if macos {
+            // macOS does not let programs name their tunnels, and other VPNs use the same IPv4 addresses. Only
+            // Tailscale has these IPv6 addresses.
+            name.starts_with("utun")
+                && addresses.iter().any(|(other, ip)| *other == name && ip.is_ipv6() && is_tailnet(*ip))
+        } else {
+            name.to_lowercase().starts_with("tailscale")
+        }
+    };
+    addresses
+        .iter()
+        .filter(|(name, ip)| is_tailnet(*ip) && is_tailscale(name))
+        .map(|(_, ip)| *ip)
+        .min_by_key(IpAddr::is_ipv6)
 }
 
 /// Whether traffic to this address stays on the tailnet or on this computer.
@@ -153,16 +160,19 @@ async fn check_version(reader: &mut OwnedReadHalf, ours: u16) -> Result<()> {
 
 /// Accepts connections until dropped, and calls `handle` with the first message of each one whose peer
 /// speaks the same version. Each connection has its own task, which ends the connection when it is done.
+///
+/// `handle` also gets the connection's place among the few that one address may have. It has to drop that as
+/// soon as the peer has shown that it may be there, and not before.
 pub async fn listen<T, F>(
     listener: TcpListener,
     version: u16,
-    handle: impl Fn(T, Halves) -> F + Clone + Send + Sync + 'static,
+    handle: impl Fn(T, Halves, Place<IpAddr>) -> F + Clone + Send + Sync + 'static,
 ) -> std::convert::Infallible
 where
     T: DeserializeOwned + Send,
     F: Future<Output = Result<()>> + Send,
 {
-    let handshakes = Handshakes::default();
+    let handshakes = Limit::new(MAX_HANDSHAKES);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -178,8 +188,7 @@ where
         tokio::spawn(async move {
             let connection = async {
                 let (first, halves) = receive(stream, version, HANDSHAKE_TIMEOUT).await?;
-                drop(handshake);
-                handle(first, halves).await
+                handle(first, halves, handshake).await
             };
             if let Err(e) = connection.await {
                 info!(%peer, "connection ended: {e:#}");
@@ -205,43 +214,50 @@ async fn receive<T: DeserializeOwned>(
     Ok((first, (reader, writer)))
 }
 
-/// Limits how many connections one address can hold open without having said what it wants, so that it
-/// cannot use up the sockets that others need.
-#[derive(Clone, Default)]
-struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+/// Limits how many of something each one can have at the same time, for example connections of one address, so
+/// that it cannot use up what others need.
+pub struct Limit<K: Hash + Eq> {
+    max: usize,
+    counts: Arc<Mutex<HashMap<K, usize>>>,
+}
 
-impl Handshakes {
-    /// `None` if this address has too many already. Drop the result once the first message is there.
-    fn admit(&self, ip: IpAddr) -> Option<Handshake> {
-        let mut pending = self.lock();
-        let count = pending.entry(ip).or_default();
-        if *count >= MAX_HANDSHAKES {
+impl<K: Hash + Eq + Clone> Limit<K> {
+    pub fn new(max: usize) -> Self {
+        Self { max, counts: Arc::default() }
+    }
+
+    /// `None` if this one has too many already. It counts until the result is dropped.
+    pub fn admit(&self, who: K) -> Option<Place<K>> {
+        let mut counts = lock(&self.counts);
+        let count = counts.entry(who.clone()).or_default();
+        if *count >= self.max {
             return None;
         }
         *count += 1;
-        Some(Handshake { all: self.clone(), ip })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        Some(Place { counts: self.counts.clone(), who })
     }
 }
 
-struct Handshake {
-    all: Handshakes,
-    ip: IpAddr,
+/// A place in a [`Limit`].
+pub struct Place<K: Hash + Eq> {
+    counts: Arc<Mutex<HashMap<K, usize>>>,
+    who: K,
 }
 
-impl Drop for Handshake {
+impl<K: Hash + Eq> Drop for Place<K> {
     fn drop(&mut self) {
-        let mut pending = self.all.lock();
-        if let Some(count) = pending.get_mut(&self.ip) {
+        let mut counts = lock(&self.counts);
+        if let Some(count) = counts.get_mut(&self.who) {
             *count -= 1;
             if *count == 0 {
-                pending.remove(&self.ip);
+                counts.remove(&self.who);
             }
         }
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Sends everything from `queue`, plus regular pings so the peer knows we are alive. Closes the
@@ -292,15 +308,30 @@ mod tests {
     }
 
     #[test]
-    fn handshakes_are_limited_per_address() {
-        let (all, ip) = (Handshakes::default(), "100.64.0.1".parse().unwrap());
-        let mut pending: Vec<_> = (0..MAX_HANDSHAKES).map(|_| all.admit(ip).unwrap()).collect();
-        assert!(all.admit(ip).is_none());
-        assert!(all.admit("100.64.0.2".parse().unwrap()).is_some());
-        pending.pop();
-        assert!(all.admit(ip).is_some());
-        drop(pending);
-        assert!(all.lock().is_empty());
+    fn everyone_has_a_limit() {
+        let all = Limit::new(2);
+        let first = all.admit("a").unwrap();
+        let _second = all.admit("a").unwrap();
+        assert!(all.admit("a").is_none());
+        let other = all.admit("b");
+        assert!(other.is_some());
+        drop((first, other));
+        assert!(all.admit("a").is_some());
+        assert_eq!(lock(&all.counts).len(), 1);
+    }
+
+    #[test]
+    fn finds_the_address_of_tailscale() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let (ours, theirs) = (ip("100.64.0.1"), ip("100.70.0.1"));
+        let v6 = ip("fd7a:115c:a1e0::1");
+        let linux = [("eth0", theirs), ("tailscale0", v6), ("tailscale0", ours)];
+        assert_eq!(tailscale_address(&linux, false), Some(ours));
+        assert_eq!(tailscale_address(&linux[..1], false), None);
+        // Another VPN with the same kind of address.
+        let mac = [("utun3", theirs), ("utun4", ours), ("utun4", v6)];
+        assert_eq!(tailscale_address(&mac, true), Some(ours));
+        assert_eq!(tailscale_address(&mac[..1], true), None);
     }
 
     /// A peer that sends its version, and then whatever it gets back to the test.
@@ -308,7 +339,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(listen(listener, version, move |first: String, (_, mut writer)| {
+        tokio::spawn(listen(listener, version, move |first: String, (_, mut writer), _place| {
             let tx = tx.clone();
             async move {
                 write_msg(&mut writer, &format!("{first} back")).await?;
@@ -329,6 +360,32 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(received.recv().await.unwrap(), "hi");
         }
+    }
+
+    #[tokio::test]
+    async fn strangers_only_get_a_few_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        // "friend" is let in, and all others are kept waiting.
+        tokio::spawn(listen(listener, 3, |first: String, (_, mut writer), place| async move {
+            if first == "friend" {
+                drop(place);
+            }
+            write_msg(&mut writer, &first).await?;
+            std::future::pending().await
+        }));
+        let come = |name: &str| {
+            let (address, name) = (address.clone(), name.to_owned());
+            async move { ask::<_, String>(&address, 3, &name).await }
+        };
+        let mut open = Vec::new();
+        for _ in 0..2 * MAX_HANDSHAKES {
+            open.push(come("friend").await.unwrap());
+        }
+        for _ in 0..MAX_HANDSHAKES {
+            open.push(come("stranger").await.unwrap());
+        }
+        assert!(come("stranger").await.is_err());
     }
 
     #[tokio::test]

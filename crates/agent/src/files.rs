@@ -1,8 +1,10 @@
 //! Lets the viewer of an open session browse, fetch and leave files.
 
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 use anyhow::anyhow;
+use cleandesk_proto::net::Place;
 use cleandesk_proto::{FileRequest, Secret};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
@@ -39,11 +41,14 @@ impl Files {
         request: FileRequest,
         mut input: OwnedReadHalf,
         mut output: OwnedWriteHalf,
+        place: Place<IpAddr>,
     ) {
         let ended = lock(&self.0).as_ref().filter(|access| access.key == *key).map(|a| a.ended.clone());
         let Some(mut ended) = ended else {
             return cleandesk_files::refuse(&anyhow!("the session is over"), &mut input, &mut output).await;
         };
+        // Only now, because anyone can get that far with a wrong key.
+        drop(place);
         match &request {
             FileRequest::List { .. } => {}
             FileRequest::Download { path } => info!("sending {path}"),
