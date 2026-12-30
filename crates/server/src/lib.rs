@@ -456,6 +456,8 @@ impl Server {
 impl View {
     /// What is different from `before`, or everything.
     fn news_since(&self, before: Option<&Self>) -> Vec<ServerToViewer> {
+        // Viewers forget what they know when they are no longer an admin.
+        let before = before.filter(|before| before.you.admin == self.you.admin);
         let mut news = Vec::new();
         if before.is_none_or(|before| before.you != self.you) {
             news.push(ServerToViewer::You(self.you.clone()));

@@ -11,10 +11,11 @@ use super::{App, Dialog, Link, last_seen, now};
 use crate::icons::{self, Icon};
 use crate::shortcuts::Shortcuts;
 use crate::theme::{Palette, medium};
+use crate::updates::{self, Updates};
 use crate::widgets::{
     self, copyable, danger, navigation, paint_icon, primary, segments, setting, settings_start, switch,
 };
-use crate::{Settings, directory, updates};
+use crate::{Settings, directory};
 
 /// Of an invite code as it is shown, such as `7k3m-9p2x`.
 const CODE_LENGTH: usize = 9;
@@ -271,6 +272,10 @@ impl App {
         if submit && let Some(key) = key {
             self.notice = None;
             if kind == Some(Kind::Code) {
+                if self.updates.is_none() {
+                    // Already now, because a newer version may be what is missing.
+                    self.updates = Some(Updates::follow(&server, self.wake.clone()));
+                }
                 let (tx, answer) = oneshot::channel();
                 let (to, wake) = (server.clone(), self.wake.clone());
                 self.joining = Some(Joining { server, name: name.clone(), answer });

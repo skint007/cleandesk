@@ -635,6 +635,16 @@ async fn inviting_someone_and_making_them_an_admin() {
         matches!(message, ServerToViewer::Directory(devices) if devices.is_empty()).then_some(())
     })
     .await;
+    // The viewer forgets everything then, so it is told again what it may still see, even if that is the same.
+    world.db.share("Anna", "test pc", true).unwrap();
+    device_where(&mut anna, |d| d.online).await;
+    admin.send(ViewerToServer::SetAdmin { person: id.clone(), admin: true });
+    message(&mut anna, |message| matches!(message, ServerToViewer::You(you) if you.admin).then_some(()))
+        .await;
+    admin.send(ViewerToServer::SetAdmin { person: id.clone(), admin: false });
+    message(&mut anna, |message| matches!(message, ServerToViewer::You(you) if !you.admin).then_some(()))
+        .await;
+    device_where(&mut anna, |d| d.online).await;
     admin.send(ViewerToServer::RemovePerson { person: id });
     next(&mut anna, |event| matches!(event, Event::Refused(_)).then_some(())).await;
 }

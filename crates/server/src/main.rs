@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -87,6 +87,7 @@ async fn main() -> Result<()> {
             let listener =
                 TcpListener::bind(address).await.with_context(|| format!("could not listen on {address}"))?;
             info!("listening on {address}, database {}", path.display());
+            db.set_address(listener.local_addr()?)?;
             let updates = updates.unwrap_or_else(|| path.with_file_name("updates"));
             cleandesk_server::serve(listener, db, updates).await?;
         }
@@ -94,7 +95,7 @@ async fn main() -> Result<()> {
             let code = db.create_code(Purpose::Computer)?.0;
             println!("{}", code.expose());
             // Not where a script would read the code.
-            eprintln!("{}", enroll_help(net::tailnet_ip(), code.expose()));
+            eprintln!("{}", enroll_help(reachable(db.address()?), code.expose()));
         }
         Command::Invite => println!("{}", db.create_code(Purpose::Person)?.0.expose()),
         Command::AddViewer { name, admin } => println!("{}", db.add_viewer(&name, admin)?.expose()),
@@ -130,12 +131,21 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// What to do with a code. The server is only known by its address here, and only if it uses the usual one.
-fn enroll_help(server: Option<IpAddr>, code: &str) -> String {
+/// Where others reach a server that listens there.
+fn reachable(address: Option<SocketAddr>) -> Option<SocketAddr> {
+    let mut address = address?;
+    if address.ip().is_unspecified() {
+        address.set_ip(net::tailnet_ip()?);
+    }
+    Some(address)
+}
+
+/// What to do with a code.
+fn enroll_help(server: Option<SocketAddr>, code: &str) -> String {
     let server = match server {
-        Some(IpAddr::V4(ip)) => ip.to_string(),
         // In quotes, because of the brackets.
-        Some(IpAddr::V6(ip)) => format!("\"[{ip}]:{SERVER_PORT}\""),
+        Some(address) if address.is_ipv6() => format!("\"{address}\""),
+        Some(address) => address.to_string(),
         None => "SERVER".into(),
     };
     let options = format!("--server {server} --code {code}");
@@ -157,9 +167,9 @@ mod tests {
 
     #[test]
     fn help_can_be_copied() {
-        let help = enroll_help(Some("100.64.0.1".parse().unwrap()), "7k3m-9p2x");
-        assert!(help.contains("cleandesk-agent setup --server 100.64.0.1 --code 7k3m-9p2x\n"), "{help}");
-        let help = enroll_help(Some("fd7a:115c:a1e0::1".parse().unwrap()), "7k3m-9p2x");
+        let help = enroll_help(Some("100.64.0.1:9000".parse().unwrap()), "7k3m-9p2x");
+        assert!(help.contains("cleandesk-agent setup --server 100.64.0.1:9000 --code 7k3m-9p2x\n"), "{help}");
+        let help = enroll_help(Some("[fd7a:115c:a1e0::1]:7420".parse().unwrap()), "7k3m-9p2x");
         assert!(help.contains("--server \"[fd7a:115c:a1e0::1]:7420\" --code"), "{help}");
     }
 }
