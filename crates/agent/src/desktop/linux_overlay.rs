@@ -17,6 +17,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
 
+use super::ScreenId;
 use super::marks::{Area, Attempts, Place, Surface};
 
 /// The desktop can still be reading one while we already draw the next.
@@ -32,7 +33,7 @@ pub(super) struct Overlay<F> {
     shm: wl_shm::WlShm,
     layers: ZwlrLayerShellV1,
     /// The desktop's numbers for the screens. Unlike positions, they stay when the arrangement changes.
-    screens: Vec<Option<u32>>,
+    screens: Vec<(ScreenId, Option<u32>)>,
     /// Which of them to use.
     selected: F,
     window: Option<Window>,
@@ -71,9 +72,9 @@ struct Window {
     owed: Option<Area>,
 }
 
-impl<F: Fn() -> usize> Overlay<F> {
+impl<F: Fn() -> Option<ScreenId>> Overlay<F> {
     /// `screens` is where they are now, and `selected` says which one to use.
-    pub fn open(screens: &[Position], selected: F) -> Result<Self> {
+    pub fn open(screens: &[(ScreenId, Position)], selected: F) -> Result<Self> {
         let connection = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
         let handle = queue.handle();
@@ -90,7 +91,7 @@ impl<F: Fn() -> usize> Overlay<F> {
         let number = |position: &Position| {
             state.outputs.iter().find(|output| output.position == *position).map(|output| output.name)
         };
-        let screens = screens.iter().map(number).collect();
+        let screens = screens.iter().map(|(id, position)| (*id, number(position))).collect();
         let (window, windows, attempts) = (None, 0, Attempts::default());
         Ok(Self { queue, state, compositor, shm, layers, screens, selected, window, windows, attempts })
     }
@@ -204,9 +205,10 @@ impl Drop for Window {
     }
 }
 
-impl<F: Fn() -> usize> Surface for Overlay<F> {
+impl<F: Fn() -> Option<ScreenId>> Surface for Overlay<F> {
     fn prepare(&mut self) -> Option<Place> {
-        let screen = (*self.screens.get((self.selected)())?)?;
+        let selected = (self.selected)()?;
+        let screen = self.screens.iter().find(|(id, _)| *id == selected)?.1?;
         // The size changes with the resolution.
         let differs = |window: &Window| {
             let scale = window.place.scale as u32;

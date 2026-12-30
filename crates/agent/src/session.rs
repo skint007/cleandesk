@@ -102,8 +102,8 @@ async fn session(
     let (files, _allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
 
+    let mut pointer = desktop.screens.pointer.clone();
     let mut next_pointer = tokio::time::Instant::now();
-    desktop.screens.all.mark_changed();
 
     let flow = Arc::new(Flow::new());
     let mut encoder = video::spawn(desktop.frames, flow.clone(), tx.clone());
@@ -129,8 +129,7 @@ async fn session(
                         for event in held.track(InputEvent::ReleaseAll) {
                             let _ = desktop.input.send(event).await;
                         }
-                        desktop.screens.selected.send_replace(screen as usize);
-                        desktop.screens.all.mark_changed();
+                        desktop.screens.select(screen as usize);
                     }
                     Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
                     Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
@@ -139,20 +138,17 @@ async fn session(
                 text = desktop.clipboard.copied() => {
                     let _ = tx.send(AgentToViewer::Clipboard(text)).await;
                 }
-                Ok(()) = desktop.screens.all.changed() => {
-                    let all = desktop.screens.all.borrow_and_update().clone();
-                    let selected = *desktop.screens.selected.borrow();
-                    let selected = if selected < all.len() { selected as u32 } else { 0 };
-                    let _ = tx.send(AgentToViewer::Screens { all, selected }).await;
+                (all, shown) = desktop.screens.changed() => {
+                    let _ = tx.send(AgentToViewer::Screens { all, selected: shown as u32 }).await;
                     // The viewer forgets where the pointer was, because that was on the screen before.
-                    desktop.screens.pointer.mark_changed();
+                    pointer.mark_changed();
                 }
-                moved = pointer_moved(&mut desktop.screens.pointer, next_pointer) => {
+                moved = pointer_moved(&mut pointer, next_pointer) => {
                     next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
                     match (moved, tx.try_reserve()) {
-                        (Some(pointer), Ok(slot)) => slot.send(AgentToViewer::Pointer(pointer)),
+                        (Some(at), Ok(slot)) => slot.send(AgentToViewer::Pointer(at)),
                         // The connection is busy. Try again with the position it has by then.
-                        (Some(_), Err(_)) => desktop.screens.pointer.mark_changed(),
+                        (Some(_), Err(_)) => pointer.mark_changed(),
                         (None, _) => {}
                     }
                 }

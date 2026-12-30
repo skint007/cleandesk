@@ -16,8 +16,9 @@ const SIZES: [(usize, usize); 2] = [(1280, 720), (800, 600)];
 pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Desktop {
     let (frame_tx, frames) = frame_channel();
     let (input, mut input_rx) = mpsc::channel(64);
-    let (screens_side, screens) = Screens::new(0);
-    screens.report(SIZES.map(|(width, height)| Screen { width: width as u32, height: height as u32 }).into());
+    let (screens_side, screens) = Screens::new(None);
+    let screen = |(width, height)| Screen { width: width as u32, height: height as u32 };
+    screens.report((0..).zip(SIZES.map(screen)).collect());
     let (marks, marks_rx) = Marks::new();
     let mut scene = Scene::new(caller.who().to_owned());
     tokio::spawn(async move {
@@ -29,9 +30,9 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
         loop {
             tokio::select! {
                 _ = ticks.tick() => {
-                    let screen = screens.index(SIZES.len());
-                    let (width, height) = SIZES[screen];
-                    let mut frame = draw(screen, width, height, step);
+                    let screen = screens.shown().unwrap_or(0);
+                    let (width, height) = SIZES[screen as usize];
+                    let mut frame = draw(width, height, step);
                     let now = Instant::now();
                     marks_rx.apply(&mut scene, now);
                     let size = (width as u32, height as u32);
@@ -43,9 +44,9 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
                         scene.draw(canvas, 1.0, now);
                         blend(&mut frame, canvas);
                     }
-                    screens.publish(&frame_tx, frame);
+                    screens.publish(&frame_tx, screen, frame);
                     let pointer = (square(width, step) as f64, 300.0);
-                    screens.report_pointer(Some(pointer), (width as f64, height as f64));
+                    screens.report_pointer(screen, Some(pointer), (width as f64, height as f64));
                     step += 1;
                 }
                 event = input_rx.recv() => match event {
@@ -80,7 +81,7 @@ fn square(width: usize, step: usize) -> usize {
     (step * 8) % (width - 100)
 }
 
-fn draw(screen: usize, width: usize, height: usize, step: usize) -> Frame {
+fn draw(width: usize, height: usize, step: usize) -> Frame {
     const BARS: [[u8; 4]; 4] = [[0, 0, 200, 255], [0, 200, 0, 255], [200, 0, 0, 255], [40, 40, 40, 255]];
     let left = square(width, step);
     let mut bgra = Vec::with_capacity(width * height * 4);
@@ -90,5 +91,5 @@ fn draw(screen: usize, width: usize, height: usize, step: usize) -> Frame {
             bgra.extend(if in_square { [255; 4] } else { BARS[x * BARS.len() / width] });
         }
     }
-    Frame { screen, width, height, bgra }
+    Frame { screen: 0, width, height, bgra }
 }
