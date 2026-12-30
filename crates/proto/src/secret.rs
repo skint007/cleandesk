@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+const CODE_CHARS: usize = 8;
+
 /// A random token. `Debug` hides the value so it cannot end up in logs.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Secret(String);
@@ -9,15 +11,38 @@ pub struct Secret(String);
 impl Secret {
     /// 160 random bits, in characters that are easy to read out and type.
     pub fn generate() -> Self {
-        const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).expect("the operating system has no random source");
-        Self(bytes.iter().map(|b| ALPHABET[usize::from(b % 32)] as char).collect())
+        Self(random::<32>())
+    }
+
+    /// 40 random bits, such as `7k3m-9p2x`. Only for something that works once, for a short time, and where
+    /// guesses are limited.
+    pub fn generate_code() -> Self {
+        let code = random::<CODE_CHARS>();
+        let (start, end) = code.split_at(CODE_CHARS / 2);
+        Self(format!("{start}-{end}"))
+    }
+
+    /// The same code without what people may type differently.
+    pub fn normalized(&self) -> Self {
+        let typed = self.0.chars().filter(|c| *c != '-' && !c.is_whitespace());
+        Self(typed.map(|c| c.to_ascii_lowercase()).collect())
+    }
+
+    /// Whether this looks like something from [`Self::generate_code`], and not from [`Self::generate`].
+    pub fn is_code(&self) -> bool {
+        self.normalized().0.chars().count() == CODE_CHARS
     }
 
     pub fn expose(&self) -> &str {
         &self.0
     }
+}
+
+fn random<const CHARS: usize>() -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
+    let mut bytes = [0u8; CHARS];
+    getrandom::fill(&mut bytes).expect("the operating system has no random source");
+    bytes.iter().map(|b| ALPHABET[usize::from(b % 32)] as char).collect()
 }
 
 impl From<String> for Secret {
@@ -51,6 +76,15 @@ mod tests {
         let secret = Secret::generate();
         assert_eq!(secret.expose().len(), 32);
         assert!(!format!("{secret:?}").contains(secret.expose()));
+    }
+
+    #[test]
+    fn codes_can_be_typed_differently() {
+        let code = Secret::generate_code();
+        assert_eq!(code.expose().len(), 9);
+        let typed = Secret::from(format!(" {} ", code.expose().to_uppercase().replace('-', " ")));
+        assert!(code.is_code() && typed.is_code() && !Secret::generate().is_code());
+        assert_eq!(typed.normalized(), code.normalized());
     }
 
     #[test]

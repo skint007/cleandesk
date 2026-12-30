@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use cleandesk_proto::{SERVER_PORT, net};
+use cleandesk_proto::{Purpose, SERVER_PORT, net};
 use cleandesk_server::Db;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -33,8 +33,11 @@ enum Command {
         #[arg(long, env = "CLEANDESK_UPDATES")]
         updates: Option<PathBuf>,
     },
-    /// Create a code that adds one computer to the directory. Valid for an hour
+    /// Create a code that adds one computer to the directory. Works once, for an hour unless an admin changed that
     EnrollCode,
+    /// Create a code that lets someone use the viewer, who only sees computers that are shared with them. Works
+    /// once, for as long as the other codes
+    Invite,
     /// Allow someone to use the viewer, and print their access token
     AddViewer {
         name: String,
@@ -47,6 +50,10 @@ enum Command {
     ListViewers,
     /// Revoke a viewer's access
     RemoveViewer { name: String },
+    /// Let a viewer connect to every computer, and manage the server
+    MakeAdmin { name: String },
+    /// Take that back. They keep what is shared with them
+    MakeMember { name: String },
     /// Let a viewer who is not an admin see and connect to a computer
     Share {
         viewer: String,
@@ -83,7 +90,8 @@ async fn main() -> Result<()> {
             let updates = updates.unwrap_or_else(|| path.with_file_name("updates"));
             cleandesk_server::serve(listener, db, updates).await?;
         }
-        Command::EnrollCode => println!("{}", db.create_enroll_code()?.expose()),
+        Command::EnrollCode => println!("{}", db.create_code(Purpose::Computer)?.0.expose()),
+        Command::Invite => println!("{}", db.create_code(Purpose::Person)?.0.expose()),
         Command::AddViewer { name, admin } => println!("{}", db.add_viewer(&name, admin)?.expose()),
         Command::ListViewers => {
             for viewer in db.viewers()? {
@@ -101,6 +109,12 @@ async fn main() -> Result<()> {
                 bail!("there is no viewer called {name}");
             }
         }
+        Command::MakeAdmin { name } => _ = db.set_admin(&find(&db, &name)?, true)?,
+        Command::MakeMember { name } => {
+            if !db.set_admin(&find(&db, &name)?, false)? {
+                bail!("{name} is the only admin; make someone else an admin first");
+            }
+        }
         Command::Share { viewer, computer } => {
             println!("{viewer} can now connect to {}", db.share(&viewer, &computer, true)?);
         }
@@ -109,4 +123,10 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The ID of the viewer with this name.
+fn find(db: &Db, name: &str) -> Result<String> {
+    let viewer = db.viewers()?.into_iter().find(|viewer| viewer.name == name);
+    Ok(viewer.with_context(|| format!("there is no viewer called {name}"))?.id)
 }

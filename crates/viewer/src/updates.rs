@@ -56,6 +56,11 @@ pub fn start_again() -> Result<()> {
     Ok(())
 }
 
+/// Of this program, even if a newer one is installed by now.
+pub fn version() -> Version {
+    current()
+}
+
 impl Updates {
     pub fn follow(server: &str, wake: Wake) -> Self {
         let source = Source::new(server_address(server));

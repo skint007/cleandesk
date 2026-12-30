@@ -38,6 +38,8 @@ On the server:
     cleandesk-server add-viewer NAME --admin  # prints an access token for the viewer
     cleandesk-server enroll-code              # prints a code for one computer, valid for an hour
 
+After that, an admin can do the rest in the viewer, see [Settings](#settings).
+
 These two, and the commands under [Access](#access), must use the same database as the running server. With the packaged service, that means
 running them as root with `--db /var/lib/cleandesk/server.db`.
 
@@ -106,7 +108,7 @@ display. If the Mac is set to unlock with an Apple Watch, that can unlock it. Ru
 Mac, so the permissions carry over. Anyone who can read `~/Library/Application Support/cleandesk` could
 sign a program that inherits them.
 
-Then start `cleandesk-viewer` and enter the server and the access token.
+Then start `cleandesk-viewer` and enter the server and the access token, or an invite code and your name.
 
 ## Updates
 
@@ -128,8 +130,9 @@ into the server cannot use it to take over the others. To set this up, once:
 To publish a version, change it in `Cargo.toml`, run `cargo check` to bring it into `Cargo.lock`, commit, and
 install it on the server first. Then run `packaging/release.sh`. The file says what it needs.
 
-If a version turns out to be bad although it stays connected, remove the file `latest` from that folder, so
-that no more computers install it, and publish a fixed one with a higher number. Computers never go back to a
+If a version turns out to be bad although it stays connected, turn off "Offer updates to computers" in the viewer's
+settings under Server, so that no more computers install it. Then publish a fixed one with a higher number and turn
+it on again. Computers never go back to a
 lower one by themselves.
 
 ## Access
@@ -150,15 +153,37 @@ one is already open.
 Windows hides new icons behind the arrow next to the clock. Drag it from there to the taskbar to keep it
 visible. On Linux the icon needs a desktop that shows StatusNotifierItem icons, such as KDE.
 
-Viewers who are not admins see only the computers that you share with them, and can connect only to those:
+Viewers who are not admins see only their own computers and those that are shared with them, and can connect only to
+those. An admin chooses who owns a computer, under Edit in the directory. Owners can share theirs with others, unless
+an admin turns that off.
 
-    cleandesk-server add-viewer NAME          # prints their access token
+Admins manage all of this in the viewer's settings, or on the server:
+
+    cleandesk-server invite                   # prints an invite code, valid for an hour
+    cleandesk-server add-viewer NAME          # prints an access token instead
+    cleandesk-server make-admin NAME          # and "make-member" to take it back
     cleandesk-server share NAME COMPUTER      # and "unshare" to take it back
     cleandesk-server list-viewers             # shows who can connect to what
 
 `cleandesk-server remove-viewer NAME` revokes access to the directory and to new connections. Neither that nor
 `unshare` cuts off a session that is already open. If the viewer was just about to connect, it can still do so
 for up to 30 seconds. To be sure, end the session from the CleanDesk icon at that computer afterwards.
+
+## Settings
+
+"Settings" in the viewer has the connection to the server, what happens in sessions, and which version you have. The
+version of the agent is in the tooltip of its icon. Under "Sharing your PC" you choose who can connect to the computers
+that you own.
+
+Admins also find:
+
+- **People**: invite someone with a short code, choose what they can connect to, make them an admin or remove them.
+  There is always at least one admin.
+- **Add computer**: a code for a new computer, with the command to run there.
+- **Server**: its status, the version of each computer, and three settings: whether updates are offered, whether
+  members can share their own computers, and how long new codes are valid.
+
+Codes work once. After ten wrong ones, the server accepts no more from that address for ten minutes.
 
 ## Viewing and controlling
 

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::Secret;
 
 pub type DeviceId = String;
+/// Stays the same for as long as someone has access, and is never used again. Names can be.
+pub type PersonId = String;
 
 /// First message on every connection. Kept separate from the rest so that a version mismatch can
 /// always be decoded and reported.
@@ -53,6 +55,72 @@ pub struct Device {
     pub online: bool,
     /// Unix seconds. `None` if the computer has never connected.
     pub last_seen: Option<i64>,
+    /// Of the agent, when it was last connected.
+    pub version: Option<String>,
+    /// Who can share this computer, besides admins. Viewers who are not admins only see it if it is them.
+    pub owner: Option<PersonId>,
+}
+
+/// Someone who uses the viewer, as the server describes them to themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct You {
+    pub id: PersonId,
+    pub name: String,
+    pub admin: bool,
+    /// Whether they can share the computers that they own.
+    pub may_share: bool,
+}
+
+/// Someone who uses the viewer, as the server describes them to others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub id: PersonId,
+    pub name: String,
+    /// Admins can connect to every computer.
+    pub admin: bool,
+    /// Which computers were shared with them, among those that the receiver of this can share.
+    pub shared: Vec<DeviceId>,
+}
+
+/// What admins can change about the server while it is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSettings {
+    /// Whether programs that ask for updates get any.
+    pub offer_updates: bool,
+    /// How long new codes work.
+    pub code_minutes: u32,
+    /// Whether people who are not admins can share the computers that they own.
+    pub members_share: bool,
+}
+
+impl ServerSettings {
+    pub const CODE_MINUTES: std::ops::RangeInclusive<u32> = 5..=7 * 24 * 60;
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self { offer_updates: true, code_minutes: 60, members_share: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub version: String,
+    pub address: String,
+    /// Unix seconds.
+    pub started: i64,
+    /// The latest version that was published on the server, also if it is not offered.
+    pub update: Option<String>,
+    pub settings: ServerSettings,
+}
+
+/// What a code is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Purpose {
+    /// Lets someone use the viewer.
+    Person,
+    /// Adds a computer to the directory.
+    Computer,
 }
 
 // ---- Any client -> server ----
@@ -74,6 +142,12 @@ pub enum Login {
         address: String,
         /// Someone at the computer chose [`Access::Ask`], as in [`Device::locked`].
         locked: bool,
+        version: String,
+    },
+    /// Exchange a one-time code for a permanent access token.
+    Join {
+        code: Secret,
+        name: String,
     },
     Viewer {
         token: Secret,
@@ -84,7 +158,8 @@ pub enum Login {
 pub enum LoginReply {
     Enrolled { id: DeviceId, key: Secret },
     Agent,
-    Viewer { name: String, admin: bool },
+    Joined { token: Secret },
+    Viewer(You),
     Refused(String),
 }
 
@@ -132,11 +207,41 @@ pub enum AgentToServer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ViewerToServer {
     Ping,
-    Connect { device: DeviceId },
+    Connect {
+        device: DeviceId,
+    },
+    /// For admins, and for the owner of the computer if the server allows it.
+    Share {
+        device: DeviceId,
+        person: PersonId,
+        shared: bool,
+    },
     // The rest need an admin viewer.
-    SetAccess { device: DeviceId, access: Access },
-    Rename { device: DeviceId, name: String },
-    Remove { device: DeviceId },
+    SetAccess {
+        device: DeviceId,
+        access: Access,
+    },
+    Rename {
+        device: DeviceId,
+        name: String,
+    },
+    Remove {
+        device: DeviceId,
+    },
+    SetOwner {
+        device: DeviceId,
+        owner: Option<PersonId>,
+    },
+    /// Answered with [`ServerToViewer::Code`].
+    CreateCode(Purpose),
+    SetAdmin {
+        person: PersonId,
+        admin: bool,
+    },
+    RemovePerson {
+        person: PersonId,
+    },
+    ChangeSettings(ServerSettings),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -144,6 +249,17 @@ pub enum ServerToViewer {
     Ping,
     /// The complete directory. Sent at login and after every change.
     Directory(Vec<Device>),
+    // The next three are also sent at login and after every change.
+    You(You),
+    /// Everyone, for those who can share something. Empty for others.
+    People(Vec<Person>),
+    /// Only for admins.
+    Server(ServerInfo),
+    Code {
+        purpose: Purpose,
+        code: Secret,
+        minutes: u32,
+    },
     ConnectReady {
         device: DeviceId,
         address: String,
@@ -153,7 +269,7 @@ pub enum ServerToViewer {
         device: DeviceId,
         reason: String,
     },
-    /// An admin request was not carried out.
+    /// A request was not carried out.
     Rejected(String),
 }
 

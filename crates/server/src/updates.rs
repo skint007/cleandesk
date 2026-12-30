@@ -11,18 +11,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::info;
 
 /// Answers the one request that such a connection is for. `folder` has the files as
-/// `packaging/release.sh` puts them there.
-pub async fn serve(folder: &Path, (mut reader, mut writer): Halves) -> Result<()> {
+/// `packaging/release.sh` puts them there. `None` if there are none to be had.
+pub async fn serve(folder: Option<&Path>, (mut reader, mut writer): Halves) -> Result<()> {
     let request = tokio::time::timeout(PEER_TIMEOUT, read_msg(&mut reader, CONTROL_LIMIT))
         .await
         .context("no request within the time limit")??;
     match request {
         UpdateRequest::Latest => {
-            let latest = latest(folder).await?;
+            let latest = match folder {
+                Some(folder) => latest(folder).await?,
+                None => Vec::new(),
+            };
             write(&mut writer, &latest).await
         }
         UpdateRequest::File(name) => {
-            let Some(path) = published(folder, &name).await? else {
+            let path = match folder {
+                Some(folder) => published(folder, &name).await?,
+                None => None,
+            };
+            let Some(path) = path else {
                 return write(&mut writer, &None::<u64>).await;
             };
             let mut file = tokio::fs::File::open(&path)
@@ -59,14 +66,19 @@ async fn latest(folder: &Path) -> Result<Vec<u8>> {
     }
 }
 
-/// Only files that belong to the latest release, so that a request cannot name any other file here.
-async fn published(folder: &Path, name: &str) -> Result<Option<PathBuf>> {
+/// What was published last. Does not check the signature, which is up to those who install it.
+pub async fn release(folder: &Path) -> Result<Option<Release>> {
     let latest = latest(folder).await?;
     if latest.is_empty() {
         return Ok(None);
     }
     let signed: Signed = serde_json::from_slice(&latest).context("the file `latest` is damaged")?;
-    let release: Release = serde_json::from_str(&signed.release).context("the file `latest` is damaged")?;
+    Ok(Some(serde_json::from_str(&signed.release).context("the file `latest` is damaged")?))
+}
+
+/// Only files that belong to the latest release, so that a request cannot name any other file here.
+async fn published(folder: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let Some(release) = release(folder).await? else { return Ok(None) };
     let known = release.files.iter().any(|file| file.name == name);
     Ok(known.then(|| folder.join(release.version.to_string()).join(name)))
 }

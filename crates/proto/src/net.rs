@@ -293,6 +293,12 @@ pub struct Place<K: Hash + Eq> {
     who: K,
 }
 
+impl<K: Hash + Eq> Place<K> {
+    pub fn who(&self) -> &K {
+        &self.who
+    }
+}
+
 impl<K: Hash + Eq> Drop for Place<K> {
     fn drop(&mut self) {
         let mut counts = lock(&self.counts);

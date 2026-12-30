@@ -6,7 +6,7 @@ use ksni::menu::{RadioGroup, RadioItem, StandardItem};
 use ksni::{Category, Icon, MenuItem, ToolTip, TrayMethods};
 use tracing::warn;
 
-use super::tray::{Choice, Entry, Status, Tray};
+use super::tray::{Choice, Entry, PROGRAM, Status, Tray};
 use super::viewer;
 
 struct TrayIcon {
@@ -73,7 +73,7 @@ impl ksni::Tray for TrayIcon {
     }
 
     fn tool_tip(&self) -> ToolTip {
-        ToolTip { title: "CleanDesk".into(), description: self.status.title(), ..ToolTip::default() }
+        ToolTip { title: PROGRAM.into(), description: self.status.title(), ..ToolTip::default() }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {

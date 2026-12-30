@@ -4,21 +4,31 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{self, VersionMismatch, read_live, server_address, spawn_writer};
-use cleandesk_proto::{DIRECTORY_VERSION, Login, LoginReply, ServerToViewer, VIDEO_LIMIT, ViewerToServer};
+use cleandesk_proto::{
+    DIRECTORY_VERSION, Login, LoginReply, Secret, ServerToViewer, VIDEO_LIMIT, ViewerToServer, You,
+};
 use tokio::sync::mpsc;
 
 use crate::{Settings, Wake};
 
 #[derive(Debug)]
 pub enum Event {
-    Connected {
-        admin: bool,
-    },
+    Connected(You),
     Message(ServerToViewer),
     /// Retrying by itself.
     Disconnected(String),
     /// The settings are wrong, so retrying will not help.
     Refused(String),
+}
+
+/// Exchanges an invite code for an access token.
+pub async fn join(server: &str, code: Secret, name: String) -> Result<Secret> {
+    let login = Login::Join { code, name };
+    match net::ask(&server_address(server), DIRECTORY_VERSION, &login).await?.0 {
+        LoginReply::Joined { token } => Ok(token),
+        LoginReply::Refused(reason) => bail!(reason),
+        other => bail!("unexpected reply from the server: {other:?}"),
+    }
 }
 
 /// Stays connected until dropped.
@@ -81,7 +91,7 @@ async fn run(
     let server = server_address(&settings.server);
     let (reply, (mut reader, writer)) = net::ask(&server, DIRECTORY_VERSION, &login).await?;
     match reply {
-        LoginReply::Viewer { admin, .. } => emit(Event::Connected { admin }),
+        LoginReply::Viewer(you) => emit(Event::Connected(you)),
         LoginReply::Refused(reason) => bail!(Refused(reason)),
         other => bail!("unexpected reply from the server: {other:?}"),
     }

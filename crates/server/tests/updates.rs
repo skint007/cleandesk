@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use cleandesk_proto::ServerSettings;
 use cleandesk_server::Db;
 use cleandesk_update::{File, Release, Signed, Source, Version, platform, sha256};
 use minisign::{KeyAlgorithm, KeyPair};
@@ -110,4 +111,24 @@ async fn only_published_files_can_be_downloaded() {
         let e = world.source.download(&file, &to.path().join("program")).await.unwrap_err();
         assert!(e.to_string().contains("does not have"), "{name}: {e}");
     }
+}
+
+#[tokio::test]
+async fn an_admin_can_stop_updates() {
+    let world = world().await;
+    let release = world.publish("9.8.7", b"a bad one");
+    let to = tempfile::tempdir().unwrap();
+    let program = to.path().join("program");
+    // Opened a second time, as the server has it open already.
+    let db = Db::open(&world.folder.path().join("server.db")).unwrap();
+    let offer = |offer_updates| {
+        db.change_settings(&ServerSettings { offer_updates, ..ServerSettings::default() }).unwrap();
+    };
+    offer(false);
+    assert_eq!(world.source.latest().await.unwrap(), None);
+    // Also for those who heard of it before.
+    assert!(world.source.download(release.program("agent").unwrap(), &program).await.is_err());
+    assert!(is_empty(to.path()));
+    offer(true);
+    assert_eq!(world.source.latest().await.unwrap(), Some(release));
 }

@@ -12,7 +12,7 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use tokio::sync::mpsc;
 
 use super::macos_overlay::to_image;
-use super::tray::{Choice, Entry, Status, Tray};
+use super::tray::{Choice, Entry, PROGRAM, Status, Tray};
 
 /// In points. The menu bar has room for a little more.
 const SIZE: f64 = 18.0;
@@ -56,7 +56,7 @@ fn update(main: MainThreadMarker, status: &Status, choices: mpsc::UnboundedSende
                 image.setSize(CGSize::new(SIZE, SIZE));
             }
             button.setImage(image.as_deref());
-            button.setToolTip(Some(&NSString::from_str(&format!("CleanDesk: {}", status.title()))));
+            button.setToolTip(Some(&NSString::from_str(&format!("{PROGRAM}: {}", status.title()))));
         }
         item.setMenu(Some(&menu(main, status, chooser)));
     });
