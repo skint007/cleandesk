@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,7 +65,7 @@ impl Db {
              );
              CREATE TABLE IF NOT EXISTS settings (
                  name TEXT PRIMARY KEY,
-                 value INTEGER NOT NULL
+                 value NOT NULL
              );
              CREATE TABLE IF NOT EXISTS shares (
                  viewer TEXT NOT NULL,
@@ -125,6 +126,20 @@ impl Db {
         self.conn()
             .execute("INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)", params![name, value])?;
         Ok(())
+    }
+
+    /// Notes where the server can be reached, for the command line.
+    pub fn set_address(&self, address: SocketAddr) -> Result<()> {
+        let change = "INSERT OR REPLACE INTO settings (name, value) VALUES ('address', ?1)";
+        self.conn().execute(change, [address.to_string()])?;
+        Ok(())
+    }
+
+    /// Where the server was when it last ran. `None` if it has not run yet.
+    pub fn address(&self) -> Result<Option<SocketAddr>> {
+        let query = "SELECT value FROM settings WHERE name = 'address'";
+        let address: Option<String> = self.conn().query_row(query, [], |row| row.get(0)).optional()?;
+        Ok(address.and_then(|address| address.parse().ok()))
     }
 
     /// Returns a code that works once, and for how many minutes.
@@ -255,12 +270,13 @@ impl Db {
         Ok(people)
     }
 
-    /// Like [`Self::share`], but with IDs. Changes nothing for an admin, or if one of the two is gone.
+    /// Like [`Self::share`], but with IDs. Changes nothing for an admin, or if one of the two is gone. Also not for
+    /// the owner, who would otherwise keep access when the computer gets another one.
     pub fn set_shared(&self, person: &str, device: &str, shared: bool) -> Result<()> {
         let change = if shared {
             "INSERT OR IGNORE INTO shares (viewer, device)
              SELECT viewers.name, devices.id FROM viewers, devices
-             WHERE viewers.id = ?1 AND NOT viewers.admin AND devices.id = ?2"
+             WHERE viewers.id = ?1 AND NOT viewers.admin AND devices.id = ?2 AND devices.owner IS NOT viewers.id"
         } else {
             "DELETE FROM shares WHERE viewer = (SELECT name FROM viewers WHERE id = ?1) AND device = ?2"
         };
@@ -721,6 +737,9 @@ mod tests {
         db.set_shared(&ben.id, &den, true).unwrap();
         db.set_shared(&admin.id, &pc, true).unwrap();
         assert!(db.shared_with("me").unwrap().is_empty());
+        // Or they would keep it when someone else becomes the owner.
+        db.set_shared(&anna.id, &pc, true).unwrap();
+        assert!(db.shared_with("Anna").unwrap().is_empty());
         // Neither learns more than they need.
         let shown = |viewer| {
             let people = db.people_for(viewer).unwrap().into_iter();
@@ -758,6 +777,10 @@ mod tests {
         let settings = ServerSettings { offer_updates: false, code_minutes: 1440, members_share: true };
         assert_eq!(db.settings().unwrap(), settings);
         assert_eq!(db.create_code(Purpose::Person).unwrap().1, 1440);
+        assert_eq!(db.address().unwrap(), None);
+        let address = "[fd7a:115c:a1e0::1]:9000".parse().unwrap();
+        db.set_address(address).unwrap();
+        assert_eq!((db.address().unwrap(), db.settings().unwrap()), (Some(address), settings));
     }
 
     #[test]
