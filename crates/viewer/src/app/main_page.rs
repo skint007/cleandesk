@@ -33,7 +33,7 @@ impl Columns {
         let menu = from(connect.left() - GAP - MENU, MENU);
         let left = row.left() + 8.0 + 10.0 + GAP;
         let room = menu.left() - GAP - left;
-        if room < 380.0 {
+        if room < 310.0 {
             return Self { name: from(left, room), os: None, access: None, menu, connect };
         }
         let part = (room - 2.0 * GAP) / 3.1;
@@ -127,7 +127,7 @@ impl App {
         // Taken before anything else sees it, so that it does only one thing.
         let mut enter = false;
         if undisturbed && ui.memory(|memory| memory.has_focus(id)) {
-            enter = ui.input(|i| i.events.iter().any(is_enter));
+            enter = ui.input(|i| wants_to_connect(&i.events));
             if enter {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
@@ -379,6 +379,12 @@ fn show_access(ui: &mut Ui, device: &Device) {
     }
 }
 
+/// Not if there was another key at the same time, such as Tab, which moves on to something else that Enter is meant for.
+fn wants_to_connect(events: &[egui::Event]) -> bool {
+    let mut pressed = events.iter().filter(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+    pressed.next().is_some_and(is_enter) && pressed.next().is_none()
+}
+
 /// Whether this means to connect. Not together with other keys, which mean something else. And not from holding it
 /// down, because what is first can have changed since it was pressed.
 fn is_enter(event: &egui::Event) -> bool {
@@ -437,14 +443,19 @@ mod tests {
 
     #[test]
     fn only_enter_itself_connects() {
-        let press = |modifiers, repeat| egui::Event::Key {
-            key: egui::Key::Enter,
+        let key = |key, modifiers, repeat| egui::Event::Key {
+            key,
             physical_key: None,
             pressed: true,
             repeat,
             modifiers,
         };
-        assert!(is_enter(&press(egui::Modifiers::NONE, false)));
+        let press = |modifiers, repeat| key(egui::Key::Enter, modifiers, repeat);
+        let (enter, tab) =
+            (press(egui::Modifiers::NONE, false), key(egui::Key::Tab, egui::Modifiers::NONE, false));
+        assert!(wants_to_connect(std::slice::from_ref(&enter)) && !wants_to_connect(&[]));
+        assert!(!wants_to_connect(&[tab.clone(), enter.clone()]) && !wants_to_connect(&[enter.clone(), tab]));
+        assert!(is_enter(&enter));
         assert!(!is_enter(&press(egui::Modifiers::NONE, true)));
         for modifiers in [egui::Modifiers::ALT, egui::Modifiers::SHIFT, egui::Modifiers::CTRL] {
             assert!(!is_enter(&press(modifiers, false)), "{modifiers:?}");
@@ -453,7 +464,8 @@ mod tests {
 
     #[test]
     fn columns_do_not_overlap() {
-        for width in [300.0, 656.0, 936.0, 1900.0] {
+        // The second is the smallest window at 120 %.
+        for width in [300.0, 542.0, 656.0, 936.0, 1900.0] {
             let row = Rect::from_min_size(pos2(12.0, 0.0), vec2(width, 50.0));
             let columns = Columns::of(row);
             let all =
@@ -461,7 +473,7 @@ mod tests {
             let all: Vec<_> = all.into_iter().flatten().collect();
             assert!(all.windows(2).all(|pair| pair[0].right() <= pair[1].left()), "{width}");
             assert!(all.iter().all(|column| row.contains_rect(*column)), "{width}");
-            assert_eq!(all.len(), if width < 600.0 { 3 } else { 5 });
+            assert_eq!(all.len(), if width < 490.0 { 3 } else { 5 });
         }
     }
 }
