@@ -93,7 +93,7 @@ async fn session(
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
     // Someone may have changed their mind while it was opening.
-    if offer.access == Access::Unattended && agent.asks_first() {
+    if agent.door.access(offer.access) != offer.access {
         bail!("someone at the computer now wants to be asked first");
     }
     let mut ended = agent.ended.subscribe();
