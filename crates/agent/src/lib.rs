@@ -70,6 +70,7 @@ impl Agent {
         match choice {
             Choice::Disconnect(session) => _ = self.ended.send_replace(session),
             Choice::Access(access) => self.door.choose(access),
+            Choice::OpenViewer => desktop::viewer::open(None),
         }
     }
 
@@ -112,7 +113,7 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         address.set_ip(tailnet_ip().context("Tailscale is not running; use --bind with a specific address")?);
     }
     let address = address.to_string();
-    let door = Door::new(config, path);
+    let door = Door::new(config, path, backend.has_viewer());
     let (choices_tx, mut choices) = mpsc::unbounded_channel();
     backend.show_tray(Tray { status: door.status(), choices: choices_tx });
     let agent = Arc::new(Agent {

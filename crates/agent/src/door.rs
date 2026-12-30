@@ -24,9 +24,10 @@ pub(crate) struct Door {
 
 impl Door {
     /// `config_path` is where `config` comes from.
-    pub fn new(config: Config, config_path: PathBuf) -> Self {
+    /// `viewer` says whether the tray can open one.
+    pub fn new(config: Config, config_path: PathBuf, viewer: bool) -> Self {
         let access = config.ask_first.then_some(Access::Ask);
-        let status = Status { access, locked: config.ask_first, ..Status::default() };
+        let status = Status { access, locked: config.ask_first, viewer, ..Status::default() };
         Self {
             status: watch::Sender::new(status),
             config: Mutex::new(config),
@@ -182,7 +183,7 @@ mod tests {
             let path = folder.path().join("agent.json");
             let config = Config { server: "s".into(), id: "old".into(), key: Secret::generate(), ask_first };
             config.save(&path).unwrap();
-            Self { door: Door::new(config, path), folder }
+            Self { door: Door::new(config, path, false), folder }
         }
 
         fn saved(&self) -> Config {

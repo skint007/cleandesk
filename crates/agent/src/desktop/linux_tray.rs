@@ -7,6 +7,7 @@ use ksni::{Category, Icon, MenuItem, ToolTip, TrayMethods};
 use tracing::warn;
 
 use super::tray::{Choice, Entry, Status, Tray};
+use super::viewer;
 
 struct TrayIcon {
     status: Status,
@@ -89,7 +90,7 @@ impl ksni::Tray for TrayIcon {
                     menu.push(StandardItem { label, enabled: false, ..StandardItem::default() }.into());
                 }
                 Entry::Action { label, chosen: None, choice } => {
-                    let activate = Box::new(move |icon: &mut Self, _token| icon.choose(choice));
+                    let activate = Box::new(move |icon: &mut Self, token| icon.choose(choice, token));
                     let enabled = choice.is_some();
                     menu.push(StandardItem { label, enabled, activate, ..StandardItem::default() }.into());
                 }
@@ -103,8 +104,8 @@ impl ksni::Tray for TrayIcon {
             }
         }
         let (options, choices): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-        let select = Box::new(move |icon: &mut Self, index: usize, _token| {
-            icon.choose(choices.get(index).copied().flatten());
+        let select = Box::new(move |icon: &mut Self, index: usize, token| {
+            icon.choose(choices.get(index).copied().flatten(), token);
         });
         menu.push(RadioGroup { selected, select, options }.into());
         menu
@@ -112,9 +113,12 @@ impl ksni::Tray for TrayIcon {
 }
 
 impl TrayIcon {
-    fn choose(&self, choice: Option<Choice>) {
-        if let Some(choice) = choice {
-            let _ = self.choices.send(choice);
+    fn choose(&self, choice: Option<Choice>, token: Option<String>) {
+        match choice {
+            // Right here, because of the token.
+            Some(Choice::OpenViewer) => viewer::open(token),
+            Some(choice) => _ = self.choices.send(choice),
+            None => {}
         }
     }
 }

@@ -84,7 +84,8 @@ On each Windows computer, as an administrator:
     cleandesk-agent.exe install
 
 This installs a service that runs as SYSTEM, which it needs to show the login screen. It accepts
-connections only from Tailscale addresses. Its key and logs are in `C:\ProgramData\CleanDesk`.
+connections only from Tailscale addresses. Its key and logs are in `C:\ProgramData\CleanDesk`. If
+`cleandesk-viewer.exe` is in the same folder, it is installed too, and the icon's menu can open it.
 
 On each Mac to control, from a copy of this repository and with Rust and the Xcode command line tools
 installed:
@@ -117,9 +118,12 @@ computer can choose as well, from the CleanDesk icon in the tray (in the menu ba
 word: once they have chosen "Ask me first", only they can change it back. The computer remembers that itself
 and asks no matter what the server says.
 
-The icon turns orange while someone is connected, and its menu can end the session. Windows hides new icons
-behind the arrow next to the clock. Drag it from there to the taskbar to keep it visible. On Linux the icon
-needs a desktop that shows StatusNotifierItem icons, such as KDE.
+The icon turns orange while someone is connected, and its menu can end the session. If the viewer is installed
+on the same computer, the menu also has "Open CleanDesk" (not on a Mac). It brings back the viewer's window if
+one is already open.
+
+Windows hides new icons behind the arrow next to the clock. Drag it from there to the taskbar to keep it
+visible. On Linux the icon needs a desktop that shows StatusNotifierItem icons, such as KDE.
 
 Viewers who are not admins see only the computers that you share with them, and can connect only to those:
 
