@@ -276,8 +276,9 @@ impl App {
         if submit && let Some(key) = key {
             self.notice = None;
             if kind == Some(Kind::Code) {
-                if self.updates.is_none() {
-                    // Already now, because a newer version may be what is missing.
+                if self.settings.is_none() {
+                    // Already now, because a newer version may be what is missing. Each time, because the address may
+                    // have been wrong before.
                     self.updates = Some(Updates::follow(&server, self.wake.clone()));
                 }
                 let (tx, answer) = oneshot::channel();
@@ -586,8 +587,12 @@ impl App {
         let options = format!("--server {} --code {}{unattended}", quoted(server), code.expose());
         let commands: &[String] = &match self.pages.system {
             System::Linux => vec![format!("cleandesk-agent setup {options}")],
+            // PowerShell needs the start to find a program in the current folder.
             System::Windows => {
-                vec![format!("cleandesk-agent.exe enroll {options}"), "cleandesk-agent.exe install".into()]
+                vec![
+                    format!(".\\cleandesk-agent.exe enroll {options}"),
+                    ".\\cleandesk-agent.exe install".into(),
+                ]
             }
             System::Mac => vec![
                 format!("cargo run --release -p cleandesk-agent -- enroll {options}"),
