@@ -181,6 +181,7 @@ there is no such mark. Neither is anything over 1 MB.
 
     cargo test --workspace
     cargo clippy --workspace --all-targets
+    cargo deny check advisories sources                     # known problems in dependencies
     cargo run --bin cleandesk-agent -- run --test-pattern   # share a fake screen
 
 `crates/viewer/tests/end_to_end.rs` runs all three parts together with a fake desktop. To support

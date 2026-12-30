@@ -1,0 +1,8 @@
+# For `cargo deny check`: known security problems in dependencies, and where those come from.
+
+[advisories]
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

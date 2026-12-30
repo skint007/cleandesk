@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # New problems in dependencies become known without any change here.
+    - cron: "0 9 * * 1"
 
 permissions:
   contents: read
@@ -21,6 +24,15 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+
+  dependencies:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Sy --noconfirm archlinux-keyring
+      - run: pacman -Su --noconfirm cargo-deny git rust
+      - uses: actions/checkout@v4
+      - run: cargo deny --locked check advisories sources
 
   # What only runs there. The viewer's tests use a fake desktop, which is the same everywhere.
   windows:
