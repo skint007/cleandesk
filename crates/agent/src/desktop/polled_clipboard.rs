@@ -26,7 +26,9 @@ pub fn start(backend: ClipboardBackend) {
                 let next = async { tokio::time::timeout(INTERVAL, backend.received()).await };
                 match runtime.block_on(next) {
                     Ok(Some(text)) => {
-                        clipboard.write(text);
+                        if !clipboard.write(text) {
+                            backend.forget();
+                        }
                         seen = change_count();
                         latest = seen;
                     }

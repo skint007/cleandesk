@@ -37,9 +37,13 @@ struct State {
 }
 
 impl State {
-    /// The first screen stands in for a chosen one that is not there.
+    /// The position in `all` of the one to show. The first screen stands in for a chosen one that is not there.
+    fn pick<T>(&self, all: &[(ScreenId, T)]) -> usize {
+        all.iter().position(|(id, _)| Some(*id) == self.chosen).unwrap_or(0)
+    }
+
     fn position(&self) -> usize {
-        self.all.iter().position(|(id, _)| Some(*id) == self.chosen).unwrap_or(0)
+        self.pick(&self.all)
     }
 
     fn shown(&self) -> Option<ScreenId> {
@@ -89,7 +93,14 @@ impl ScreensBackend {
         });
     }
 
-    /// The screen to capture and to point at.
+    /// Finds the screen to capture and to point at among those that are there right now, which can be others than
+    /// in the last report.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn pick<T: Copy>(&self, all: &[(ScreenId, T)]) -> Option<(ScreenId, T)> {
+        all.get(self.state.borrow().pick(all)).copied()
+    }
+
+    /// The same among those in the last report.
     pub fn shown(&self) -> Option<ScreenId> {
         self.state.borrow().shown()
     }
@@ -247,6 +258,16 @@ mod tests {
         assert_eq!(publish(10), Some(1));
         backend.report(screens(&[20]));
         assert_eq!(publish(20), Some(0));
+    }
+
+    #[test]
+    fn picks_among_the_screens_that_are_there() {
+        let (_session, backend) = Screens::new(Some(20));
+        backend.report(screens(&[10, 20]));
+        assert_eq!(backend.pick(&[(10, 'a'), (20, 'b')]), Some((20, 'b')));
+        // It has just gone, and that was not reported yet.
+        assert_eq!(backend.pick(&[(10, 'a')]), Some((10, 'a')));
+        assert_eq!(backend.pick::<char>(&[]), None);
     }
 
     #[test]

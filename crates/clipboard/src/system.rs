@@ -32,12 +32,14 @@ impl Clipboard {
         self.0.get_text().ok()
     }
 
-    /// Takes text with the line endings of [`crate::Filter`].
-    pub fn write(&mut self, text: String) {
+    /// Takes text with the line endings of [`crate::Filter`]. Returns whether it worked.
+    pub fn write(&mut self, text: String) -> bool {
         let native = if cfg!(windows) { text.replace('\n', "\r\n") } else { text };
-        if let Err(e) = self.0.set_text(native) {
+        let result = self.0.set_text(native);
+        if let Err(e) = &result {
             warn!("could not set the clipboard: {e}");
         }
+        result.is_ok()
     }
 }
 
@@ -166,7 +168,7 @@ mod tests {
         assert_eq!(clipboard.read(), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
         signal("-CONT");
-        clipboard.write("from\nelsewhere".into());
+        assert!(clipboard.write("from\nelsewhere".into()));
         assert_eq!(clipboard.read().as_deref(), Some("from\nelsewhere"));
     }
 }

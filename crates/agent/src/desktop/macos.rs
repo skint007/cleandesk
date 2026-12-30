@@ -420,8 +420,8 @@ fn displays() -> Vec<CGDirectDisplayID> {
 
 /// The display to capture and to point at.
 fn shown_display(screens: &ScreensBackend) -> Option<CGDirectDisplayID> {
-    let shown = screens.shown()?;
-    displays().into_iter().find(|display| ScreenId::from(*display) == shown)
+    let all: Vec<_> = displays().into_iter().map(|display| (display.into(), display)).collect();
+    screens.pick(&all).map(|(_, display)| display)
 }
 
 fn report_screens(screens: &ScreensBackend) {
@@ -606,7 +606,7 @@ impl Injector {
         let event = match event {
             InputEvent::PointerMove { x, y } => {
                 self.pointer = (x, y);
-                self.display = self.shown_display();
+                self.display = shown_display(&self.screens);
                 self.position = self.locate(self.pointer);
                 let dragging = self.held_buttons.first().copied();
                 let kind = match dragging.map(|(button, _)| button) {
@@ -629,7 +629,7 @@ impl Injector {
             InputEvent::PointerButton { button, pressed } => {
                 if pressed {
                     // Another display can have taken its place since the pointer last moved.
-                    self.display = self.shown_display();
+                    self.display = shown_display(&self.screens);
                 }
                 // The resolution may have changed too.
                 self.position = self.locate(self.pointer);
@@ -693,16 +693,10 @@ impl Injector {
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     }
 
-    /// If the shown display has just gone, another one takes its place right away.
-    fn shown_display(&self) -> Option<CGDirectDisplayID> {
-        report_screens(&self.screens);
-        shown_display(&self.screens)
-    }
-
     /// The point on the desktop for a position on the display that the viewer points at.
     fn locate(&self, (x, y): (u16, u16)) -> CGPoint {
         let there = self.display.filter(|display| displays().contains(display));
-        let display = there.or_else(|| self.shown_display());
+        let display = there.or_else(|| shown_display(&self.screens));
         let area = CGDisplayBounds(display.unwrap_or_else(|| CGMainDisplayID()));
         let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
         CGPoint::new(area.origin.x + scale(x, area.size.width), area.origin.y + scale(y, area.size.height))

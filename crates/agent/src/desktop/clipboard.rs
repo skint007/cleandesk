@@ -84,6 +84,16 @@ impl ClipboardBackend {
         });
     }
 
+    /// To be called if text from [`Self::received`] did not get to the clipboard, so that it counts as new when it
+    /// is copied here.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn forget(&self) {
+        self.0.send_if_modified(|state| {
+            state.filter.forget();
+            false
+        });
+    }
+
     /// The clipboard must not be read while this is `false`.
     pub fn is_shared(&self) -> bool {
         self.0.borrow().sharing

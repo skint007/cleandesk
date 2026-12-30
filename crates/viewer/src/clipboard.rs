@@ -36,8 +36,11 @@ impl LocalClipboard {
             for request in requests_rx {
                 match request {
                     Request::Write(text) => {
-                        if let Some(text) = filter.received(text) {
-                            clipboard.write(text);
+                        if let Some(text) = filter.received(text)
+                            && !clipboard.write(text)
+                        {
+                            // It is not there, so it is new if it is copied here.
+                            filter.forget();
                         }
                     }
                     Request::Read { session } => {

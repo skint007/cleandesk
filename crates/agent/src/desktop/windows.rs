@@ -42,7 +42,7 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     let screen_for_input = backend.clone();
     let marks = marks::start(caller.who().to_owned(), {
         let screens = backend.clone();
-        move || Ok(Overlay::new(move || shown_screen(&screens, &screen_areas()).map(|(_, area)| area)))
+        move || Ok(Overlay::new(move || screens.pick(&screen_areas()).map(|(_, area)| area)))
     });
     std::thread::Builder::new().name("capture".into()).spawn(move || capture(&frame_tx, &backend))?;
     let (input, mut events) = mpsc::channel(256);
@@ -159,11 +159,6 @@ fn screen_id(monitor: HMONITOR) -> ScreenId {
     }
 }
 
-fn shown_screen(screens: &ScreensBackend, areas: &[(ScreenId, RECT)]) -> Option<(ScreenId, RECT)> {
-    let shown = screens.shown()?;
-    areas.iter().find(|(id, _)| *id == shown).copied()
-}
-
 fn report_screens(screens: &ScreensBackend, areas: &[(ScreenId, RECT)]) {
     let size = |area| {
         let (width, height) = size_of_area(area);
@@ -200,7 +195,7 @@ fn capture(frames: &watch::Sender<Option<Arc<Frame>>>, screens: &ScreensBackend)
         let changed_desktop = desktop.follow();
         let areas = screen_areas();
         report_screens(screens, &areas);
-        let Some((id, area)) = shown_screen(screens, &areas) else {
+        let Some((id, area)) = screens.pick(&areas) else {
             std::thread::sleep(FRAME_TIME);
             continue;
         };
@@ -220,15 +215,14 @@ fn capture(frames: &watch::Sender<Option<Arc<Frame>>>, screens: &ScreensBackend)
         match result {
             Ok(frame) => {
                 failing = false;
-                let shown = Some((id, screens.position()));
-                let unchanged = published == shown
-                    && frames
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|last| last.width == frame.width && last.bgra == frame.bgra);
+                let position = screens.position();
+                let unchanged = published == Some(id)
+                    && frames.borrow().as_ref().is_some_and(|last| {
+                        last.screen == position && last.width == frame.width && last.bgra == frame.bgra
+                    });
                 if !unchanged {
                     screens.publish(frames, id, frame);
-                    published = shown;
+                    published = Some(id);
                 }
             }
             Err(e) => {
@@ -348,11 +342,7 @@ fn inject(event: InputEvent, screens: &ScreensBackend) -> io::Result<()> {
     let notches = |v: f32| (v * 120.0).round() as i32;
     let inputs = match event {
         InputEvent::PointerMove { x, y } => {
-            let areas = screen_areas();
-            // If the shown screen has just gone, another one takes its place right away. A click can follow, which
-            // must not end up where the pointer was before.
-            report_screens(screens, &areas);
-            let Some((_, area)) = shown_screen(screens, &areas) else { return Ok(()) };
+            let Some((_, area)) = screens.pick(&screen_areas()) else { return Ok(()) };
             let (x, y) = locate(x, y, &area);
             vec![mouse(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]
         }
