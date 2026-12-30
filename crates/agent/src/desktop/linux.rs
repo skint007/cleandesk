@@ -16,7 +16,7 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use ashpd::desktop::{PersistMode, Session};
 use cleandesk_proto::{InputEvent, MouseButton, Screen, write_private};
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use super::linux_overlay::Overlay;
@@ -30,20 +30,11 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A session does not wait longer than this for its notification to show.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an approval that needs nobody can still take after the viewer has left.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn open(caller: &Caller) -> Result<Desktop> {
-    let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
-    let known = token.is_some();
-    let approval = approve(token);
-    let approved = if known {
-        // Each token works once. If the viewer left before we have the next one, and we stopped here, nobody
-        // could connect any more until someone approves it at the computer. So this always runs to its end.
-        tokio::spawn(approval).await?
-    } else {
-        // There is a dialog, which goes away together with the viewer.
-        approval.await
-    };
-    let Approved { remote, screencast, guard, portal_clipboard, granted } = approved?;
+    let Approved { remote, screencast, guard, portal_clipboard, granted } = approved().await?;
     let session = guard.0.clone();
     let mut targets: Vec<Target> = granted.streams().iter().map(Target::new).collect();
     if targets.is_empty() {
@@ -82,6 +73,33 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         drop(guard);
     });
     Ok(Desktop { frames, input, clipboard, screens, marks })
+}
+
+/// Asks the desktop, with the token from the last time if there is one.
+///
+/// Each token works once. If the viewer left before we have the next one, and we stopped there, nobody could
+/// connect any more until someone approves it at the computer. So this goes on for a moment then. Not for longer,
+/// because the desktop shows a dialog if it does not accept the token, and that has to go away.
+async fn approved() -> Result<Approved> {
+    // The next one has to wait for the new token.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let (viewer, left) = oneshot::channel::<()>();
+    let approval = tokio::spawn(async move {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
+        let more_time = if token.is_some() { FINISH_TIMEOUT } else { Duration::ZERO };
+        let too_late = async {
+            let _ = left.await;
+            tokio::time::sleep(more_time).await;
+        };
+        tokio::select! {
+            approved = approve(token) => approved,
+            () = too_late => bail!("the viewer left before the desktop had answered"),
+        }
+    });
+    let approved = approval.await?;
+    drop(viewer);
+    approved
 }
 
 /// What the desktop has allowed.

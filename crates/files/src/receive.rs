@@ -12,6 +12,8 @@ use crate::{MAX_NAME, Progress, TRANSFER_LIMIT};
 const MAX_ITEMS: usize = 1_000_000;
 /// Left free, because systems do not work well with a full disk.
 const RESERVE: u64 = 100 * 1024 * 1024;
+/// What a file or folder takes up at least, on most systems.
+const ITEM_SIZE: u64 = 4096;
 
 #[derive(Debug)]
 pub struct Received {
@@ -37,6 +39,7 @@ pub async fn receive(
     let mut inside: Vec<PathBuf> = Vec::new();
     let mut items = 0;
     let mut limit = most(0);
+    let space = available(&folder).unwrap_or(u64::MAX).saturating_sub(RESERVE);
     loop {
         let msg = read_msg(input, TRANSFER_LIMIT).await?;
         let current = inside.last().unwrap_or(&folder);
@@ -44,11 +47,7 @@ pub async fn receive(
             // Only at the start, so that it cannot be raised later.
             FileMsg::Total(total) if progress == Progress::default() && items == 0 => {
                 progress.total = total;
-                let space = available(&folder).unwrap_or(u64::MAX).saturating_sub(RESERVE);
-                if total > space {
-                    bail!("there is not enough space in {}", folder.display());
-                }
-                limit = most(total).min(space);
+                limit = most(total);
             }
             FileMsg::Folder { name } if file.is_none() => {
                 count(&mut items, &name)?;
@@ -84,6 +83,10 @@ pub async fn receive(
             FileMsg::Failed(reason) => bail!(shortened(reason)),
             _ => bail!("the other side sent files in the wrong order"),
         }
+        let needed = progress.done.max(progress.total).saturating_add(items as u64 * ITEM_SIZE);
+        if needed > space {
+            bail!("there is not enough space in {}", folder.display());
+        }
         on_progress(progress);
     }
 }
@@ -91,22 +94,26 @@ pub async fn receive(
 /// How much can still be written there. `None` if the system does not say.
 fn available(folder: &Path) -> Option<u64> {
     #[cfg(unix)]
-    return rustix::fs::statvfs(folder).ok().map(|space| space.f_bavail.saturating_mul(space.f_frsize));
+    {
+        let space = rustix::fs::statvfs(folder).ok()?;
+        // Some network folders answer, but with zeros.
+        (space.f_blocks != 0).then(|| space.f_bavail.saturating_mul(space.f_frsize))
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         let folder: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
-        let mut free = 0;
-        // SAFETY: the path ends with a zero, and there is room for the one number that we ask for.
+        let (mut free, mut size) = (0, 0);
+        // SAFETY: the path ends with a zero, and there is room for the two numbers that we ask for.
         let known = unsafe {
             windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
                 folder.as_ptr(),
                 &mut free,
-                std::ptr::null_mut(),
+                &mut size,
                 std::ptr::null_mut(),
             )
         };
-        (known != 0).then_some(free)
+        (known != 0 && size != 0).then_some(free)
     }
 }
 
