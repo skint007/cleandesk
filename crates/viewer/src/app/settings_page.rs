@@ -1,6 +1,9 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
-use cleandesk_proto::net::VersionMismatch;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use cleandesk_proto::net::{VersionMismatch, server_address};
 use cleandesk_proto::{
     Device, Kind, Person, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings, ViewerToServer, You,
 };
@@ -132,10 +135,14 @@ impl App {
         };
         let server = egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address");
         field(ui, "Server", server);
-        // A code works only once, and is typed by hand.
-        let hidden = is_long(&self.form.key, ui);
+        // So that a token cannot be copied out of it either.
+        let hidden = self.form.key.trim().len() > CODE_LENGTH;
+        let mut layouter = lay_out_key;
         let hint = if self.settings.is_some() { "Leave empty to keep the current one" } else { "" };
-        let key = egui::TextEdit::singleline(&mut self.form.key).password(hidden).hint_text(hint);
+        let key = egui::TextEdit::singleline(&mut self.form.key)
+            .password(hidden)
+            .hint_text(hint)
+            .layouter(&mut layouter);
         field(ui, "Invite code or access token", key);
         ui.weak("Ask an admin of the server for an invite code");
         field(ui, "Your name", egui::TextEdit::singleline(&mut self.form.name).char_limit(40));
@@ -299,7 +306,7 @@ impl App {
         });
         if let Some(Code { purpose: Purpose::Person, code, minutes }) = &self.code {
             show_code(ui, code, *minutes);
-            let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
+            let server = self.server_for_others();
             ui.label(format!("They enter it in the CleanDesk viewer, with {server} as the server."));
         }
         let you = self.you.as_ref().map(|you| you.id.clone());
@@ -357,6 +364,13 @@ impl App {
         }
     }
 
+    /// How other computers reach the server. We may be on the same computer as it is, and know it by another name.
+    fn server_for_others(&self) -> String {
+        let known = self.settings.as_ref().map(|settings| settings.server.clone()).unwrap_or_default();
+        let address = self.server.as_ref().map(|server| &server.address);
+        address.filter(|address| is_local(&known) && !is_local(address)).cloned().unwrap_or(known)
+    }
+
     fn create_code(&mut self, purpose: Purpose) {
         self.code = None;
         self.send(ViewerToServer::CreateCode(purpose));
@@ -371,8 +385,8 @@ impl App {
         }
         let Some(Code { purpose: Purpose::Computer, code, minutes }) = &self.code else { return };
         show_code(ui, code, *minutes);
-        let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
-        let options = format!("--server {} --code {}", quoted(server), code.expose());
+        let server = self.server_for_others();
+        let options = format!("--server {} --code {}", quoted(&server), code.expose());
         let commands = [
             ("Linux, from the package", format!("cleandesk-agent setup {options}")),
             (
@@ -471,14 +485,25 @@ impl App {
     }
 }
 
-/// Whether a key is too long for a code, so that nobody should see it. Also if it is only just being pasted.
-fn is_long(key: &str, ui: &Ui) -> bool {
-    let pasted = |event: &egui::Event| match event {
-        egui::Event::Paste(text) => text.trim().len(),
-        _ => 0,
-    };
-    let pasted: usize = ui.input(|i| i.events.iter().map(pasted).sum());
-    key.trim().len() + pasted > CODE_LENGTH
+/// How the field for a key looks. A code is typed by hand and works only once, so it can be seen. Anything longer is
+/// hidden, however it got there: this is asked about the text that is about to be drawn.
+fn lay_out_key(ui: &Ui, key: &dyn egui::TextBuffer, _: f32) -> Arc<egui::Galley> {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    // As in other fields.
+    let color = ui.visuals().widgets.inactive.text_color();
+    ui.painter().layout_no_wrap(shown_key(key.as_str()), font, color)
+}
+
+fn shown_key(key: &str) -> String {
+    if key.trim().len() > CODE_LENGTH { "•".repeat(key.chars().count()) } else { key.to_owned() }
+}
+
+/// Whether only this computer itself can reach a server with this name.
+fn is_local(server: &str) -> bool {
+    let server = server_address(server);
+    let host = server.rsplit_once(':').map_or(&*server, |(host, _)| host);
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
+    host.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|ip| ip.is_loopback())
 }
 
 fn version() -> String {
@@ -561,6 +586,23 @@ mod tests {
         assert_eq!(changes(&old, &old), []);
         let new = ServerSettings { code_minutes: 15, ..old.clone() };
         assert_eq!(changes(&old, &new), [ServerSetting::CodeMinutes(15)]);
+    }
+
+    #[test]
+    fn only_codes_can_be_seen() {
+        assert_eq!(shown_key("7k3m-9p2x"), "7k3m-9p2x");
+        let token = Secret::generate();
+        assert_eq!(shown_key(token.expose()), "•".repeat(32));
+    }
+
+    #[test]
+    fn local_servers() {
+        for server in ["localhost", "LOCALHOST:7420", "127.0.0.1", "127.0.0.2:9000", "[::1]:7420"] {
+            assert!(is_local(server), "{server}");
+        }
+        for server in ["home-server", "100.64.0.1:7420", "[fd7a:115c:a1e0::1]:7420", ""] {
+            assert!(!is_local(server), "{server}");
+        }
     }
 
     #[test]

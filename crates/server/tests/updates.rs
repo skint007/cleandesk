@@ -145,3 +145,20 @@ async fn updates_stop_for_those_who_are_connected_already() {
     write_msg(&mut writer, &UpdateRequest::File("agent_test".into())).await.unwrap();
     assert_eq!(read_msg::<Option<u64>>(&mut reader, 1024).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn updates_stop_for_those_who_are_downloading() {
+    let world = world().await;
+    // Much more than what is on its way at any time.
+    let contents = vec![7; 64 << 20];
+    world.publish("9.8.7", &contents);
+    let (mut reader, mut writer) = net::open_updates(&world.source.server).await.unwrap();
+    write_msg(&mut writer, &UpdateRequest::File("agent_test".into())).await.unwrap();
+    assert_eq!(read_msg::<Option<u64>>(&mut reader, 1024).await.unwrap(), Some(contents.len() as u64));
+    let db = Db::open(&world.folder.path().join("server.db")).unwrap();
+    db.change_setting(ServerSetting::OfferUpdates(false)).unwrap();
+    let mut received = Vec::new();
+    // Can also end with an error.
+    let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut received).await;
+    assert!(received.len() < contents.len(), "{}", received.len());
+}

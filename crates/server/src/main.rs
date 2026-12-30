@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
             println!("{}", code.expose());
             // Only for people. A script should not have the code in its log.
             if std::io::stdout().is_terminal() {
-                println!("{}", enroll_help(reachable(db.address()?), code.expose()));
+                println!("{}", enroll_help(db.address()?.and_then(net::reachable), code.expose()));
             }
         }
         Command::Invite => println!("{}", db.create_code(Purpose::Person)?.0.expose()),
@@ -132,15 +132,6 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Where others reach a server that listens there.
-fn reachable(address: Option<SocketAddr>) -> Option<SocketAddr> {
-    let mut address = address?;
-    if address.ip().is_unspecified() {
-        address.set_ip(net::tailnet_ip()?);
-    }
-    Some(address)
 }
 
 /// What to do with a code.

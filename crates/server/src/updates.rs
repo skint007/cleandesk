@@ -50,6 +50,8 @@ pub async fn serve(
                 if read == 0 {
                     return Ok(());
                 }
+                // An admin may have just found out that it is bad. What is incomplete is not installed.
+                anyhow::ensure!(offered()?, "updates were turned off");
                 tokio::time::timeout(PEER_TIMEOUT, writer.write_all(&buffer[..read]))
                     .await
                     .context("the other side stopped responding")??;
