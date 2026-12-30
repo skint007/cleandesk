@@ -122,9 +122,9 @@ async fn control_an_unattended_computer() {
     // More than the in-flight limit, so acknowledgements must be working.
     until("20 frames", || session.frames() >= 20).await;
     let picture = session.take_picture().unwrap();
-    assert_eq!(picture.size, [1280, 720]);
+    assert_eq!(picture.image.resolution(), [1280, 720]);
     // The middle of the first bar is mostly red, allowing for compression.
-    let pixel = &picture.rgba[(100 * 1280 + 160) * 4..][..3];
+    let pixel = &picture.image.as_raw()[(100 * 1280 + 160) * 4..][..3];
     assert!(pixel[0] > 150 && pixel[1] < 60 && pixel[2] < 60, "{pixel:?}");
 
     let sent = [
@@ -344,7 +344,7 @@ async fn switching_screens() {
     session.select_screen(1);
     let mut size = None;
     until("the other screen", || {
-        size = session.take_picture().map(|picture| picture.size).or(size);
+        size = session.take_picture().map(|picture| picture.image.resolution()).or(size);
         size == Some([800, 600])
     })
     .await;
@@ -355,7 +355,8 @@ async fn switching_screens() {
 
     // There is no such screen, so the first one counts.
     session.select_screen(7);
-    until("the first screen", || session.take_picture().is_some_and(|p| p.size == [1280, 720])).await;
+    until("the first screen", || session.take_picture().is_some_and(|p| p.image.resolution() == [1280, 720]))
+        .await;
     assert_eq!(session.screens().selected, 0);
 }
 
@@ -423,7 +424,7 @@ async fn drawing_on_the_screen() {
     // The color in the middle of the picture, where nothing else moves by.
     let is_blue = || {
         session.take_picture().map(|picture| {
-            let pixel = &picture.rgba[(600 * 1280 + 480) * 4..][..3];
+            let pixel = &picture.image.as_raw()[(600 * 1280 + 480) * 4..][..3];
             pixel[2] > 180 && pixel[1] > 100
         })
     };

@@ -9,6 +9,7 @@ use cleandesk_proto::{
     AgentToViewer, CLIPBOARD_LIMIT, InputEvent, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
     ViewerToAgent,
 };
+use eframe::egui::{Color32, ColorImage};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use tokio::sync::mpsc;
@@ -30,8 +31,7 @@ pub enum Phase {
 pub struct Picture {
     /// Which of the screens it shows.
     pub screen: usize,
-    pub size: [usize; 2],
-    pub rgba: Vec<u8>,
+    pub image: ColorImage,
 }
 
 struct Shared {
@@ -272,10 +272,11 @@ fn decode(
             if width.max(height) > MAX_SIDE {
                 bail!("the picture is too large ({width}x{height})");
             }
-            let mut rgba = vec![0; width * height * 4];
-            yuv.write_rgba8(&mut rgba);
+            // Ready to show, so that the window does not have to convert it.
+            let mut image = ColorImage::filled([width, height], Color32::TRANSPARENT);
+            yuv.write_rgba8(image.as_raw_mut());
             let mut shared = lock(shared);
-            shared.picture = Some(Picture { screen, size: [width, height], rgba });
+            shared.picture = Some(Picture { screen, image });
             shared.frames += 1;
         }
         let _ = tx.blocking_send(ViewerToAgent::Ack);

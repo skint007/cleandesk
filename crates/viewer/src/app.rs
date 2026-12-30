@@ -533,10 +533,11 @@ impl Remote {
         let ctx = ui.ctx().clone();
         if let Some(picture) = self.session.take_picture() {
             self.pointer.saw_screen(picture.screen);
-            let image = egui::ColorImage::from_rgba_premultiplied(picture.size, &picture.rgba);
             match &mut self.texture {
-                Some(texture) => texture.set(image, TextureOptions::LINEAR),
-                None => self.texture = Some(ctx.load_texture("remote", image, TextureOptions::LINEAR)),
+                Some(texture) => texture.set(picture.image, TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ctx.load_texture("remote", picture.image, TextureOptions::LINEAR));
+                }
             }
         }
         self.fps.update(self.session.frames());
