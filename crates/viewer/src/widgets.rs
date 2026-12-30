@@ -1,7 +1,7 @@
 //! What the pages are made of.
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke,
+    self, Align, Color32, CornerRadius, Id, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
@@ -122,6 +122,29 @@ pub(crate) fn setting<R>(
     room: f32,
     control: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    place_setting(ui, title, explanation, room, control).0
+}
+
+/// Like [`setting`], for something that does not say itself what it is for, such as a text field.
+pub(crate) fn labelled_setting(
+    ui: &mut Ui,
+    title: &str,
+    explanation: &str,
+    room: f32,
+    control: impl FnOnce(&mut Ui) -> Response,
+) {
+    let (control, title) = place_setting(ui, title, explanation, room, control);
+    control.labelled_by(title);
+}
+
+/// Also returns the ID of the title.
+fn place_setting<R>(
+    ui: &mut Ui,
+    title: &str,
+    explanation: &str,
+    room: f32,
+    control: impl FnOnce(&mut Ui) -> R,
+) -> (R, Id) {
     let width = ui.available_width();
     let text_width = (width - room - 16.0).max(80.0);
     let height_of = |text: &str, size: f32| {
@@ -139,15 +162,16 @@ pub(crate) fn setting<R>(
         pos2(rect.left(), rect.center().y - text_height / 2.0),
         vec2(text_width, text_height),
     );
-    part(ui, text, Layout::top_down(Align::Min), |ui| {
+    let title = part(ui, text, Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add(Label::new(title).wrap());
+        let title = ui.add(Label::new(title).wrap()).id;
         if !explanation.is_empty() {
             ui.add(Label::new(RichText::new(explanation).small().weak()).wrap());
         }
+        title
     });
     let place = Rect::from_min_max(pos2(rect.right() - room, rect.top()), rect.max);
-    part(ui, place, Layout::right_to_left(Align::Center), control)
+    (part(ui, place, Layout::right_to_left(Align::Center), control), title)
 }
 
 /// Before the first [`setting`] of a group. `title` can be empty.

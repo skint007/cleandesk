@@ -32,8 +32,10 @@ pub fn tailnet_ip() -> Option<IpAddr> {
 /// Whether an `ip:port` belongs to this computer.
 pub fn is_this_computer(address: &str) -> bool {
     let Ok(address) = address.parse::<SocketAddr>() else { return false };
-    if_addrs::get_if_addrs()
-        .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.ip() == address.ip()))
+    // Every computer has the loopback addresses.
+    !address.ip().is_loopback()
+        && if_addrs::get_if_addrs()
+            .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.ip() == address.ip()))
 }
 
 /// Picks it from the names and addresses of all interfaces.
@@ -361,8 +363,14 @@ mod tests {
 
     #[test]
     fn knows_itself() {
-        assert!(is_this_computer("127.0.0.1:7421"));
-        assert!(!is_this_computer("192.0.2.1:7421") && !is_this_computer("nonsense"));
+        for other in ["127.0.0.1:7421", "[::1]:7421", "192.0.2.1:7421", "nonsense"] {
+            assert!(!is_this_computer(other), "{other}");
+        }
+        // Computers without a network have none of these.
+        for interface in if_addrs::get_if_addrs().unwrap().iter().filter(|interface| !interface.is_loopback())
+        {
+            assert!(is_this_computer(&SocketAddr::new(interface.ip(), 7421).to_string()));
+        }
     }
 
     #[test]

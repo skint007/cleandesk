@@ -58,6 +58,8 @@ pub struct App {
     here: Option<DeviceId>,
     /// The computer that was shown as the one that Enter connects to.
     first: Option<DeviceId>,
+    /// What the list was last searched for.
+    searched: String,
     filter: String,
     /// The computer we asked the server to connect us to.
     requested: Option<Device>,
@@ -81,6 +83,7 @@ enum Link {
 enum Dialog {
     Rename(Device, String),
     Remove(Device),
+    Share(Device),
     SetOwner(Device, Option<PersonId>),
     SetAdmin(Person, bool),
     RemovePerson(Person),
@@ -145,6 +148,7 @@ impl App {
             code: None,
             here: None,
             first: None,
+            searched: String::new(),
             filter: String::new(),
             requested: None,
             notice: None,
@@ -276,6 +280,13 @@ impl App {
                         }
                         done = ui.button("Cancel").clicked();
                     });
+                }
+                Dialog::Share(device) => {
+                    ui.heading(format!("Share {}", device.name));
+                    ui.label("Choose who can see it and connect to it. Admins always can.");
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| self.show_shares(ui, device));
+                    ui.add_space(8.0);
+                    done = ui.button("Done").clicked();
                 }
                 Dialog::SetOwner(device, owner) => {
                     ui.heading(format!("Who owns {}?", device.name));

@@ -14,7 +14,8 @@ use crate::shortcuts::Shortcuts;
 use crate::theme::{Palette, medium};
 use crate::updates::{self, Updates};
 use crate::widgets::{
-    self, copyable, danger, navigation, paint_icon, primary, segments, setting, settings_start, switch,
+    self, copyable, danger, labelled_setting, navigation, paint_icon, primary, segments, setting,
+    settings_start, switch,
 };
 use crate::{Settings, directory};
 
@@ -340,27 +341,39 @@ impl App {
         settings_start(ui, "");
         let mut left = false;
         let mut field = |ui: &mut Ui, field: egui::TextEdit<'_>| {
-            left |= ui.add(field.desired_width(180.0).margin(vec2(10.0, 7.0))).lost_focus();
+            let field = ui.add(field.desired_width(180.0).margin(vec2(10.0, 7.0)));
+            left |= field.lost_focus();
+            field
         };
-        setting(ui, "Server", "", ROOM, |ui| {
-            field(ui, egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address"));
+        labelled_setting(ui, "Server", "", ROOM, |ui| {
+            field(ui, egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address"))
         });
-        setting(ui, "Your name", "Shown to people when you ask to connect", ROOM, |ui| {
-            field(ui, egui::TextEdit::singleline(&mut self.form.name).char_limit(40));
+        labelled_setting(ui, "Your name", "Shown to people when you ask to connect", ROOM, |ui| {
+            field(ui, egui::TextEdit::singleline(&mut self.form.name).char_limit(40))
         });
         let known = match &self.you {
             Some(you) if you.admin => format!("As {}, an admin of this server", you.name),
             Some(you) => format!("As {}. You see your own computers and those shared with you", you.name),
             None => "Not right now".into(),
         };
-        setting(ui, "Signed in", &known, ROOM, |ui| {
-            if self.form.another_key {
-                let key = self.form.key_field(ui).hint_text("Code or token");
-                field(ui, key);
-            } else if ui.button("Use another code or token").clicked() {
-                self.form.another_key = true;
-            }
-        });
+        if self.form.another_key {
+            labelled_setting(
+                ui,
+                "Another code or token",
+                "Leave this empty to keep the current one",
+                ROOM,
+                |ui| {
+                    let key = self.form.key_field(ui);
+                    field(ui, key)
+                },
+            );
+        } else {
+            setting(ui, "Signed in", &known, ROOM, |ui| {
+                if ui.button("Use another code or token").clicked() {
+                    self.form.another_key = true;
+                }
+            });
+        }
         let saved = self.settings.as_ref();
         let changed = saved.is_none_or(|saved| {
             saved.server != self.form.server.trim() || saved.name != self.form.name.trim()
@@ -418,23 +431,28 @@ impl App {
         );
         for device in own {
             settings_start(ui, &device.name);
-            let others: Vec<Person> =
-                self.people.iter().filter(|person| !person.admin && person.id != you.id).cloned().collect();
-            if others.is_empty() {
-                ui.add_space(8.0);
-                ui.weak("There is nobody else to share it with.");
-            }
-            for person in others {
-                setting(ui, &person.name, "", 38.0, |ui| {
-                    ui.push_id((&device.id, &person.id), |ui| {
-                        let mut shared = person.shared.contains(&device.id);
-                        if switch(ui, &mut shared, &format!("{} can connect to {}", person.name, device.name))
-                        {
-                            self.share(&device, &person, shared);
-                        }
-                    });
+            self.show_shares(ui, &device);
+        }
+    }
+
+    /// Everyone who may or may not connect to a computer.
+    pub(super) fn show_shares(&self, ui: &mut Ui, device: &Device) {
+        // The owner always can, like admins.
+        let others = |person: &&Person| !person.admin && Some(&person.id) != device.owner.as_ref();
+        let others: Vec<&Person> = self.people.iter().filter(others).collect();
+        if others.is_empty() {
+            ui.add_space(8.0);
+            ui.weak("There is nobody else to share it with.");
+        }
+        for person in others {
+            setting(ui, &person.name, "", 38.0, |ui| {
+                ui.push_id((&device.id, &person.id), |ui| {
+                    let mut shared = person.shared.contains(&device.id);
+                    if switch(ui, &mut shared, &format!("{} can connect to {}", person.name, device.name)) {
+                        self.share(device, person, shared);
+                    }
                 });
-            }
+            });
         }
     }
 
@@ -642,7 +660,7 @@ impl App {
                            understand the server stay offline until it is on again.";
         setting(ui, title, explanation, 38.0, |ui| switch(ui, &mut new.offer_updates, title));
         let title = "How long new codes are valid";
-        setting(ui, title, "For inviting people and adding computers", 130.0, |ui| {
+        labelled_setting(ui, title, "For inviting people and adding computers", 130.0, |ui| {
             egui::ComboBox::from_id_salt("code_minutes")
                 .selected_text(duration(i64::from(new.code_minutes) * 60))
                 .show_ui(ui, |ui| {
@@ -650,7 +668,8 @@ impl App {
                         let text = duration(i64::from(minutes) * 60);
                         ui.selectable_value(&mut new.code_minutes, minutes, text);
                     }
-                });
+                })
+                .response
         });
         let title = "Members can share their own computers";
         let explanation =

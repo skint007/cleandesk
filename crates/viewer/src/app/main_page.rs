@@ -126,10 +126,15 @@ impl App {
         }
         // Taken before anything else sees it, so that it does only one thing. Not without having searched, or a stray
         // key would disturb someone.
-        let enter = undisturbed
-            && !self.filter.trim().is_empty()
-            && ui.memory(|memory| memory.has_focus(id))
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let mut enter = false;
+        if undisturbed && !self.filter.trim().is_empty() && ui.memory(|memory| memory.has_focus(id)) {
+            // Not from holding it down, because what is first can have changed since it was pressed.
+            let pressed = |event: &egui::Event| {
+                matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. })
+            };
+            enter = ui.input(|i| i.events.iter().any(pressed));
+            enter &= ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
         let field = egui::TextEdit::singleline(&mut self.filter)
             .id(id)
             .hint_text("Find a computer")
@@ -151,15 +156,22 @@ impl App {
         }
         let shown = found(&self.devices, &self.filter);
         let first = first_choice(&shown, self.here.as_ref());
-        // Only if the user has already seen that it is the first one. It can have changed just now.
-        let seen = std::mem::replace(&mut self.first, first.clone());
+        // Only if the user has already seen that it is the first one. It can have changed just now, or be out of view.
+        let seen = self.first.take();
         if enter
+            && seen.is_some()
             && seen == first
             && let Some(device) = shown.iter().find(|device| Some(&device.id) == first.as_ref())
         {
             self.connect_to(device);
         }
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+        if self.searched != self.filter {
+            self.searched.clone_from(&self.filter);
+            // The best matches are at the top.
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
             if shown.is_empty() {
                 title(ui, "No computer matches.");
             }
@@ -211,6 +223,9 @@ impl App {
         let height = if device.online { 50.0 } else { 42.0 };
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let row = area.shrink2(vec2(SIDE - 8.0, 0.0));
+        if first && ui.clip_rect().y_range().contains(row.center().y) {
+            self.first = Some(device.id.clone());
+        }
         if first || ui.rect_contains_pointer(row) {
             ui.painter().rect_filled(row, 7.0, palette.panel);
         }
@@ -291,8 +306,8 @@ impl App {
             ui.set_width(220.0);
             if !self.is_admin() {
                 // Their own computer. This is all that they can change about it.
-                if entry(ui, icons::SHARE, "Share with people") {
-                    self.open_settings(Page::Sharing);
+                if entry(ui, icons::PEOPLE, "Share with people") {
+                    self.dialog = Some(Dialog::Share(device.clone()));
                 }
                 return;
             }
@@ -308,7 +323,7 @@ impl App {
             });
             ui.separator();
             if entry(ui, icons::PEOPLE, "Share with people") {
-                self.open_settings(Page::People);
+                self.dialog = Some(Dialog::Share(device.clone()));
             }
             if entry(ui, icons::PERSON, "Owner") {
                 self.dialog = Some(Dialog::SetOwner(device.clone(), device.owner.clone()));
