@@ -3,11 +3,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{connect, read_live, server_address, spawn_writer};
-use cleandesk_proto::{
-    CONTROL_LIMIT, DIRECTORY_VERSION, Hello, Login, LoginReply, ServerToViewer, VIDEO_LIMIT, ViewerToServer,
-    read_msg, write_msg,
-};
+use cleandesk_proto::net::{self, VersionMismatch, read_live, server_address, spawn_writer};
+use cleandesk_proto::{DIRECTORY_VERSION, Login, LoginReply, ServerToViewer, VIDEO_LIMIT, ViewerToServer};
 use tokio::sync::mpsc;
 
 use crate::{Settings, Wake};
@@ -42,7 +39,9 @@ impl Directory {
             loop {
                 match run(&settings, &emit, &mut requests_rx).await {
                     Ok(()) => return,
-                    Err(e) if e.is::<Refused>() => return emit(Event::Refused(e.to_string())),
+                    Err(e) if e.is::<Refused>() || e.is::<VersionMismatch>() => {
+                        return emit(Event::Refused(e.to_string()));
+                    }
                     Err(e) => emit(Event::Disconnected(format!("{e:#}"))),
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -78,19 +77,9 @@ async fn run(
     emit: &impl Fn(Event),
     requests: &mut mpsc::UnboundedReceiver<ViewerToServer>,
 ) -> Result<()> {
-    let (mut reader, mut writer) = connect(&server_address(&settings.server)).await?.into_split();
-    let exchange = async {
-        write_msg(&mut writer, &Hello { version: DIRECTORY_VERSION }).await?;
-        let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch(DIRECTORY_VERSION) {
-            bail!(Refused(reason));
-        }
-        write_msg(&mut writer, &Login::Viewer { token: settings.token.clone() }).await?;
-        read_msg::<LoginReply>(&mut reader, CONTROL_LIMIT).await
-    };
-    let reply = tokio::time::timeout(Duration::from_secs(10), exchange)
-        .await
-        .context("the server did not answer")??;
+    let login = Login::Viewer { token: settings.token.clone() };
+    let server = server_address(&settings.server);
+    let (reply, (mut reader, writer)) = net::ask(&server, DIRECTORY_VERSION, &login).await?;
     match reply {
         LoginReply::Viewer { admin, .. } => emit(Event::Connected { admin }),
         LoginReply::Refused(reason) => bail!(Refused(reason)),

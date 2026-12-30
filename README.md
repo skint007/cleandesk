@@ -27,7 +27,8 @@ screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on
 After an update, the server, viewers and agents may refuse each other until all of them have it.
 
 Build with `cargo build --release`. The programs end up in `target/release`. Linux needs the PipeWire
-and Clang development packages. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
+and Clang development packages. On x86 computers, `nasm` has to be installed too, or video encoding would take
+twice as long. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
 programs end up in `target/win/x86_64-pc-windows-gnu/release`.
 
 On the server:
@@ -83,7 +84,7 @@ On each Windows computer, as an administrator:
     cleandesk-agent.exe install
 
 This installs a service that runs as SYSTEM, which it needs to show the login screen. It accepts
-connections only from Tailscale addresses. Its key and log are in `C:\ProgramData\CleanDesk`.
+connections only from Tailscale addresses. Its key and logs are in `C:\ProgramData\CleanDesk`.
 
 On each Mac to control, from a copy of this repository and with Rust and the Xcode command line tools
 installed:

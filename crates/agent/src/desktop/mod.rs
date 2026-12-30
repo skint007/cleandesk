@@ -1,7 +1,8 @@
 //! Screen capture, input injection and user prompts for each platform.
 //!
-//! To support a platform, add a module with `open`, `ask` and `announce`, and select it as `native`.
+//! To support a platform, add a module with `open`, `ask`, `announce` and `show_tray`, and select it as `native`.
 
+mod clipboard;
 #[cfg(windows)]
 pub mod clipboard_helper;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ mod marks;
 pub mod native;
 #[cfg(any(windows, target_os = "macos"))]
 mod polled_clipboard;
+mod screens;
 mod test_pattern;
 pub mod tray;
 #[cfg(windows)]
@@ -33,8 +35,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 use anyhow::Result;
-use cleandesk_proto::{InputEvent, Screen};
+use cleandesk_proto::InputEvent;
+pub use clipboard::Clipboard;
+pub(crate) use clipboard::ClipboardBackend;
 use marks::Marks;
+pub use screens::Screens;
+pub(crate) use screens::{ScreenId, ScreensBackend};
 use tokio::sync::{mpsc, watch};
 use tray::Tray;
 
@@ -86,110 +92,9 @@ pub struct Desktop {
     pub marks: Marks,
 }
 
-/// The computer's screens, one of which is captured and gets the pointer.
-pub struct Screens {
-    pub all: watch::Receiver<Vec<Screen>>,
-    /// A position in `all`. The first screen counts if there is no such one.
-    pub selected: watch::Sender<usize>,
-    /// Where the pointer is on the selected screen.
-    pub pointer: watch::Receiver<Option<(u16, u16)>>,
-}
-
-/// The platform's side of [`Screens`].
-#[derive(Clone)]
-pub(crate) struct ScreensBackend {
-    pub all: watch::Sender<Vec<Screen>>,
-    pub selected: watch::Sender<usize>,
-    pub pointer: watch::Sender<Option<(u16, u16)>>,
-}
-
-impl Screens {
-    pub(crate) fn new(selected: usize) -> (Self, ScreensBackend) {
-        let (all_tx, all) = watch::channel(Vec::new());
-        let selected = watch::Sender::new(selected);
-        let (pointer_tx, pointer) = watch::channel(None);
-        (
-            Self { all, selected: selected.clone(), pointer },
-            ScreensBackend { all: all_tx, selected, pointer: pointer_tx },
-        )
-    }
-}
-
-impl ScreensBackend {
-    /// Picks the selected one of the platform's own descriptions of the screens.
-    pub fn pick<'a, T>(&self, screens: &'a [T]) -> Option<&'a T> {
-        screens.get(self.index(screens.len()))
-    }
-
-    /// The position of the selected one among this many screens.
-    pub fn index(&self, count: usize) -> usize {
-        let selected = *self.selected.borrow();
-        if selected < count { selected } else { 0 }
-    }
-
-    /// Shows another screen because the selected one is gone.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn fall_back_to(&self, screen: usize) {
-        self.selected.send_replace(screen);
-        self.all.send_modify(|_| ());
-    }
-
-    /// Passes on a picture, unless another screen has been selected since it was taken.
-    pub fn publish(&self, frames: &watch::Sender<Option<Arc<Frame>>>, frame: Frame) {
-        let count = self.all.borrow().len();
-        frames.send_if_modified(|current| {
-            let wanted = frame.screen == self.index(count);
-            if wanted {
-                *current = Some(Arc::new(frame));
-            }
-            wanted
-        });
-    }
-
-    pub fn report(&self, all: Vec<Screen>) {
-        self.all.send_if_modified(|current| {
-            let changed = *current != all;
-            *current = all;
-            changed
-        });
-    }
-
-    /// Takes a position relative to a screen of this size.
-    pub fn report_pointer(&self, position: Option<(f64, f64)>, (width, height): (f64, f64)) {
-        let inside = position.filter(|(x, y)| (0.0..width).contains(x) && (0.0..height).contains(y));
-        let scale = |v: f64, size: f64| (v / (size - 1.0).max(1.0) * f64::from(u16::MAX)) as u16;
-        let pointer = inside.map(|(x, y)| (scale(x, width), scale(y, height)));
-        self.pointer.send_if_modified(|current| std::mem::replace(current, pointer) != pointer);
-    }
-}
-
-/// The computer's clipboard. Works until dropped, and does nothing if the platform refused access.
-pub struct Clipboard {
-    /// Whether to report what is copied. The clipboard is not read while this is off.
-    pub watch: watch::Sender<bool>,
-    pub copied: mpsc::Receiver<String>,
-    pub set: mpsc::Sender<String>,
-}
-
-/// The platform's side of [`Clipboard`].
-pub(crate) struct ClipboardBackend {
-    pub watch: watch::Receiver<bool>,
-    pub copied: mpsc::Sender<String>,
-    pub set: mpsc::Receiver<String>,
-}
-
-impl Clipboard {
-    pub(crate) fn new() -> (Self, ClipboardBackend) {
-        let (watch, watched) = watch::channel(false);
-        let (copied_tx, copied) = mpsc::channel(1);
-        let (set, set_rx) = mpsc::channel(4);
-        (Self { watch, copied, set }, ClipboardBackend { watch: watched, copied: copied_tx, set: set_rx })
-    }
-}
-
 /// A picture with even dimensions and 4 bytes per pixel, rows packed without padding.
 pub struct Frame {
-    /// The position of the screen that it shows.
+    /// The position of the screen that it shows. Set when it is published.
     pub screen: usize,
     pub width: usize,
     pub height: usize,
@@ -199,7 +104,7 @@ pub struct Frame {
 impl Frame {
     /// Copies from a buffer whose rows are `stride` bytes apart. An odd last row or column is cut
     /// off, because video needs even dimensions. `None` if the buffer is too small.
-    pub fn from_rows(screen: usize, data: &[u8], width: usize, height: usize, stride: usize) -> Option<Self> {
+    pub fn from_rows(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Self> {
         let (width, height) = (width & !1, height & !1);
         let row = width * 4;
         if width == 0 || height == 0 || stride < row || data.len() < stride * (height - 1) + row {
@@ -209,7 +114,7 @@ impl Frame {
         for line in data.chunks(stride).take(height) {
             bgra.extend_from_slice(&line[..row]);
         }
-        Some(Self { screen, width, height, bgra })
+        Some(Self { screen: 0, width, height, bgra })
     }
 
     /// Averages each 2x2 block.
@@ -296,38 +201,10 @@ mod tests {
     fn from_rows_removes_padding_and_odd_edges() {
         // 3x3 pixels with 4 bytes of padding per row. Each byte holds its row number.
         let data: Vec<u8> = (0..3u8).flat_map(|y| [y; 16]).collect();
-        let frame = Frame::from_rows(0, &data, 3, 3, 16).unwrap();
+        let frame = Frame::from_rows(&data, 3, 3, 16).unwrap();
         assert_eq!((frame.width, frame.height), (2, 2));
         assert_eq!(frame.bgra, [[0u8; 8], [1u8; 8]].concat());
-        assert!(Frame::from_rows(0, &data[..20], 3, 3, 16).is_none());
-    }
-
-    #[test]
-    fn late_pictures_of_another_screen_are_dropped() {
-        let (screens, backend) = Screens::new(0);
-        backend.report(vec![Screen { width: 2, height: 2 }; 2]);
-        let frames = watch::Sender::new(None);
-        let publish = |screen| {
-            backend.publish(&frames, Frame { screen, width: 2, height: 2, bgra: vec![0; 16] });
-            frames.borrow().as_ref().map(|frame| frame.screen)
-        };
-        assert_eq!(publish(0), Some(0));
-        screens.selected.send_replace(1);
-        assert_eq!(publish(1), Some(1));
-        assert_eq!(publish(0), Some(1));
-        // The first screen stands in for one that does not exist.
-        screens.selected.send_replace(5);
-        assert_eq!(publish(0), Some(0));
-    }
-
-    #[test]
-    fn pointer_positions() {
-        let (screens, backend) = Screens::new(0);
-        backend.report_pointer(Some((0.0, 99.0)), (200.0, 100.0));
-        assert_eq!(*screens.pointer.borrow(), Some((0, u16::MAX)));
-        // On the next screen.
-        backend.report_pointer(Some((200.0, 5.0)), (200.0, 100.0));
-        assert_eq!(*screens.pointer.borrow(), None);
+        assert!(Frame::from_rows(&data[..20], 3, 3, 16).is_none());
     }
 
     #[test]

@@ -9,19 +9,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cleandesk_proto::net::{Handshake, Handshakes, read_live, spawn_writer};
+use cleandesk_proto::net::{self, Halves, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Hello, Login, LoginReply, Secret,
-    ServerToAgent, ServerToViewer, ViewerToServer, read_msg, write_msg,
+    AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Secret,
+    ServerToAgent, ServerToViewer, ViewerToServer, write_msg,
 };
+use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 pub use db::{Db, Viewer};
 
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const OFFER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a change from the command line can take to reach connected viewers.
 const RECHECK: Duration = Duration::from_secs(5);
@@ -53,44 +52,15 @@ pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
         next_id: AtomicU64::new(1),
         changed: watch::Sender::new(()),
     });
-    let handshakes = Handshakes::default();
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                // Usually too many open files. Give connections a chance to close.
-                warn!("accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-        };
-        let Some(handshake) = handshakes.admit(peer.ip()) else { continue };
+    let handle = move |login, halves| {
         let server = server.clone();
-        tokio::spawn(async move {
-            if let Err(e) = server.handle(stream, handshake).await {
-                info!(%peer, "connection ended: {e:#}");
-            }
-        });
-    }
+        async move { server.handle(login, halves).await }
+    };
+    match net::listen(listener, DIRECTORY_VERSION, handle).await {}
 }
 
 impl Server {
-    async fn handle(&self, stream: TcpStream, handshake: Handshake) -> Result<()> {
-        stream.set_nodelay(true)?;
-        let (mut reader, mut writer) = stream.into_split();
-        let login = tokio::time::timeout(LOGIN_TIMEOUT, async {
-            write_msg(&mut writer, &Hello { version: DIRECTORY_VERSION }).await?;
-            let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-            if let Some(reason) = hello.mismatch(DIRECTORY_VERSION) {
-                anyhow::bail!(reason);
-            }
-            read_msg::<Login>(&mut reader, CONTROL_LIMIT).await
-        })
-        .await
-        .context("no login within the time limit")??;
-
-        // Sending the reply cannot take long, and what follows needs a valid login.
-        drop(handshake);
+    async fn handle(&self, login: Login, (reader, mut writer): Halves) -> Result<()> {
         match login {
             Login::Enroll { code, name, os, access } => {
                 let reply = match clean_name(&name) {

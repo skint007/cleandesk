@@ -86,10 +86,11 @@ async fn main() -> Result<()> {
 
     let picture = picture.context("no picture")?;
     let mut file = std::io::BufWriter::new(std::fs::File::create(out)?);
-    writeln!(file, "P6 {} {} 255", picture.size[0], picture.size[1])?;
-    for pixel in picture.rgba.chunks(4) {
+    let [width, height] = picture.image.resolution();
+    writeln!(file, "P6 {width} {height} 255")?;
+    for pixel in picture.image.as_raw().chunks(4) {
         file.write_all(&pixel[..3])?;
     }
-    println!("{}x{} saved to {out}", picture.size[0], picture.size[1]);
+    println!("{width}x{height} saved to {out}");
     Ok(())
 }

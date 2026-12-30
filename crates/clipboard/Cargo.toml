@@ -3,19 +3,24 @@ name = "cleandesk-clipboard"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Access to the clipboard of the system. Agents on Linux do without, because their desktop portal has a
+# clipboard of its own.
+system = ["dep:arboard", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:rustix", "dep:windows-sys", "dep:wl-clipboard-rs"]
+
 [dependencies]
 anyhow = "1.0.105"
-arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"], optional = true }
 cleandesk-proto.workspace = true
 tracing = "0.1.45"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.7", features = ["event"] }
-wl-clipboard-rs = "0.9.5"
+rustix = { version = "1.1.7", features = ["event"], optional = true }
+wl-clipboard-rs = { version = "0.9.5", optional = true }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_DataExchange"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_DataExchange"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = "0.3.2"
-objc2-foundation = "0.3.2"
+objc2-app-kit = { version = "0.3.2", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }

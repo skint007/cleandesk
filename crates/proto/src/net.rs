@@ -1,14 +1,20 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tracing::{info, warn};
 
-use crate::{PEER_TIMEOUT, PING_INTERVAL, read_msg, write_msg};
+use crate::{CONTROL_LIMIT, Hello, PEER_TIMEOUT, PING_INTERVAL, read_msg, write_msg};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long the other side has for everything up to and including the first message.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Unfinished logins allowed from one address.
 const MAX_HANDSHAKES: usize = 8;
@@ -67,9 +73,49 @@ pub fn server_address(host: &str) -> String {
     }
 }
 
-pub async fn connect(address: &str) -> Result<TcpStream> {
-    let timeout = std::time::Duration::from_secs(8);
-    let stream = tokio::time::timeout(timeout, TcpStream::connect(address))
+/// The two directions of a connection.
+pub type Halves = (OwnedReadHalf, OwnedWriteHalf);
+
+/// The other side speaks another version, so trying again does not help.
+#[derive(Debug)]
+pub struct VersionMismatch(String);
+
+impl std::fmt::Display for VersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for VersionMismatch {}
+
+/// Connects to a peer that uses [`listen`], and sends it `first` if it speaks the same version. Fails with
+/// [`VersionMismatch`] if it does not.
+pub async fn open<T: Serialize>(address: &str, version: u16, first: &T) -> Result<Halves> {
+    in_time(HANDSHAKE_TIMEOUT, address, greet(connect(address).await?, version, first)).await
+}
+
+/// Like [`open`], and also waits for the answer.
+pub async fn ask<T: Serialize, A: DeserializeOwned>(
+    address: &str,
+    version: u16,
+    first: &T,
+) -> Result<(A, Halves)> {
+    let stream = connect(address).await?;
+    let exchange = async {
+        let (mut reader, writer) = greet(stream, version, first).await?;
+        Ok((read_msg(&mut reader, CONTROL_LIMIT).await?, (reader, writer)))
+    };
+    in_time(HANDSHAKE_TIMEOUT, address, exchange).await
+}
+
+/// Like [`open`], for another connection to a peer whose version is known to be right. Does not wait for it
+/// before sending `first`, which is noticeable on a slow link.
+pub async fn open_another<T: Serialize>(address: &str, version: u16, first: &T) -> Result<Halves> {
+    in_time(HANDSHAKE_TIMEOUT, address, greet_again(connect(address).await?, version, first)).await
+}
+
+async fn connect(address: &str) -> Result<TcpStream> {
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
         .await
         .with_context(|| format!("no answer from {address}"))?
         .with_context(|| format!("could not connect to {address}"))?;
@@ -77,14 +123,96 @@ pub async fn connect(address: &str) -> Result<TcpStream> {
     Ok(stream)
 }
 
-/// Limits how many connections one address can hold open without having logged in, so that it cannot
-/// use up the sockets that others need.
+async fn in_time<T>(limit: Duration, address: &str, exchange: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, exchange).await.with_context(|| format!("no answer from {address}"))?
+}
+
+async fn greet<T: Serialize>(stream: TcpStream, version: u16, first: &T) -> Result<Halves> {
+    let (mut reader, mut writer) = stream.into_split();
+    write_msg(&mut writer, &Hello { version }).await?;
+    check_version(&mut reader, version).await?;
+    write_msg(&mut writer, first).await?;
+    Ok((reader, writer))
+}
+
+async fn greet_again<T: Serialize>(stream: TcpStream, version: u16, first: &T) -> Result<Halves> {
+    let (mut reader, mut writer) = stream.into_split();
+    write_msg(&mut writer, &Hello { version }).await?;
+    write_msg(&mut writer, first).await?;
+    check_version(&mut reader, version).await?;
+    Ok((reader, writer))
+}
+
+async fn check_version(reader: &mut OwnedReadHalf, ours: u16) -> Result<()> {
+    let hello: Hello = read_msg(reader, CONTROL_LIMIT).await?;
+    if let Some(reason) = hello.mismatch(ours) {
+        bail!(VersionMismatch(reason));
+    }
+    Ok(())
+}
+
+/// Accepts connections until dropped, and calls `handle` with the first message of each one whose peer
+/// speaks the same version. Each connection has its own task, which ends the connection when it is done.
+pub async fn listen<T, F>(
+    listener: TcpListener,
+    version: u16,
+    handle: impl Fn(T, Halves) -> F + Clone + Send + Sync + 'static,
+) -> std::convert::Infallible
+where
+    T: DeserializeOwned + Send,
+    F: Future<Output = Result<()>> + Send,
+{
+    let handshakes = Handshakes::default();
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Usually too many open files. Give connections a chance to close.
+                warn!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let Some(handshake) = handshakes.admit(peer.ip()) else { continue };
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let connection = async {
+                let (first, halves) = receive(stream, version, HANDSHAKE_TIMEOUT).await?;
+                drop(handshake);
+                handle(first, halves).await
+            };
+            if let Err(e) = connection.await {
+                info!(%peer, "connection ended: {e:#}");
+            }
+        });
+    }
+}
+
+async fn receive<T: DeserializeOwned>(
+    stream: TcpStream,
+    version: u16,
+    limit: Duration,
+) -> Result<(T, Halves)> {
+    stream.set_nodelay(true)?;
+    let (mut reader, mut writer) = stream.into_split();
+    let first = tokio::time::timeout(limit, async {
+        write_msg(&mut writer, &Hello { version }).await?;
+        check_version(&mut reader, version).await?;
+        read_msg(&mut reader, CONTROL_LIMIT).await
+    })
+    .await
+    .context("no first message within the time limit")??;
+    Ok((first, (reader, writer)))
+}
+
+/// Limits how many connections one address can hold open without having said what it wants, so that it
+/// cannot use up the sockets that others need.
 #[derive(Clone, Default)]
-pub struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
 impl Handshakes {
-    /// `None` if this address has too many already. Drop the result once the peer has logged in.
-    pub fn admit(&self, ip: IpAddr) -> Option<Handshake> {
+    /// `None` if this address has too many already. Drop the result once the first message is there.
+    fn admit(&self, ip: IpAddr) -> Option<Handshake> {
         let mut pending = self.lock();
         let count = pending.entry(ip).or_default();
         if *count >= MAX_HANDSHAKES {
@@ -99,7 +227,7 @@ impl Handshakes {
     }
 }
 
-pub struct Handshake {
+struct Handshake {
     all: Handshakes,
     ip: IpAddr,
 }
@@ -173,6 +301,64 @@ mod tests {
         assert!(all.admit(ip).is_some());
         drop(pending);
         assert!(all.lock().is_empty());
+    }
+
+    /// A peer that sends its version, and then whatever it gets back to the test.
+    async fn peer(version: u16) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(listen(listener, version, move |first: String, (_, mut writer)| {
+            let tx = tx.clone();
+            async move {
+                write_msg(&mut writer, &format!("{first} back")).await?;
+                Ok(tx.send(first)?)
+            }
+        }));
+        (address, rx)
+    }
+
+    #[tokio::test]
+    async fn handshake() {
+        let (address, mut received) = peer(3).await;
+        let first = "hi".to_owned();
+        let (answer, _halves): (String, _) = ask(&address, 3, &first).await.unwrap();
+        assert_eq!(answer, "hi back");
+        open(&address, 3, &first).await.unwrap();
+        open_another(&address, 3, &first).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(received.recv().await.unwrap(), "hi");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_version_is_refused_before_anything_is_said() {
+        let (address, mut received) = peer(4).await;
+        let e = open(&address, 3, &"secret".to_owned()).await.unwrap_err();
+        assert!(e.is::<VersionMismatch>(), "{e:#}");
+        assert!(e.to_string().contains("speaks protocol 3, the other side speaks 4"), "{e}");
+        // The peer did not take it for a message either.
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn silence_ends_the_handshake_on_both_sides() {
+        let limit = Duration::from_millis(50);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let first = String::new();
+        // The listener never answers, although the system accepts the connection.
+        let silent = in_time(limit, &address, greet(connect(&address).await.unwrap(), 3, &first)).await;
+        assert!(silent.unwrap_err().to_string().contains("no answer"));
+        let again = in_time(limit, &address, greet_again(connect(&address).await.unwrap(), 3, &first)).await;
+        assert!(again.unwrap_err().to_string().contains("no answer"));
+
+        // And the other way round.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _quiet = connect(&listener.local_addr().unwrap().to_string()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let received = receive::<String>(stream, 3, limit).await;
+        assert!(received.unwrap_err().to_string().contains("no first message"));
     }
 
     #[test]

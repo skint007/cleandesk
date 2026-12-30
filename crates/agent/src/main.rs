@@ -109,13 +109,20 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Uninstall => return cleandesk_agent::service::uninstall(),
         #[cfg(windows)]
-        Command::Service => return cleandesk_agent::service::run(),
+        Command::Service => {
+            // The agent that it starts has a log of its own. This one works without, if it has to.
+            let log = cleandesk_agent::data_dir().and_then(|dir| Ok(open_log(&dir.join("service.log"))?));
+            if let Ok(log) = log {
+                log_to(log);
+            }
+            return cleandesk_agent::service::run();
+        }
         // Their output goes to the agent, so nothing may be logged there.
         #[cfg(windows)]
         Command::Clipboard | Command::Files => {}
         Command::Run { log_file: Some(path), .. } => {
             let log = open_log(path).with_context(|| format!("opening {}", path.display()))?;
-            tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(log)).init();
+            log_to(log);
         }
         _ => tracing_subscriber::fmt().init(),
     }
@@ -133,6 +140,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     runtime.block_on(run(cli))
+}
+
+fn log_to(file: std::fs::File) {
+    tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(file)).init();
 }
 
 /// Appends, but starts over once the file is large.

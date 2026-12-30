@@ -8,12 +8,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use cleandesk_files::{Progress, Received, receive, send};
-use cleandesk_proto::net::connect;
+use cleandesk_proto::net::{self, Halves};
 use cleandesk_proto::{
-    CONTROL_LIMIT, FileMsg, FileRequest, Hello, Listing, SESSION_VERSION, Secret, VIDEO_LIMIT, ViewerToAgent,
-    read_msg, write_msg,
+    CONTROL_LIMIT, FileMsg, FileRequest, Listing, SESSION_VERSION, Secret, VIDEO_LIMIT, ViewerToAgent,
+    read_msg,
 };
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
@@ -304,14 +303,8 @@ impl Inner {
         }
     }
 
-    async fn request(&self, request: FileRequest) -> Result<(OwnedReadHalf, OwnedWriteHalf)> {
-        let (mut input, mut output) = connect(&self.address).await?.into_split();
-        write_msg(&mut output, &Hello { version: SESSION_VERSION }).await?;
-        write_msg(&mut output, &ViewerToAgent::Files { key: self.key.clone(), request }).await?;
-        let hello: Hello = read_msg(&mut input, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch(SESSION_VERSION) {
-            bail!(reason);
-        }
-        Ok((input, output))
+    async fn request(&self, request: FileRequest) -> Result<Halves> {
+        let first = ViewerToAgent::Files { key: self.key.clone(), request };
+        net::open_another(&self.address, SESSION_VERSION, &first).await
     }
 }

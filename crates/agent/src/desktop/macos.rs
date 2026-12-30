@@ -33,7 +33,7 @@ use tracing::{info, warn};
 
 use super::macos_overlay::Overlay;
 use super::tray::Tray;
-use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend, marks, polled_clipboard};
+use super::{Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, marks, polled_clipboard};
 use crate::video::frame_channel;
 
 const FPS: i32 = 30;
@@ -67,13 +67,11 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     let (frame_tx, frames) = frame_channel();
     let (started_tx, started) = oneshot::channel();
     let (capturing, capture_ended) = oneshot::channel::<()>();
-    let (screens, backend) = Screens::new(0);
-    let main = CGMainDisplayID();
-    screens.selected.send_replace(displays().iter().position(|display| *display == main).unwrap_or(0));
+    let (screens, backend) = Screens::new(Some(CGMainDisplayID().into()));
     let screen_for_input = backend.clone();
     let marks = marks::start(caller.who().to_owned(), {
         let screens = backend.clone();
-        move || Ok(Overlay::new(move || screens.pick(&displays()).map(|display| CGDisplayBounds(*display))))
+        move || Ok(Overlay::new(move || shown_display(&screens).map(|display| CGDisplayBounds(display))))
     });
     std::thread::Builder::new().name("capture".into()).spawn(move || {
         let _awake = awake;
@@ -324,12 +322,13 @@ enum End {
 
 /// Calls `on_start` once the first picture has arrived.
 fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce()) -> Result<End> {
-    let (index, wanted) = selected_display(screens).context("no display is available")?;
     // Before the first picture, which would be dropped if its screen was not in the list yet.
-    report_screens(screens, wanted);
+    report_screens(screens);
+    let wanted = shown_display(screens).context("no display is available")?;
+    let position = screens.position();
     let display = find_display(wanted)?;
     let (events_tx, events) = channel();
-    let output = Output::new(index, screens.clone(), frames.clone(), events_tx);
+    let output = Output::new(wanted.into(), screens.clone(), frames.clone(), events_tx);
     let stream = unsafe {
         let mode = CGDisplayCopyDisplayMode(display.displayID());
         let (width, height) = match &mode {
@@ -381,15 +380,17 @@ fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce(
     let mut on_start = Some(on_start);
     let started = Instant::now();
     let end = loop {
-        report_screens(screens, wanted);
+        report_screens(screens);
+        report_pointer(screens, wanted);
         match events.recv_timeout(Duration::from_millis(33)) {
             Ok(StreamEvent::FirstFrame) => _ = on_start.take().map(|on_start| on_start()),
             Ok(StreamEvent::Stopped { by_user: true, .. }) => return Ok(End::StoppedByUser),
             Ok(StreamEvent::Stopped { reason, .. }) => bail!(reason),
             Err(RecvTimeoutError::Timeout) if frames.is_closed() => break Ok(End::NobodyWatching),
-            // Also when displays were connected or removed, which can change the position of this one or
-            // the display that the position means.
-            Err(RecvTimeoutError::Timeout) if selected_display(screens) != Some((index, wanted)) => {
+            // Also when its position has changed, because the pictures say it.
+            Err(RecvTimeoutError::Timeout)
+                if screens.shown() != Some(wanted.into()) || screens.position() != position =>
+            {
                 break Ok(End::OtherScreen);
             }
             Err(RecvTimeoutError::Timeout) if on_start.is_some() && started.elapsed() > FIRST_FRAME => {
@@ -417,21 +418,22 @@ fn displays() -> Vec<CGDirectDisplayID> {
     ids
 }
 
-/// The selected display and its position in the list.
-fn selected_display(screens: &ScreensBackend) -> Option<(usize, CGDirectDisplayID)> {
-    let all = displays();
-    let index = screens.index(all.len());
-    Some((index, *all.get(index)?))
+/// The display to capture and to point at.
+fn shown_display(screens: &ScreensBackend) -> Option<CGDirectDisplayID> {
+    let all: Vec<_> = displays().into_iter().map(|display| (display.into(), display)).collect();
+    screens.pick(&all).map(|(_, display)| display)
 }
 
-fn report_screens(screens: &ScreensBackend, shown: CGDirectDisplayID) {
-    let area = |id: &CGDirectDisplayID| CGDisplayBounds(*id);
+fn report_screens(screens: &ScreensBackend) {
     let size = |area: CGRect| Screen { width: area.size.width as u32, height: area.size.height as u32 };
-    screens.report(displays().iter().map(|id| size(area(id))).collect());
-    let area = area(&shown);
+    screens.report(displays().into_iter().map(|id| (id.into(), size(CGDisplayBounds(id)))).collect());
+}
+
+fn report_pointer(screens: &ScreensBackend, shown: CGDirectDisplayID) {
+    let area = CGDisplayBounds(shown);
     let pointer = CGEvent::location(CGEvent::new(None).as_deref());
     let position = (pointer.x - area.origin.x, pointer.y - area.origin.y);
-    screens.report_pointer(Some(position), (area.size.width, area.size.height));
+    screens.report_pointer(shown.into(), Some(position), (area.size.width, area.size.height));
 }
 
 fn find_display(wanted: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
@@ -465,7 +467,7 @@ enum StreamEvent {
 }
 
 struct OutputState {
-    index: usize,
+    screen: ScreenId,
     screens: ScreensBackend,
     frames: FrameSender,
     events: Sender<StreamEvent>,
@@ -485,10 +487,10 @@ define_class!(
         fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, _kind: SCStreamOutputType) {
             // Samples without an image only say that nothing changed.
             if let Some(image) = unsafe { sample.image_buffer() }
-                && let Some(frame) = copy_frame(self.ivars().index, &image)
+                && let Some(frame) = copy_frame(&image)
             {
                 let state = self.ivars();
-                state.screens.publish(&state.frames, frame);
+                state.screens.publish(&state.frames, state.screen, frame);
                 if !state.has_frame.swap(true, Ordering::Relaxed) {
                     let _ = state.events.send(StreamEvent::FirstFrame);
                 }
@@ -508,13 +510,13 @@ define_class!(
 
 impl Output {
     fn new(
-        index: usize,
+        screen: ScreenId,
         screens: ScreensBackend,
         frames: FrameSender,
         events: Sender<StreamEvent>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputState {
-            index,
+            screen,
             screens,
             frames,
             events,
@@ -524,7 +526,7 @@ impl Output {
     }
 }
 
-fn copy_frame(index: usize, image: &CVImageBuffer) -> Option<Frame> {
+fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
     unsafe {
         if CVPixelBufferLockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
             return None;
@@ -534,7 +536,7 @@ fn copy_frame(index: usize, image: &CVImageBuffer) -> Option<Frame> {
         let frame = NonNull::new(CVPixelBufferGetBaseAddress(image)).and_then(|base| {
             // SAFETY: the buffer is locked, and has this many rows of `stride` bytes.
             let bytes = std::slice::from_raw_parts(base.cast::<u8>().as_ptr(), stride * height);
-            Frame::from_rows(index, bytes, width, height, stride)
+            Frame::from_rows(bytes, width, height, stride)
         });
         CVPixelBufferUnlockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly);
         frame
@@ -554,8 +556,11 @@ struct Injector {
     caps_before: bool,
     /// Caps Lock as the viewer sees it. A simulated press does not switch the real one.
     caps: bool,
-    /// Where the viewer points, and where that was on the screen at the last event.
+    /// Where the viewer points, and on which display. A button that is let go after another screen was chosen
+    /// still belongs to the display before.
     pointer: (u16, u16),
+    display: Option<CGDirectDisplayID>,
+    /// Where that was on the desktop at the last event.
     position: CGPoint,
     /// With the number of the press, in the order they were pressed. A drag belongs to the first.
     held_buttons: Vec<(MouseButton, i64)>,
@@ -584,6 +589,7 @@ impl Injector {
             caps_before: caps,
             caps,
             pointer: (0, 0),
+            display: None,
             position: CGPoint::ZERO,
             held_buttons: Vec::new(),
             last_click: None,
@@ -600,6 +606,7 @@ impl Injector {
         let event = match event {
             InputEvent::PointerMove { x, y } => {
                 self.pointer = (x, y);
+                self.display = shown_display(&self.screens);
                 self.position = self.locate(self.pointer);
                 let dragging = self.held_buttons.first().copied();
                 let kind = match dragging.map(|(button, _)| button) {
@@ -620,7 +627,11 @@ impl Injector {
                 event
             }
             InputEvent::PointerButton { button, pressed } => {
-                // The resolution may have changed since the pointer last moved.
+                if pressed {
+                    // Another display can have taken its place since the pointer last moved.
+                    self.display = shown_display(&self.screens);
+                }
+                // The resolution may have changed too.
                 self.position = self.locate(self.pointer);
                 if pressed {
                     self.count_click(button);
@@ -682,10 +693,11 @@ impl Injector {
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     }
 
-    /// The point on the desktop for a position on the selected screen.
+    /// The point on the desktop for a position on the display that the viewer points at.
     fn locate(&self, (x, y): (u16, u16)) -> CGPoint {
-        let displays = displays();
-        let area = CGDisplayBounds(*self.screens.pick(&displays).unwrap_or(&CGMainDisplayID()));
+        let there = self.display.filter(|display| displays().contains(display));
+        let display = there.or_else(|| shown_display(&self.screens));
+        let area = CGDisplayBounds(display.unwrap_or_else(|| CGMainDisplayID()));
         let scale = |v: u16, size: f64| f64::from(v) / f64::from(u16::MAX) * (size - 1.0);
         CGPoint::new(area.origin.x + scale(x, area.size.width), area.origin.y + scale(y, area.size.height))
     }
@@ -841,7 +853,7 @@ mod tests {
 
     #[test]
     fn a_click_during_a_drag_does_not_change_its_number() {
-        let mut injector = Injector::new(Screens::new(0).1);
+        let mut injector = Injector::new(Screens::new(None).1);
         let drag = injector.press_number(MouseButton::Left, true);
         let click = injector.press_number(MouseButton::Right, true);
         assert_ne!(drag, click);
@@ -852,7 +864,7 @@ mod tests {
 
     #[test]
     fn releasing_one_shift_keeps_the_other() {
-        let mut injector = Injector::new(Screens::new(0).1);
+        let mut injector = Injector::new(Screens::new(None).1);
         set_held(&mut injector.held_modifiers, keys::LEFT_SHIFT, true);
         set_held(&mut injector.held_modifiers, keys::RIGHT_SHIFT, true);
         set_held(&mut injector.held_modifiers, keys::LEFT_SHIFT, false);
@@ -872,7 +884,7 @@ mod tests {
 
     #[test]
     fn double_clicks() {
-        let mut injector = Injector::new(Screens::new(0).1);
+        let mut injector = Injector::new(Screens::new(None).1);
         let mut click = |button| {
             injector.count_click(button);
             injector.clicks

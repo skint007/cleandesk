@@ -17,6 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::{AGENT_PORT, Secret};
 use tokio::fs::File;
+use tracing::{error, warn};
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo,
     ServiceStartType, ServiceState, ServiceStatus, ServiceType,
@@ -251,8 +252,9 @@ pub fn run() -> Result<()> {
 define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_args: Vec<OsString>) {
-    // There is nowhere to report a failure except the service's own state.
-    let _ = supervise();
+    if let Err(e) = supervise() {
+        error!("the service failed: {e:#}");
+    }
 }
 
 fn supervise() -> Result<()> {
@@ -287,6 +289,8 @@ fn keep_running(stop: &Receiver<()>) -> Result<()> {
     let log = config::data_dir()?.join("agent.log");
     let command = format!("\"{}\" run --log-file \"{}\"", program.display(), log.display());
     let mut agent: Option<(u32, Process)> = None;
+    // Why it could not be started the last time, so that the log does not repeat it every second.
+    let mut problem = None;
     loop {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         if agent.as_ref().is_some_and(|(running_in, process)| *running_in != session || process.has_exited())
@@ -294,7 +298,16 @@ fn keep_running(stop: &Receiver<()>) -> Result<()> {
             // Dropping it ends the process if it is still running.
             agent = None;
         } else if agent.is_none() && session != NO_SESSION {
-            agent = Process::start(&command, session).ok().map(|process| (session, process));
+            match Process::start(&command, session) {
+                Ok(process) => (agent, problem) = (Some((session, process)), None),
+                Err(e) => {
+                    let reason = Some(format!("{e:#}"));
+                    if problem != reason {
+                        warn!("could not start the agent, retrying: {e:#}");
+                        problem = reason;
+                    }
+                }
+            }
         }
         // Also the delay before trying again after a failure.
         match stop.recv_timeout(Duration::from_secs(1)) {

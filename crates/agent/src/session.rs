@@ -3,14 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{Handshake, Handshakes, read_live, spawn_writer};
+use cleandesk_proto::net::{Halves, read_live, spawn_writer};
 use cleandesk_proto::{
-    Access, AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, MouseButton, SESSION_LIMIT,
-    SESSION_VERSION, ViewerToAgent, keys, read_msg, write_msg,
+    Access, AgentToViewer, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys, write_msg,
 };
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::desktop::Caller;
 use crate::flow::Flow;
@@ -20,45 +18,16 @@ use crate::{Agent, Offer, lock, video};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
 
-pub(crate) async fn accept(agent: Arc<Agent>, listener: TcpListener) -> Result<()> {
-    let handshakes = Handshakes::default();
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                warn!("accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-        };
-        let Some(handshake) = handshakes.admit(peer.ip()) else { continue };
-        let agent = agent.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle(&agent, stream, handshake).await {
-                info!(%peer, "session connection ended: {e:#}");
-            }
-        });
-    }
-}
-
-async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = stream.into_split();
-    let first = tokio::time::timeout(Duration::from_secs(10), async {
-        write_msg(&mut writer, &Hello { version: SESSION_VERSION }).await?;
-        let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch(SESSION_VERSION) {
-            bail!(reason);
-        }
-        read_msg(&mut reader, CONTROL_LIMIT).await
-    })
-    .await
-    .context("no ticket within the time limit")??;
-
+/// Handles a connection from a viewer, up to its end.
+pub(crate) async fn serve(
+    agent: Arc<Agent>,
+    first: ViewerToAgent,
+    (mut reader, mut writer): Halves,
+) -> Result<()> {
+    let agent = &*agent;
     let (ticket, name) = match first {
         ViewerToAgent::Open { ticket, name } => (ticket, name),
         ViewerToAgent::Files { key, request } => {
-            drop(handshake);
             agent.files.serve(&key, request, reader, writer).await;
             return Ok(());
         }
@@ -67,8 +36,6 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     let Some(offer) = agent.redeem(&ticket) else {
         return write_msg(&mut writer, &AgentToViewer::Ended("this ticket is not valid".into())).await;
     };
-
-    drop(handshake);
     let caller = Caller::new(&name, &offer.viewer);
 
     let (tx, queue) = mpsc::channel(2);
@@ -126,7 +93,7 @@ async fn session(
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
     // Someone may have changed their mind while it was opening.
-    if offer.access == Access::Unattended && agent.asks_first() {
+    if agent.door.access(offer.access) != offer.access {
         bail!("someone at the computer now wants to be asked first");
     }
     let mut ended = agent.ended.subscribe();
@@ -135,8 +102,8 @@ async fn session(
     let (files, _allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
 
+    let mut pointer = desktop.screens.pointer.clone();
     let mut next_pointer = tokio::time::Instant::now();
-    desktop.screens.all.mark_changed();
 
     let flow = Arc::new(Flow::new());
     let mut encoder = video::spawn(desktop.frames, flow.clone(), tx.clone());
@@ -154,45 +121,34 @@ async fn session(
                     }
                     Some(ViewerToAgent::Ack) => flow.acknowledged(),
                     Some(ViewerToAgent::ShareClipboard(share)) => {
-                        desktop.clipboard.watch.send_replace(share);
+                        desktop.clipboard.share(share);
                     }
-                    Some(ViewerToAgent::Clipboard(text)) => {
-                        if text.len() <= CLIPBOARD_LIMIT && *desktop.clipboard.watch.borrow() {
-                            // Only the newest matters, so there is no point in waiting for a busy clipboard.
-                            let _ = desktop.clipboard.set.try_send(text);
-                        }
-                    }
+                    Some(ViewerToAgent::Clipboard(text)) => desktop.clipboard.set(text),
                     Some(ViewerToAgent::SelectScreen(screen)) => {
                         // What is held belongs to the old screen.
                         for event in held.track(InputEvent::ReleaseAll) {
                             let _ = desktop.input.send(event).await;
                         }
-                        desktop.screens.selected.send_replace(screen as usize);
-                        desktop.screens.all.mark_changed();
+                        desktop.screens.select(screen as usize);
                     }
                     Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
                     Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                     None => break Ok("the viewer left"),
                 },
-                Some(text) = desktop.clipboard.copied.recv() => {
-                    if *desktop.clipboard.watch.borrow() {
-                        let _ = tx.send(AgentToViewer::Clipboard(text)).await;
-                    }
+                text = desktop.clipboard.copied() => {
+                    let _ = tx.send(AgentToViewer::Clipboard(text)).await;
                 }
-                Ok(()) = desktop.screens.all.changed() => {
-                    let all = desktop.screens.all.borrow_and_update().clone();
-                    let selected = *desktop.screens.selected.borrow();
-                    let selected = if selected < all.len() { selected as u32 } else { 0 };
-                    let _ = tx.send(AgentToViewer::Screens { all, selected }).await;
+                (all, shown) = desktop.screens.changed() => {
+                    let _ = tx.send(AgentToViewer::Screens { all, selected: shown as u32 }).await;
                     // The viewer forgets where the pointer was, because that was on the screen before.
-                    desktop.screens.pointer.mark_changed();
+                    pointer.mark_changed();
                 }
-                moved = pointer_moved(&mut desktop.screens.pointer, next_pointer) => {
+                moved = pointer_moved(&mut pointer, next_pointer) => {
                     next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
                     match (moved, tx.try_reserve()) {
-                        (Some(pointer), Ok(slot)) => slot.send(AgentToViewer::Pointer(pointer)),
+                        (Some(at), Ok(slot)) => slot.send(AgentToViewer::Pointer(at)),
                         // The connection is busy. Try again with the position it has by then.
-                        (Some(_), Err(_)) => desktop.screens.pointer.mark_changed(),
+                        (Some(_), Err(_)) => pointer.mark_changed(),
                         (None, _) => {}
                     }
                 }

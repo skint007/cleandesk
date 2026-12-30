@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use cleandesk_agent::desktop::Backend;
 use cleandesk_agent::desktop::tray::{Choice, Tray};
+use cleandesk_proto::net;
 use cleandesk_proto::{
-    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, Hello, InputEvent,
-    Login, LoginReply, Mark, MarkColor, Secret, ServerToAgent, ServerToViewer, Shape, ViewerToServer, keys,
+    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, InputEvent, Login,
+    LoginReply, Mark, MarkColor, Secret, ServerToAgent, ServerToViewer, Shape, ViewerToServer, keys,
     read_msg, write_msg,
 };
 use cleandesk_server::Db;
@@ -121,9 +122,9 @@ async fn control_an_unattended_computer() {
     // More than the in-flight limit, so acknowledgements must be working.
     until("20 frames", || session.frames() >= 20).await;
     let picture = session.take_picture().unwrap();
-    assert_eq!(picture.size, [1280, 720]);
+    assert_eq!(picture.image.resolution(), [1280, 720]);
     // The middle of the first bar is mostly red, allowing for compression.
-    let pixel = &picture.rgba[(100 * 1280 + 160) * 4..][..3];
+    let pixel = &picture.image.as_raw()[(100 * 1280 + 160) * 4..][..3];
     assert!(pixel[0] > 150 && pixel[1] < 60 && pixel[2] < 60, "{pixel:?}");
 
     let sent = [
@@ -244,24 +245,21 @@ async fn unsharing_stops_a_connection_that_is_being_prepared() {
     let config = cleandesk_agent::enroll(&world.server, code, "slow pc".into(), Access::Ask).await.unwrap();
     world.db.share("guest", "slow pc", true).unwrap();
     // A computer that takes its time to confirm.
-    let mut agent = tokio::net::TcpStream::connect(&world.server).await.unwrap();
-    write_msg(&mut agent, &Hello { version: DIRECTORY_VERSION }).await.unwrap();
-    read_msg::<Hello>(&mut agent, CONTROL_LIMIT).await.unwrap();
     let address = "127.0.0.1:1".into();
     let login = Login::Agent { id: config.id, key: config.key, os: "Linux".into(), address, locked: false };
-    write_msg(&mut agent, &login).await.unwrap();
-    read_msg::<LoginReply>(&mut agent, CONTROL_LIMIT).await.unwrap();
+    let (_, (mut from_server, mut to_server)): (LoginReply, _) =
+        net::ask(&world.server, DIRECTORY_VERSION, &login).await.unwrap();
 
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.name == "slow pc" && d.online).await;
     directory.send(ViewerToServer::Connect { device: device.id });
     let offer = loop {
-        if let ServerToAgent::Offer { offer, .. } = read_msg(&mut agent, CONTROL_LIMIT).await.unwrap() {
+        if let ServerToAgent::Offer { offer, .. } = read_msg(&mut from_server, CONTROL_LIMIT).await.unwrap() {
             break offer;
         }
     };
     world.db.share("guest", "slow pc", false).unwrap();
-    write_msg(&mut agent, &AgentToServer::OfferReady { offer }).await.unwrap();
+    write_msg(&mut to_server, &AgentToServer::OfferReady { offer }).await.unwrap();
     let refused = next(&mut directory, |event| match event {
         Event::Message(ServerToViewer::ConnectFailed { reason, .. }) => Some(reason),
         Event::Message(ServerToViewer::ConnectReady { .. }) => panic!("introduced anyway"),
@@ -346,7 +344,7 @@ async fn switching_screens() {
     session.select_screen(1);
     let mut size = None;
     until("the other screen", || {
-        size = session.take_picture().map(|picture| picture.size).or(size);
+        size = session.take_picture().map(|picture| picture.image.resolution()).or(size);
         size == Some([800, 600])
     })
     .await;
@@ -357,7 +355,8 @@ async fn switching_screens() {
 
     // There is no such screen, so the first one counts.
     session.select_screen(7);
-    until("the first screen", || session.take_picture().is_some_and(|p| p.size == [1280, 720])).await;
+    until("the first screen", || session.take_picture().is_some_and(|p| p.image.resolution() == [1280, 720]))
+        .await;
     assert_eq!(session.screens().selected, 0);
 }
 
@@ -425,7 +424,7 @@ async fn drawing_on_the_screen() {
     // The color in the middle of the picture, where nothing else moves by.
     let is_blue = || {
         session.take_picture().map(|picture| {
-            let pixel = &picture.rgba[(600 * 1280 + 480) * 4..][..3];
+            let pixel = &picture.image.as_raw()[(600 * 1280 + 480) * 4..][..3];
             pixel[2] > 180 && pixel[1] > 100
         })
     };

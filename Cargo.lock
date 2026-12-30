@@ -827,6 +827,7 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
+ "tempfile",
  "tiny-skia",
  "tokio",
  "tracing",
@@ -875,6 +876,7 @@ dependencies = [
  "postcard",
  "serde",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

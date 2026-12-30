@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use super::linux_overlay::Overlay;
 use super::marks;
 use super::tray::Tray;
-use super::{Caller, Clipboard, Desktop, Frame, Screens, ScreensBackend};
+use super::{Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,26 +75,24 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         bail!("no screen was selected at the computer");
     }
     // The portal does not say which is the main one. Desktops list it first.
-    let main = targets[0].node;
+    let main = targets[0].id();
     targets.sort_by_key(|target| target.position);
-    let main = targets.iter().position(|target| target.node == main).unwrap_or(0);
     info!(?targets, "portal granted screens");
     if !granted.devices().contains(DeviceType::KEYBOARD | DeviceType::POINTER) {
         warn!("the desktop did not allow full keyboard and mouse control");
     }
 
-    let (screens, screens_backend) = Screens::new(main);
-    screens_backend.report(targets.iter().map(Target::screen).collect());
+    let (screens, screens_backend) = Screens::new(Some(main));
+    screens_backend.report(targets.iter().map(|target| (target.id(), target.screen())).collect());
     let (frame_tx, frames) = frame_channel();
     let marks = marks::start(caller.who().to_owned(), {
         let screens = screens_backend.clone();
-        let count = targets.len();
-        let all: Vec<_> = targets.iter().map(|target| target.position).collect();
-        move || Overlay::open(&all, move || screens.index(count))
+        let all: Vec<_> = targets.iter().map(|target| (target.id(), target.position)).collect();
+        move || Overlay::open(&all, move || screens.shown())
     });
     let capture =
         Capture { screencast, session: session.clone(), frames: frame_tx, screens: screens_backend };
-    let shown = capture.start(&targets).await?;
+    let shown = capture.start(&targets, main).await?;
     let (input, input_rx) = mpsc::channel(256);
     let (clipboard, backend) = Clipboard::new();
     if granted.is_clipboard_enabled()
@@ -140,6 +138,10 @@ impl Target {
         }
     }
 
+    fn id(&self) -> ScreenId {
+        self.node.into()
+    }
+
     fn screen(&self) -> Screen {
         let (width, height) = self.size.unwrap_or_default();
         Screen { width: width.max(0) as u32, height: height.max(0) as u32 }
@@ -167,12 +169,12 @@ struct Capture {
 }
 
 impl Capture {
-    /// Captures the selected screen until the result is dropped.
-    async fn start(&self, targets: &[Target]) -> Result<capture::Running> {
-        let index = self.screens.index(targets.len());
-        let target = targets.get(index).context("there is no screen")?;
+    /// Captures this screen until the result is dropped.
+    async fn start(&self, targets: &[Target], screen: ScreenId) -> Result<capture::Running> {
+        let target =
+            targets.iter().find(|target| target.id() == screen).context("there is no such screen")?;
         let fd = self.screencast.open_pipe_wire_remote(&self.session, Default::default()).await?;
-        capture::start(fd, target.node, index, self.frames.clone(), self.screens.clone())
+        capture::start(fd, target.node, screen, self.frames.clone(), self.screens.clone())
     }
 }
 
@@ -219,7 +221,8 @@ async fn run(
                 InputEvent::Key { code, pressed: false } => _ = held.remove(&code),
                 _ => {}
             }
-            let Some(target) = capture.screens.pick(targets) else { return };
+            let shown = capture.screens.shown();
+            let Some(target) = targets.iter().find(|target| Some(target.id()) == shown) else { return };
             let inject = inject(remote, session, target, &capture.frames, event);
             match tokio::time::timeout(INJECT_TIMEOUT, inject).await {
                 Ok(Ok(())) => {}
@@ -231,25 +234,17 @@ async fn run(
             }
         }
     };
-    let mut selected = capture.screens.selected.subscribe();
     let show_selected = async {
-        // Screens whose capture ended by itself, most likely because they were unplugged.
-        let mut gone = HashSet::new();
         loop {
-            tokio::select! {
-                Ok(()) = selected.changed() => {}
-                ended = shown.ended() => {
-                    gone.insert(ended);
-                    // The user may have chosen another one in the meantime.
-                    let chosen = capture.screens.index(targets.len());
-                    let mut others = std::iter::once(chosen).chain(0..targets.len());
-                    let Some(other) = others.find(|index| !gone.contains(index)) else { return };
+            let screen = tokio::select! {
+                screen = capture.screens.other_than(shown.screen) => screen,
+                () = shown.ended() => {
+                    let Some(other) = capture.screens.lost(shown.screen) else { return };
                     info!("the screen is gone, showing another one");
-                    capture.screens.fall_back_to(other);
-                    selected.mark_unchanged();
+                    other
                 }
-            }
-            match capture.start(targets).await {
+            };
+            match capture.start(targets, screen).await {
                 // Also ends the capture of the screen before.
                 Ok(running) => shown = running,
                 Err(e) => return warn!("could not show the other screen: {e:#}"),
@@ -357,23 +352,19 @@ mod clipboard {
     async fn share(
         portal: &Portal,
         session: &Session<RemoteDesktop>,
-        mut backend: ClipboardBackend,
+        backend: ClipboardBackend,
     ) -> Result<()> {
         // The plain signal. The library's own stream makes a D-Bus call for each one before handing it
         // over, so it could not tell us right away whether another has arrived.
         let mut changes = portal.receive_signal("SelectionOwnerChanged").await?;
         let mut requests = std::pin::pin!(portal.receive_selection_transfer::<RemoteDesktop>().await?);
-        // What both sides have, as far as we know.
-        let mut last = String::new();
+        // What we offer to other programs.
+        let mut offered = String::new();
         loop {
             tokio::select! {
-                text = backend.set.recv() => {
+                text = backend.received() => {
                     let Some(text) = text else { return Ok(()) };
-                    // It may have waited here while something else was slow.
-                    if !*backend.watch.borrow() {
-                        continue;
-                    }
-                    last = text;
+                    offered = text;
                     let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
                     if let Err(e) = portal.set_selection(session, types).await {
                         warn!("could not set the clipboard: {e}");
@@ -381,7 +372,7 @@ mod clipboard {
                 }
                 // Another program pastes what we set.
                 Some((_, _, serial)) = requests.next() => {
-                    let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &last));
+                    let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &offered));
                     let done = matches!(write.await, Ok(Ok(())));
                     // Fails if the program has given up, which is no reason to stop sharing.
                     if let Err(e) = portal.selection_write_done(session, serial, done).await {
@@ -393,21 +384,19 @@ mod clipboard {
                     // Reading gives us whatever is there by then. If something else was copied in the
                     // meantime, its change has arrived too, and only that says whether it is a secret.
                     let text = loop {
-                        let text = if *backend.watch.borrow() {
-                            read_change(portal, session, &change).await
-                        } else {
-                            None
+                        let text = match backend.period() {
+                            Some(period) => {
+                                read_change(portal, session, &change).await.map(|text| (period, text))
+                            }
+                            None => None,
                         };
                         match changes.next().now_or_never() {
                             Some(Some(newer)) => change = parse(&newer)?,
                             _ => break text,
                         }
                     };
-                    if let Some(text) = text && text != last {
-                        last = text.clone();
-                        if backend.copied.send(text).await.is_err() {
-                            return Ok(());
-                        }
+                    if let Some((period, text)) = text {
+                        backend.copied(period, text);
                     }
                 }
             }
@@ -449,10 +438,11 @@ mod clipboard {
         let mut bytes = Vec::new();
         let pipe = pipe::Receiver::from_owned_fd(fd)?;
         pipe.take(CLIPBOARD_LIMIT as u64 + 1).read_to_end(&mut bytes).await?;
-        if bytes.is_empty() || bytes.len() > CLIPBOARD_LIMIT {
+        if bytes.len() > CLIPBOARD_LIMIT {
+            info!("not sharing the copied text, which is over the limit");
             return Ok(None);
         }
-        Ok(String::from_utf8(bytes).ok().map(|text| text.replace("\r\n", "\n")))
+        Ok(String::from_utf8(bytes).ok())
     }
 }
 
@@ -479,25 +469,22 @@ mod capture {
 
     struct State {
         format: VideoInfoRaw,
-        index: usize,
+        screen: ScreenId,
         frames: watch::Sender<Option<Arc<Frame>>>,
         screens: ScreensBackend,
     }
 
     /// Stops capturing when dropped.
     pub struct Running {
-        /// Position of the screen.
-        index: usize,
+        pub screen: ScreenId,
         stop: pw::channel::Sender<()>,
         ended: oneshot::Receiver<()>,
     }
 
     impl Running {
         /// Waits until capture ends by itself, for example because the screen was unplugged.
-        /// Returns the position of the screen.
-        pub async fn ended(&mut self) -> usize {
+        pub async fn ended(&mut self) {
             let _ = (&mut self.ended).await;
-            self.index
         }
     }
 
@@ -511,20 +498,20 @@ mod capture {
     pub fn start(
         fd: OwnedFd,
         node: u32,
-        index: usize,
+        screen: ScreenId,
         frames: watch::Sender<Option<Arc<Frame>>>,
         screens: ScreensBackend,
     ) -> Result<Running> {
         let (stop, stopped) = pw::channel::channel();
         let (ended_tx, ended) = oneshot::channel();
         std::thread::Builder::new().name("capture".into()).spawn(move || {
-            let state = State { format: VideoInfoRaw::default(), index, frames, screens };
+            let state = State { format: VideoInfoRaw::default(), screen, frames, screens };
             if let Err(e) = run(fd, node, state, stopped) {
                 warn!("screen capture failed: {e:#}");
             }
             let _ = ended_tx.send(());
         })?;
-        Ok(Running { index, stop, ended })
+        Ok(Running { screen, stop, ended })
     }
 
     fn run(fd: OwnedFd, node: u32, state: State, stopped: pw::channel::Receiver<()>) -> Result<()> {
@@ -610,10 +597,10 @@ mod capture {
                 let (offset, stride) = (chunk.offset() as usize, chunk.stride().max(0) as usize);
                 let size = state.format.size();
                 let frame = data.data().and_then(|bytes| bytes.get(offset..)).and_then(|bytes| {
-                    Frame::from_rows(state.index, bytes, size.width as usize, size.height as usize, stride)
+                    Frame::from_rows(bytes, size.width as usize, size.height as usize, stride)
                 });
                 if let Some(frame) = frame {
-                    state.screens.publish(&state.frames, frame);
+                    state.screens.publish(&state.frames, state.screen, frame);
                 }
             })
             .register()?;
@@ -671,10 +658,7 @@ mod capture {
         let (position, size) = (cursor.position(), state.format.size());
         // An invalid one stands for a pointer that is hidden or on another screen.
         let position = cursor.is_valid().then_some((position.x.into(), position.y.into()));
-        if state.index != state.screens.index(state.screens.all.borrow().len()) {
-            return;
-        }
-        state.screens.report_pointer(position, (size.width.into(), size.height.into()));
+        state.screens.report_pointer(state.screen, position, (size.width.into(), size.height.into()));
     }
 
     /// Asks for the pointer's position with every buffer.
