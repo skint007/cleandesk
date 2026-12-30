@@ -1,6 +1,9 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
-use cleandesk_proto::net::VersionMismatch;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use cleandesk_proto::net::{VersionMismatch, server_address};
 use cleandesk_proto::{
     Device, Kind, Person, PersonId, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings,
     ViewerToServer,
@@ -77,10 +80,11 @@ impl Form {
         Self { server: server.clone(), name: name.clone(), ..Self::default() }
     }
 
-    fn key_field(&mut self, ui: &Ui) -> egui::TextEdit<'_> {
-        // A code works only once, and is typed by hand.
-        let hidden = is_long(&self.key, ui);
-        egui::TextEdit::singleline(&mut self.key).password(hidden)
+    /// The field for a key. `layouter` has to be [`lay_out_key`].
+    fn key_field<'a>(&'a mut self, layouter: &'a mut LayOut) -> egui::TextEdit<'a> {
+        // So that a token cannot be copied out of it either.
+        let hidden = self.key.trim().len() > CODE_LENGTH;
+        egui::TextEdit::singleline(&mut self.key).password(hidden).layouter(layouter)
     }
 }
 
@@ -146,7 +150,8 @@ impl App {
                 } else {
                     "Ask an admin of the server for an invite code"
                 };
-                let key = self.form.key_field(ui);
+                let mut layouter = lay_out_key;
+                let key = self.form.key_field(&mut layouter);
                 field(ui, "Invite code or access token", key, explanation);
                 let name = egui::TextEdit::singleline(&mut self.form.name).char_limit(40);
                 field(ui, "Your name", name, "Shown to people when you ask to connect");
@@ -363,7 +368,8 @@ impl App {
                 "Leave this empty to keep the current one",
                 ROOM,
                 |ui| {
-                    let key = self.form.key_field(ui);
+                    let mut layouter = lay_out_key;
+                    let key = self.form.key_field(&mut layouter);
                     field(ui, key)
                 },
             );
@@ -463,7 +469,7 @@ impl App {
 
     fn show_people(&mut self, ui: &mut Ui) {
         if let Some(Code { purpose: Purpose::Person, code, minutes }) = &self.code {
-            let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
+            let server = self.server_for_others();
             copyable(ui, code.expose(), 26.0);
             let text = format!(
                 "Works once, for {}. They enter it in the CleanDesk viewer, with {server} as the server. Then choose \
@@ -573,6 +579,13 @@ impl App {
         }
     }
 
+    /// How other computers reach the server. We may be on the same computer as it is, and know it by another name.
+    fn server_for_others(&self) -> String {
+        let known = self.settings.as_ref().map(|settings| settings.server.clone()).unwrap_or_default();
+        let address = self.server.as_ref().map(|server| &server.address);
+        address.filter(|address| is_local(&known) && !is_local(address)).cloned().unwrap_or(known)
+    }
+
     fn create_code(&mut self, purpose: Purpose) {
         self.code = None;
         self.send(ViewerToServer::CreateCode(purpose));
@@ -604,9 +617,9 @@ impl App {
             };
             ui.label(RichText::new(hint).small().weak());
         });
-        let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
+        let server = self.server_for_others();
         let unattended = if self.pages.unattended { " --unattended" } else { "" };
-        let options = format!("--server {} --code {}{unattended}", quoted(server), code.expose());
+        let options = format!("--server {} --code {}{unattended}", quoted(&server), code.expose());
         let commands: &[String] = &match self.pages.system {
             System::Linux => vec![format!("cleandesk-agent setup {options}")],
             // PowerShell needs the start to find a program in the current folder.
@@ -693,14 +706,27 @@ impl App {
     }
 }
 
-/// Whether a key is too long for a code, so that nobody should see it. Also if it is only just being pasted.
-fn is_long(key: &str, ui: &Ui) -> bool {
-    let pasted = |event: &egui::Event| match event {
-        egui::Event::Paste(text) => text.trim().len(),
-        _ => 0,
-    };
-    let pasted: usize = ui.input(|i| i.events.iter().map(pasted).sum());
-    key.trim().len() + pasted > CODE_LENGTH
+type LayOut = dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> Arc<egui::Galley>;
+
+/// How the field for a key looks. A code is typed by hand and works only once, so it can be seen. Anything longer is
+/// hidden, however it got there: this is asked about the text that is about to be drawn.
+fn lay_out_key(ui: &Ui, key: &dyn egui::TextBuffer, _: f32) -> Arc<egui::Galley> {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    // As in other fields.
+    let color = ui.visuals().widgets.inactive.text_color();
+    ui.painter().layout_no_wrap(shown_key(key.as_str()), font, color)
+}
+
+fn shown_key(key: &str) -> String {
+    if key.trim().len() > CODE_LENGTH { "•".repeat(key.chars().count()) } else { key.to_owned() }
+}
+
+/// Whether only this computer itself can reach a server with this name.
+fn is_local(server: &str) -> bool {
+    let server = server_address(server);
+    let host = server.rsplit_once(':').map_or(&*server, |(host, _)| host);
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
+    host.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|ip| ip.is_loopback())
 }
 
 fn version() -> String {
@@ -763,6 +789,23 @@ mod tests {
         assert_eq!(changes(&old, &old), []);
         let new = ServerSettings { code_minutes: 15, ..old.clone() };
         assert_eq!(changes(&old, &new), [ServerSetting::CodeMinutes(15)]);
+    }
+
+    #[test]
+    fn only_codes_can_be_seen() {
+        assert_eq!(shown_key("7k3m-9p2x"), "7k3m-9p2x");
+        let token = Secret::generate();
+        assert_eq!(shown_key(token.expose()), "•".repeat(32));
+    }
+
+    #[test]
+    fn local_servers() {
+        for server in ["localhost", "LOCALHOST:7420", "127.0.0.1", "127.0.0.2:9000", "[::1]:7420"] {
+            assert!(is_local(server), "{server}");
+        }
+        for server in ["home-server", "100.64.0.1:7420", "[fd7a:115c:a1e0::1]:7420", ""] {
+            assert!(!is_local(server), "{server}");
+        }
     }
 
     #[test]

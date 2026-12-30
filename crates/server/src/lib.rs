@@ -6,7 +6,7 @@ mod guesses;
 mod updates;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -50,7 +50,7 @@ struct Server {
     connections: Limit<String>,
     guesses: Guesses,
     updates: PathBuf,
-    address: String,
+    address: SocketAddr,
     /// Unix seconds.
     started: i64,
 }
@@ -84,7 +84,7 @@ pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()
         connections: Limit::new(MAX_CONNECTIONS),
         guesses: Guesses::default(),
         updates,
-        address: listener.local_addr()?.to_string(),
+        address: listener.local_addr()?,
         started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64),
     });
     let handle = move |first, halves, place| {
@@ -433,7 +433,7 @@ impl Server {
             people: self.db.people_for(&viewer)?,
             server: viewer.admin.then(|| ServerInfo {
                 version: env!("CARGO_PKG_VERSION").into(),
-                address: self.address.clone(),
+                address: net::reachable(self.address).unwrap_or(self.address).to_string(),
                 started: self.started,
                 update: update.map(|release| release.version.to_string()),
                 settings,
