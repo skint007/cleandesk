@@ -9,6 +9,7 @@ pub mod files;
 mod files_panel;
 mod icons;
 pub mod keyboard;
+mod pointer;
 pub mod session;
 mod settings;
 mod shortcuts;

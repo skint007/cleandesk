@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cleandesk_proto::{Access, Device, InputEvent, MouseButton, Secret, ServerToViewer, ViewerToServer};
+use cleandesk_proto::{Access, Device, Secret, ServerToViewer, ViewerToServer};
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
@@ -17,6 +17,7 @@ use crate::drawing::{Pen, Tool};
 use crate::files::Files;
 use crate::files_panel;
 use crate::keyboard::{Grab, Target};
+use crate::pointer::{Pointer, normalize};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::{Settings, Wake};
@@ -77,14 +78,7 @@ struct Remote {
     pen: Pen,
     /// When the user last tried to do something that needs control.
     refused: Option<Instant>,
-    /// The screen that the user just chose, and when. Until it is visible, clicks do not count: they
-    /// would be meant for the old picture, but land on the new screen.
-    awaited_screen: Option<(usize, Instant)>,
-    last_pointer: Option<(u16, u16)>,
-    /// Where the pointer was at the end of the last frame.
-    pointer: Option<egui::Pos2>,
-    /// Buttons that are down because of a press on the picture.
-    held_buttons: Vec<egui::PointerButton>,
+    pointer: Pointer,
     fullscreen: bool,
     bar: Bar,
     fps: Fps,
@@ -522,10 +516,7 @@ impl Remote {
             mode: Mode::Viewing,
             pen: Pen::default(),
             refused: None,
-            awaited_screen: None,
-            last_pointer: None,
-            pointer: None,
-            held_buttons: Vec::new(),
+            pointer: Pointer::default(),
             fullscreen: false,
             bar: Bar::new(),
             fps,
@@ -541,7 +532,7 @@ impl Remote {
     fn show(&mut self, ui: &mut Ui, phase: &Phase, options: &mut Options, frame: &eframe::Frame) -> bool {
         let ctx = ui.ctx().clone();
         if let Some(picture) = self.session.take_picture() {
-            self.awaited_screen = self.awaited_screen.filter(|(screen, _)| *screen != picture.screen);
+            self.pointer.saw_screen(picture.screen);
             let image = egui::ColorImage::from_rgba_premultiplied(picture.size, &picture.rgba);
             match &mut self.texture {
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
@@ -566,7 +557,8 @@ impl Remote {
                     let picture =
                         ui.interact(area, ui.scope_id().with("picture"), egui::Sense::click_and_drag());
                     // Not while a list of the bar is open: a click next to it is meant to close it.
-                    let usable = !self.is_switching_screen() && !egui::Popup::is_any_open(&ctx);
+                    let usable =
+                        !self.pointer.is_switching(Instant::now()) && !egui::Popup::is_any_open(&ctx);
                     let size = texture.resolution_vec2();
                     let scale = (area.width() / size.x).min(area.height() / size.y);
                     let rect = Rect::from_center_size(area.center(), size * scale);
@@ -583,12 +575,12 @@ impl Remote {
                         paint_pointer(ui, rect, pointer);
                     }
                     if self.mode == Mode::Controlling {
-                        self.send_pointer(ui, rect, &free);
+                        // Taken out first, because `free` needs access to the same state.
+                        let (events, latest) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+                        let send = |event| _ = self.session.input().send(event);
+                        self.pointer.control(&events, latest, rect, free, send);
                     } else {
-                        // The first movement after taking control always counts, and buttons were let go.
-                        self.last_pointer = None;
-                        self.pointer = ctx.pointer_latest_pos();
-                        self.held_buttons.clear();
+                        self.pointer.rest(ctx.pointer_latest_pos());
                         if self.mode == Mode::Pointing {
                             self.point(ui, rect, &free);
                         }
@@ -648,9 +640,7 @@ impl Remote {
             Some(Action::Mark(mark)) => self.session.mark(mark),
             Some(Action::SelectScreen(screen)) => {
                 self.session.select_screen(screen);
-                self.awaited_screen = Some((screen, Instant::now()));
-                // Where it was on the old screen says nothing about the new one.
-                self.last_pointer = None;
+                self.pointer.await_screen(screen, Instant::now());
             }
         }
         false
@@ -665,11 +655,6 @@ impl Remote {
                 files.open(None);
             }
         }
-    }
-
-    /// Gives up waiting after a while, in case that screen cannot be shown.
-    fn is_switching_screen(&self) -> bool {
-        self.awaited_screen.is_some_and(|(_, since)| since.elapsed() < Duration::from_secs(3))
     }
 
     fn sync_clipboard(&mut self, ctx: &egui::Context, local: &mut LocalClipboard, share: bool) {
@@ -694,7 +679,7 @@ impl Remote {
     }
 
     /// Shows on the other computer what the user points at and draws. `free` is the same as in
-    /// [`Self::send_pointer`].
+    /// [`Pointer::control`].
     fn point(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
         let session = &self.session;
         let send = &mut |mark| session.mark(mark);
@@ -745,82 +730,6 @@ impl Remote {
         ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
         ui.painter().galley(area.min, text, Color32::WHITE);
     }
-
-    /// `free` says whether a position is on the picture with nothing on top.
-    fn send_pointer(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
-        let send = |event| _ = self.session.input().send(event);
-        // Taken out first, because `free` needs access to the same state.
-        let (events, latest) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
-        // Where it is at each event.
-        let mut pointer = self.pointer;
-        let mut last_pointer = self.last_pointer;
-        let mut held_buttons = std::mem::take(&mut self.held_buttons);
-        // Something in front was clicked. Until that has had its effect, which can be that the user gives up
-        // control, only what is held can still be let go.
-        let mut over = false;
-        let mut move_to = |pos| {
-            let target = normalize(pos, rect);
-            if last_pointer.replace(target) != Some(target) {
-                send(InputEvent::PointerMove { x: target.0, y: target.1 });
-            }
-        };
-        for event in &events {
-            match event {
-                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
-                    pointer = Some(*pos)
-                }
-                egui::Event::PointerGone => pointer = None,
-                _ => {}
-            }
-            match event {
-                egui::Event::PointerMoved(pos) if !over && (free(*pos) || !held_buttons.is_empty()) => {
-                    move_to(*pos);
-                }
-                egui::Event::PointerButton { pos, button, pressed, .. } => {
-                    // A release belongs to its press, wherever it happens. One from a click on the
-                    // bar must not move the remote pointer.
-                    let held = held_buttons.iter().position(|held| held == button);
-                    if let Some(index) = held {
-                        held_buttons.remove(index);
-                    }
-                    let counts = if *pressed { !over && free(*pos) } else { held.is_some() };
-                    if *pressed && counts {
-                        held_buttons.push(*button);
-                    }
-                    over |= !*pressed && held.is_none();
-                    if counts {
-                        move_to(*pos);
-                        let button = match button {
-                            egui::PointerButton::Primary => MouseButton::Left,
-                            egui::PointerButton::Secondary => MouseButton::Right,
-                            egui::PointerButton::Middle => MouseButton::Middle,
-                            egui::PointerButton::Extra1 => MouseButton::Back,
-                            egui::PointerButton::Extra2 => MouseButton::Forward,
-                        };
-                        send(InputEvent::PointerButton { button, pressed: *pressed });
-                    }
-                }
-                egui::Event::MouseWheel { unit, delta, .. } if !over && pointer.is_some_and(free) => {
-                    let notches = match unit {
-                        egui::MouseWheelUnit::Line => *delta,
-                        egui::MouseWheelUnit::Point => *delta / 40.0,
-                        egui::MouseWheelUnit::Page => *delta * 10.0,
-                    };
-                    if notches != egui::Vec2::ZERO {
-                        // The remote pointer can be somewhere else, for example on the screen before.
-                        if let Some(pos) = pointer {
-                            move_to(pos);
-                        }
-                        send(InputEvent::Scroll { dx: -notches.x, dy: -notches.y });
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.pointer = latest;
-        self.last_pointer = last_pointer;
-        self.held_buttons = held_buttons;
-    }
 }
 
 impl Fps {
@@ -853,13 +762,6 @@ fn paint_pointer(ui: &Ui, rect: Rect, (x, y): (u16, u16)) {
     for half in halves {
         painter.add(egui::Shape::convex_polygon(half, Color32::WHITE, egui::Stroke::NONE));
     }
-}
-
-/// Position within `rect`, scaled so that the edges are 0 and `u16::MAX`.
-fn normalize(pos: egui::Pos2, rect: Rect) -> (u16, u16) {
-    let relative = (pos - rect.min) / rect.size();
-    let scale = |v: f32| (v.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
-    (scale(relative.x), scale(relative.y))
 }
 
 fn primary_button(text: &str) -> egui::Button<'_> {
@@ -914,13 +816,5 @@ mod tests {
         assert_eq!(last_seen(Some(0), 60), "Last seen 1 minute ago");
         assert_eq!(last_seen(Some(0), 7200), "Last seen 2 hours ago");
         assert_eq!(last_seen(Some(0), 86400 * 3), "Last seen 3 days ago");
-    }
-
-    #[test]
-    fn pointer_positions_are_clamped() {
-        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 50.0));
-        assert_eq!(normalize(pos2(10.0, 10.0), rect), (0, 0));
-        assert_eq!(normalize(pos2(110.0, 60.0), rect), (u16::MAX, u16::MAX));
-        assert_eq!(normalize(pos2(-5.0, 500.0), rect), (0, u16::MAX));
     }
 }
