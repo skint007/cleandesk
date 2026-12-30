@@ -173,13 +173,24 @@ impl App {
         self.you.as_ref().is_some_and(|you| you.admin)
     }
 
+    /// The server has said who we are.
+    fn become_one(&mut self, you: You) {
+        if self.is_admin() && !you.admin {
+            // Not for us any more. What we may still see comes next.
+            self.devices.clear();
+            self.people.clear();
+            (self.server, self.code, self.dialog) = (None, None, None);
+        }
+        self.you = Some(you);
+    }
+
     fn receive(&mut self) {
         self.finish_joining();
         while let Some(event) = self.directory.as_mut().and_then(|d| d.events.try_recv().ok()) {
             match event {
                 Event::Connected(you) => {
                     self.link = Link::Up;
-                    self.you = Some(you);
+                    self.become_one(you);
                 }
                 Event::Disconnected(reason) => {
                     self.link = Link::Down(reason);
@@ -202,12 +213,7 @@ impl App {
                     self.here = devices.iter().find(here).map(|device| device.id.clone());
                     self.devices = devices;
                 }
-                Event::Message(ServerToViewer::You(you)) => {
-                    if !you.admin {
-                        (self.server, self.code, self.dialog) = (None, None, None);
-                    }
-                    self.you = Some(you);
-                }
+                Event::Message(ServerToViewer::You(you)) => self.become_one(you),
                 Event::Message(ServerToViewer::People(people)) => self.people = people,
                 Event::Message(ServerToViewer::Server(server)) => self.server = Some(server),
                 Event::Message(ServerToViewer::Code { purpose, code, minutes }) => {
