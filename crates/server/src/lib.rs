@@ -246,8 +246,10 @@ impl Server {
             }
         };
         let result = tokio::select! {
-            result = read_loop => result,
+            biased;
+            // First, so that what is left of an old connection does not count after the new one.
             _ = kicked => Err(anyhow::anyhow!("computer was removed or connected again")),
+            result = read_loop => result,
         };
 
         {
