@@ -1,5 +1,6 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
+use cleandesk_proto::net::VersionMismatch;
 use cleandesk_proto::{
     Device, Kind, Person, PersonId, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings,
     ViewerToServer,
@@ -75,9 +76,9 @@ impl Form {
         Self { server: server.clone(), name: name.clone(), ..Self::default() }
     }
 
-    fn key_field(&mut self) -> egui::TextEdit<'_> {
+    fn key_field(&mut self, ui: &Ui) -> egui::TextEdit<'_> {
         // A code works only once, and is typed by hand.
-        let hidden = self.key.trim().len() > CODE_LENGTH;
+        let hidden = is_long(&self.key, ui);
         egui::TextEdit::singleline(&mut self.key).password(hidden)
     }
 }
@@ -144,7 +145,8 @@ impl App {
                 } else {
                     "Ask an admin of the server for an invite code"
                 };
-                field(ui, "Invite code or access token", self.form.key_field(), explanation);
+                let key = self.form.key_field(ui);
+                field(ui, "Invite code or access token", key, explanation);
                 let name = egui::TextEdit::singleline(&mut self.form.name).char_limit(40);
                 field(ui, "Your name", name, "Shown to people when you ask to connect");
                 ui.add_space(4.0);
@@ -276,11 +278,6 @@ impl App {
         if submit && let Some(key) = key {
             self.notice = None;
             if kind == Some(Kind::Code) {
-                if self.settings.is_none() {
-                    // Already now, because a newer version may be what is missing. Each time, because the address may
-                    // have been wrong before.
-                    self.updates = Some(Updates::follow(&server, self.wake.clone()));
-                }
                 let (tx, answer) = oneshot::channel();
                 let (to, wake) = (server.clone(), self.wake.clone());
                 self.joining = Some(Joining { server, name: name.clone(), answer });
@@ -305,7 +302,13 @@ impl App {
         let Some(Joining { server, name, .. }) = self.joining.take() else { return };
         match answer {
             Ok(token) => self.use_server(server, token, name),
-            Err(e) => self.notice = Some(format!("Could not use the invite code: {e:#}")),
+            Err(e) => {
+                if e.is::<VersionMismatch>() {
+                    // That server has what is missing, not the one that we use so far.
+                    self.updates = Some(Updates::follow(&server, self.wake.clone()));
+                }
+                self.notice = Some(format!("Could not use the invite code: {e:#}"));
+            }
         }
     }
 
@@ -352,7 +355,8 @@ impl App {
         };
         setting(ui, "Signed in", &known, ROOM, |ui| {
             if self.form.another_key {
-                field(ui, self.form.key_field().hint_text("Code or token"));
+                let key = self.form.key_field(ui).hint_text("Code or token");
+                field(ui, key);
             } else if ui.button("Use another code or token").clicked() {
                 self.form.another_key = true;
             }
@@ -668,6 +672,16 @@ impl App {
             });
         }
     }
+}
+
+/// Whether a key is too long for a code, so that nobody should see it. Also if it is only just being pasted.
+fn is_long(key: &str, ui: &Ui) -> bool {
+    let pasted = |event: &egui::Event| match event {
+        egui::Event::Paste(text) => text.trim().len(),
+        _ => 0,
+    };
+    let pasted: usize = ui.input(|i| i.events.iter().map(pasted).sum());
+    key.trim().len() + pasted > CODE_LENGTH
 }
 
 fn version() -> String {
