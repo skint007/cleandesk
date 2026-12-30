@@ -1,6 +1,6 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use cleandesk_proto::net::{VersionMismatch, server_address};
@@ -82,9 +82,8 @@ impl Form {
 
     /// The field for a key. `layouter` has to be [`lay_out_key`].
     fn key_field<'a>(&'a mut self, layouter: &'a mut LayOut) -> egui::TextEdit<'a> {
-        // So that a token cannot be copied out of it either.
-        let hidden = self.key.trim().len() > CODE_LENGTH;
-        egui::TextEdit::singleline(&mut self.key).password(hidden).layouter(layouter)
+        // The layouter decides what can be seen. This is for everything else, such as copying and screen readers.
+        egui::TextEdit::singleline(&mut self.key).password(true).layouter(layouter)
     }
 }
 
@@ -581,8 +580,10 @@ impl App {
     /// How other computers reach the server. We may be on the same computer as it is, and know it by another name.
     fn server_for_others(&self) -> String {
         let known = self.settings.as_ref().map(|settings| settings.server.clone()).unwrap_or_default();
-        let address = self.server.as_ref().map(|server| &server.address);
-        address.filter(|address| is_local(&known) && !is_local(address)).cloned().unwrap_or(known)
+        // Really an address, because it becomes part of a command and we do not trust the server with that.
+        let address = self.server.as_ref().and_then(|server| server.address.parse::<SocketAddr>().ok());
+        let address = address.filter(|address| is_local(&known) && !address.ip().is_loopback());
+        address.map_or(known, |address| address.to_string())
     }
 
     /// Whether someone can connect to a computer, to be changed.

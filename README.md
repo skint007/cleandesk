@@ -132,7 +132,8 @@ install it on the server first. Then run `packaging/release.sh`. The file says w
 
 If a version turns out to be bad although it stays connected, turn off "Offer updates to computers" in the viewer's
 settings under Server, so that no more computers install it. Then publish a fixed one with a higher number and turn
-it on again. Computers never go back to a
+it on again. If the viewer cannot connect any more, because it needs that update itself, turn it on with
+`cleandesk-server offer-updates on`. Computers never go back to a
 lower one by themselves.
 
 ## Access

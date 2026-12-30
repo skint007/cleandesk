@@ -2,6 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
 const CODE_CHARS: usize = 8;
 const TOKEN_CHARS: usize = 32;
 
@@ -29,6 +30,12 @@ impl Secret {
         Self(typed.map(|c| c.to_ascii_lowercase()).collect())
     }
 
+    /// Whether this is exactly what [`Self::generate_code`] makes, and nothing that a shell could take for more.
+    pub fn is_plain_code(&self) -> bool {
+        let plain = |part: &str| part.len() == CODE_CHARS / 2 && part.bytes().all(|b| ALPHABET.contains(&b));
+        self.0.split_once('-').is_some_and(|(start, end)| plain(start) && plain(end))
+    }
+
     /// `None` if it can be neither, for example because a character is missing.
     pub fn kind(&self) -> Option<Kind> {
         match self.normalized().0.chars().count() {
@@ -53,7 +60,6 @@ pub enum Kind {
 }
 
 fn random<const CHARS: usize>() -> String {
-    const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
     let mut bytes = [0u8; CHARS];
     getrandom::fill(&mut bytes).expect("the operating system has no random source");
     bytes.iter().map(|b| ALPHABET[usize::from(b % 32)] as char).collect()
@@ -103,6 +109,14 @@ mod tests {
         short.pop();
         assert_eq!(Secret::from(short).kind(), None);
         assert_eq!(typed.normalized(), code.normalized());
+    }
+
+    #[test]
+    fn a_code_has_nothing_else_in_it() {
+        assert!(Secret::generate_code().is_plain_code());
+        for other in ["", "7k3m9p2x", "7k3m-9p2", "7k3m-9p2x;", "$(a)-9p2x", "7k3m-`ab`", "7k3m-9p2x\nrm"] {
+            assert!(!Secret(other.into()).is_plain_code(), "{other}");
+        }
     }
 
     #[test]
