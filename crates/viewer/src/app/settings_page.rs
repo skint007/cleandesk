@@ -481,8 +481,7 @@ impl App {
     }
 
     fn show_ask_again(&self, ui: &mut Ui, device: &Device, person: &Person) {
-        let explanation =
-            "They were always allowed by someone at this computer. After this, it asks about them again.";
+        let explanation = "They were always allowed by someone at this computer. After this, it treats them like everyone else.";
         if ui.button("Ask again").on_hover_text(explanation).clicked() {
             self.send(ViewerToServer::AskAgain { device: device.id.clone(), person: person.id.clone() });
         }

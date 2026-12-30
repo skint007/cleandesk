@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cleandesk_proto::{Access, AgentToServer, PersonId};
 use tokio::sync::{mpsc, watch};
@@ -24,8 +24,8 @@ pub(crate) struct Door {
     server: Mutex<Option<mpsc::Sender<AgentToServer>>>,
     /// Counts those who were ever always allowed.
     numbers: AtomicU64,
-    /// The server could not be told who is always allowed, although it is connected.
-    unsaid: AtomicBool,
+    /// Who is always allowed, as the server was last told on this connection.
+    said: Mutex<Option<Vec<PersonId>>>,
 }
 
 impl Door {
@@ -43,7 +43,7 @@ impl Door {
             config_path,
             server: Mutex::default(),
             numbers,
-            unsaid: AtomicBool::new(false),
+            said: Mutex::default(),
         }
     }
 
@@ -97,23 +97,32 @@ impl Door {
         let mut config = lock(&self.config);
         if config.always_allowed != self.always_allowed() {
             self.save(&mut config);
-        } else if self.unsaid.load(Ordering::Relaxed) {
-            self.say(&config);
         }
+        self.say(&config);
     }
 
-    /// Tells the server who is always allowed.
+    /// Tells the server who is always allowed, also if it should know.
     pub fn say_allowed(&self) {
-        self.say(&lock(&self.config));
+        let config = lock(&self.config);
+        *lock(&self.said) = None;
+        self.say(&config);
     }
 
-    /// Says what is saved, because that is what counts after a restart. Otherwise the server would forget that it has to
-    /// take something back. `config` has to be locked by now, so that the newest is said last.
+    /// Includes who is saved but should not be any more, because they would be back after a restart. Otherwise the server
+    /// would forget that it has to take that back. `config` has to be locked by now, so that the newest is said last.
     fn say(&self, config: &Config) {
-        if let Some(server) = &*lock(&self.server) {
-            let people = config.always_allowed.iter().map(|person| person.id.clone()).collect();
-            let failed = server.try_send(AgentToServer::AlwaysAllowed(people)).is_err();
-            self.unsaid.store(failed, Ordering::Relaxed);
+        let mut people: Vec<_> = self.always_allowed().into_iter().map(|person| person.id).collect();
+        for person in &config.always_allowed {
+            if !people.contains(&person.id) {
+                people.push(person.id.clone());
+            }
+        }
+        let mut said = lock(&self.said);
+        if said.as_ref() != Some(&people)
+            && let Some(server) = &*lock(&self.server)
+            && server.try_send(AgentToServer::AlwaysAllowed(people.clone())).is_ok()
+        {
+            *said = Some(people);
         }
     }
 
@@ -171,6 +180,7 @@ impl Door {
     pub fn online(&self, server: mpsc::Sender<AgentToServer>) -> Online<'_> {
         let config = lock(&self.config);
         *lock(&self.server) = Some(server.clone());
+        *lock(&self.said) = None;
         self.status.send_modify(|status| status.online = true);
         if self.status.borrow().locked {
             // Has room, because nothing else was sent yet.
@@ -224,11 +234,9 @@ impl Door {
             }
             _ => new.save(&self.config_path),
         };
-        if let Err(e) = saved {
-            warn!("the choice is lost when the agent restarts: {e:#}");
-        } else if config.always_allowed != new.always_allowed {
-            *config = new;
-            self.say(config);
+        match saved {
+            Ok(()) => *config = new,
+            Err(e) => warn!("the choice is lost when the agent restarts: {e:#}"),
         }
     }
 }
@@ -465,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_hears_only_what_is_saved() {
+    fn the_server_hears_of_what_could_not_be_saved() {
         let home = Home::new(false);
         let (tx, mut server) = mpsc::channel(8);
         let _online = home.door.online(tx);
@@ -479,12 +487,16 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         home.door.ask_again(|_| true);
-        home.door.say_allowed();
         // Counts already. But it would be forgotten after a restart, so the server has to say it again.
-        assert_eq!(
-            (home.lets_in(["a", "b"]), told()),
-            ([false, false], vec!["AlwaysAllowed([\"a\"])".into()])
-        );
+        assert_eq!((home.lets_in(["a", "b"]), told()), ([false, false], vec![]));
+        home.door.say_allowed();
+        assert_eq!(told(), ["AlwaysAllowed([\"a\"])"]);
+        // And this counts until then, so others have to see it.
+        home.door.always_allow(&"b".into(), "Ben");
+        let both = vec!["AlwaysAllowed([\"b\", \"a\"])".into()];
+        assert_eq!((home.lets_in(["a", "b"]), told()), ([false, true], both));
+        home.door.ask_again(|person| person.id == "b");
+        assert_eq!(told(), ["AlwaysAllowed([\"a\"])"]);
         std::fs::remove_dir(&path).unwrap();
         home.door.try_again();
         assert_eq!((told(), home.saved().always_allowed), (vec!["AlwaysAllowed([])".into()], vec![]));

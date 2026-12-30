@@ -699,17 +699,45 @@ async fn a_computer_that_comes_back_hears_first_whom_to_ask_about() {
     device_where(&mut guest, |d| d.name == "den" && !d.always_allowed).await;
 
     // It has not said anything yet when someone wants to connect.
-    let (mut from_server, _to_server) = connect().await;
+    let (mut from_server, mut to_server) = connect().await;
     device_where(&mut guest, |d| d.name == "den" && d.online).await;
     guest.send(ViewerToServer::Connect { device: config.id.clone() });
     let mut heard = false;
     loop {
         match read_msg(&mut from_server, CONTROL_LIMIT).await.unwrap() {
             ServerToAgent::AskAgain(people) => heard = people.contains(&guest_id),
-            ServerToAgent::Offer { person, .. } => break assert!(heard && person == guest_id),
+            ServerToAgent::Offer { offer, person, .. } => {
+                assert!(heard && person == guest_id);
+                write_msg(&mut to_server, &AgentToServer::OfferReady { offer }).await.unwrap();
+                break;
+            }
             _ => {}
         }
     }
+    let outcome = async |guest: &mut Directory| {
+        message(guest, |message| match message {
+            ServerToViewer::ConnectReady { .. } => Some(Ok(())),
+            ServerToViewer::ConnectFailed { reason, .. } => Some(Err(reason)),
+            _ => None,
+        })
+        .await
+    };
+    outcome(&mut guest).await.unwrap();
+
+    // The choice is made there once more, and taken back between the offer and the ticket.
+    write_msg(&mut to_server, &AgentToServer::AlwaysAllowed(vec![])).await.unwrap();
+    write_msg(&mut to_server, &AgentToServer::AlwaysAllowed(vec![guest_id.clone()])).await.unwrap();
+    device_where(&mut guest, |d| d.name == "den" && d.always_allowed).await;
+    guest.send(ViewerToServer::Connect { device: config.id.clone() });
+    let offer = loop {
+        if let ServerToAgent::Offer { offer, .. } = read_msg(&mut from_server, CONTROL_LIMIT).await.unwrap() {
+            break offer;
+        }
+    };
+    world.db.ask_again(&config.id, &guest_id).unwrap();
+    write_msg(&mut to_server, &AgentToServer::OfferReady { offer }).await.unwrap();
+    let reason = outcome(&mut guest).await.unwrap_err();
+    assert!(reason.contains("try again"), "{reason}");
 }
 
 /// Waits for a message from the server that `pick` accepts.

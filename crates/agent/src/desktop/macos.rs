@@ -608,7 +608,7 @@ impl Injector {
     }
 
     fn inject(&mut self, event: InputEvent) {
-        self.used = true;
+        self.used |= event != InputEvent::ReleaseAll;
         let mut flags = CGEventFlags::empty();
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
         let source = source.as_deref();

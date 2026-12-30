@@ -219,7 +219,7 @@ pub enum AgentToServer {
     },
     /// Someone at the computer chose this.
     SetAccess(Access),
-    /// Everyone who gets in without asking, by the choice of someone at the computer, as it is saved there. Sent at
+    /// Everyone who gets in without asking, by the choice of someone at the computer, now or after a restart. Sent at
     /// login and after every change.
     AlwaysAllowed(Vec<PersonId>),
 }

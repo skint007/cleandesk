@@ -17,8 +17,6 @@ use crate::{Agent, Offer, lock, video};
 
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the last input may take to happen. Usually it is much less than a second.
-const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Handles a connection from a viewer, up to its end.
@@ -184,11 +182,9 @@ async fn session(
     }
     // Until everything has happened that the viewer did. A click that is still waiting could answer the question
     // about the next one, who can be the same. Does nothing itself, but once it was taken, the one before is done.
-    let done = async {
-        let _ = desktop.input.send(InputEvent::ReleaseAll).await;
-        let _ = desktop.input.reserve_many(desktop.input.max_capacity()).await;
-    };
-    let _ = tokio::time::timeout(INPUT_TIMEOUT, done).await;
+    // This ends, because a desktop that does not respond to input ends too.
+    let _ = desktop.input.send(InputEvent::ReleaseAll).await;
+    let _ = desktop.input.reserve_many(desktop.input.max_capacity()).await;
     reason
 }
 

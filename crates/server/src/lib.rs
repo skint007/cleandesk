@@ -461,6 +461,9 @@ impl Server {
         // Can have been taken back while we waited.
         let viewer = self.viewer(token)?;
         anyhow::ensure!(self.db.may_connect(&viewer, device)?, "this computer is no longer in the directory");
+        // The computer has heard of it for sure only if that was before the offer.
+        let changed = !ask_again && self.db.must_ask_again(device, &viewer.id)?;
+        anyhow::ensure!(!changed, "whom this computer asks about has just changed; try again");
         Ok((address, ticket))
     }
 
