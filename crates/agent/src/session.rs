@@ -100,13 +100,13 @@ async fn session(
         desktop = prepare => desktop?,
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
-    // Someone may have changed their mind while it was opening.
-    if !asked && asks() {
-        bail!("someone at the computer now wants to be asked first");
-    }
     let mut ended = agent.ended.subscribe();
     let (number, _connected) = agent.show_connected(caller.who());
     let _notice = agent.backend.announce(caller).await;
+    // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
+    if !asked && asks() {
+        bail!("someone at the computer now wants to be asked first");
+    }
     let (files, _allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
 

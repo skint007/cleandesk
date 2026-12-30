@@ -192,6 +192,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
             ServerToAgent::Access(access) => agent.door.server_says(access),
             ServerToAgent::AskAgain(people) => {
                 agent.door.ask_again(|person| people.contains(&person.id));
+                agent.door.say_allowed();
             }
             ServerToAgent::Offer { offer, ticket, person, viewer, access } => {
                 let expires = Instant::now() + TICKET_LIFETIME;

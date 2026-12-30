@@ -248,9 +248,8 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Notes whom a device always lets in, as it says itself. Returns whether that is new, and whom it has to ask
-    /// about again: people who are gone, or for whom [`Self::ask_again`] was called.
-    pub fn set_always_allowed(&self, device: &str, people: &[PersonId]) -> Result<(bool, Vec<PersonId>)> {
+    /// Notes whom a device always lets in, as it says itself. Returns whether that is new.
+    pub fn set_always_allowed(&self, device: &str, people: &[PersonId]) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before: Vec<PersonId> = tx
@@ -262,7 +261,6 @@ impl Db {
             let change = "DELETE FROM always_allowed WHERE device = ?1 AND person = ?2";
             changed += tx.execute(change, [device, person])?;
         }
-        let mut ask_again = Vec::new();
         for person in people {
             // Only if both are still there.
             changed += tx.execute(
@@ -270,13 +268,30 @@ impl Db {
                  SELECT devices.id, viewers.id FROM devices, viewers WHERE devices.id = ?1 AND viewers.id = ?2",
                 [device, person],
             )?;
-            let counts = "SELECT 1 FROM always_allowed WHERE device = ?1 AND person = ?2 AND NOT revoked";
-            if !tx.prepare_cached(counts)?.exists([device, person])? {
-                ask_again.push(person.clone());
-            }
         }
         tx.commit()?;
-        Ok((changed > 0, ask_again))
+        Ok(changed > 0)
+    }
+
+    /// Whom a device still always lets in although it should not: `people` are those that it said last. They are gone,
+    /// or [`Self::ask_again`] was called for them.
+    pub fn not_allowed_any_more(&self, device: &str, people: &[PersonId]) -> Result<Vec<PersonId>> {
+        let conn = self.conn();
+        let mut query =
+            conn.prepare("SELECT 1 FROM always_allowed WHERE device = ?1 AND person = ?2 AND NOT revoked")?;
+        let mut found = Vec::new();
+        for person in people {
+            if !query.exists([device, person])? {
+                found.push(person.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether [`Self::ask_again`] was called and the device has not confirmed it yet.
+    pub fn must_ask_again(&self, device: &str, person: &str) -> Result<bool> {
+        let query = "SELECT 1 FROM always_allowed WHERE device = ?1 AND person = ?2 AND revoked";
+        Ok(self.conn().prepare(query)?.exists([device, person])?)
     }
 
     /// Takes back that a device always lets someone in. Kept until the device has confirmed it, which can be offline.
@@ -290,7 +305,7 @@ impl Db {
         Ok(viewer.admin || self.owns(viewer, device)? || self.shared_with(&viewer.name)?.contains(device))
     }
 
-    fn owns(&self, viewer: &Viewer, device: &str) -> Result<bool> {
+    pub fn owns(&self, viewer: &Viewer, device: &str) -> Result<bool> {
         let query = "SELECT 1 FROM devices WHERE id = ?1 AND owner = ?2";
         Ok(self.conn().prepare(query)?.exists([device, viewer.id.as_str()])?)
     }
@@ -300,20 +315,15 @@ impl Db {
         Ok(viewer.admin || (self.settings()?.members_share && self.owns(viewer, device)?))
     }
 
-    /// Everyone, for `viewer` to choose whom to share with. Says only about the devices that they may share with whom
-    /// those are shared. Empty if there are none.
+    /// Everyone, for `viewer` to choose whom to share with. Says only about their own devices with whom those are shared,
+    /// except to admins. Owners who may not share only learn who is always allowed there, to take that back.
     pub fn people_for(&self, viewer: &Viewer) -> Result<Vec<Person>> {
-        let own: HashSet<DeviceId> = if viewer.admin {
-            HashSet::new()
-        } else if self.settings()?.members_share {
-            let devices = self.devices()?.into_iter();
-            devices
-                .filter(|device| device.owner.as_ref() == Some(&viewer.id))
-                .map(|device| device.id)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let shares = viewer.admin || self.settings()?.members_share;
+        let devices = self.devices()?.into_iter();
+        let own: HashSet<DeviceId> = devices
+            .filter(|device| device.owner.as_ref() == Some(&viewer.id))
+            .map(|device| device.id)
+            .collect();
         if !viewer.admin && own.is_empty() {
             return Ok(Vec::new());
         }
@@ -325,6 +335,12 @@ impl Db {
             let mut always_allowed: Vec<_> = self.always_allowed(&id)?.into_iter().collect();
             always_allowed.retain(|device| viewer.admin || own.contains(device));
             always_allowed.sort();
+            if !shares {
+                shared.clear();
+                if always_allowed.is_empty() {
+                    continue;
+                }
+            }
             people.push(Person { id, name, admin, shared, always_allowed });
         }
         Ok(people)
@@ -846,8 +862,9 @@ mod tests {
         };
 
         let both = [ben.id.clone(), admin.id.clone()];
-        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (true, vec![]));
-        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (false, vec![]));
+        assert!(db.set_always_allowed(&pc, &both).unwrap());
+        assert!(!db.set_always_allowed(&pc, &both).unwrap());
+        assert!(db.not_allowed_any_more(&pc, &both).unwrap().is_empty());
         db.set_always_allowed(&den, &both[..1]).unwrap();
         assert_eq!((shown(&ben), shown(&admin), shown(&anna)), (1, 1, 0));
         // Owners only learn about their own.
@@ -856,23 +873,35 @@ mod tests {
         // Counts here at once, and until the computer has done it too.
         db.ask_again(&pc, &ben.id).unwrap();
         assert_eq!((shown(&ben), of(&anna, &ben)), (0, 0));
-        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (false, vec![ben.id.clone()]));
-        assert_eq!(db.set_always_allowed(&pc, &both[1..]).unwrap(), (true, vec![]));
+        assert!(!db.set_always_allowed(&pc, &both).unwrap() && db.must_ask_again(&pc, &ben.id).unwrap());
+        assert_eq!(db.not_allowed_any_more(&pc, &both).unwrap(), both[..1]);
+        assert!(db.set_always_allowed(&pc, &both[1..]).unwrap() && !db.must_ask_again(&pc, &ben.id).unwrap());
         // This does not add anyone.
         db.ask_again(&pc, &ben.id).unwrap();
         assert_eq!(shown(&ben), 0);
         // Chosen again at the computer.
-        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (true, vec![]));
+        assert!(db.set_always_allowed(&pc, &both).unwrap());
         assert_eq!(shown(&ben), 1);
+
+        // Owners who may not share can still take it back, and learn nothing else.
+        let _joe = add_viewer(&db, "Joe", false);
+        db.change_setting(ServerSetting::MembersShare(false)).unwrap();
+        let people = db.people_for(&anna).unwrap();
+        assert_eq!(people.iter().map(|person| person.name.as_str()).collect::<Vec<_>>(), ["Ben", "me"]);
+        assert!(
+            people.iter().all(|person| person.shared.is_empty() && person.always_allowed == [pc.clone()])
+        );
+        assert!(db.owns(&anna, &pc).unwrap() && !db.owns(&anna, &den).unwrap());
 
         // Gone, also if someone else gets the name.
         db.remove_viewer("Ben").unwrap();
         let new_ben = add_viewer(&db, "Ben", false);
         db.set_shared(&new_ben.id, &pc, true).unwrap();
-        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (false, vec![ben.id]));
+        assert!(!db.set_always_allowed(&pc, &both).unwrap());
+        assert_eq!(db.not_allowed_any_more(&pc, &both).unwrap(), [ben.id]);
         assert_eq!((shown(&new_ben), of(&admin, &new_ben)), (0, 0));
         db.remove_device(&pc).unwrap();
-        assert_eq!(db.set_always_allowed(&pc, &both[1..]).unwrap(), (false, vec![admin.id.clone()]));
+        assert!(!db.set_always_allowed(&pc, &both[1..]).unwrap());
         assert_eq!(of(&admin, &admin), 0);
     }
 

@@ -426,15 +426,19 @@ impl App {
             });
             return;
         }
-        if !you.may_share {
+        if you.may_share {
+            ui.weak(
+                "Choose who can see your computer and connect to it. Admins always can. If it asks first, you still \
+                 decide each time, unless you chose \"Always allow\" for someone there.",
+            );
+        } else {
             ui.label("Only admins can share computers on this server.");
-            return;
         }
-        ui.weak(
-            "Choose who can see your computer and connect to it. Admins always can. If it asks first, you still \
-             decide each time, unless you chose \"Always allow\" for someone there.",
-        );
         for device in own {
+            let allowed = self.people.iter().any(|person| person.always_allowed.contains(&device.id));
+            if !you.may_share && !allowed {
+                continue;
+            }
             settings_start(ui, &device.name);
             self.show_shares(ui, &device);
         }
@@ -442,9 +446,10 @@ impl App {
 
     /// Everyone who may or may not connect to a computer.
     pub(super) fn show_shares(&self, ui: &mut Ui, device: &Device) {
+        let may_share = self.you.as_ref().is_some_and(|you| you.may_share);
         // The owner always can, like admins.
-        let other = |person: &Person| !person.admin && Some(&person.id) != device.owner.as_ref();
-        if !self.people.iter().any(other) {
+        let other = |person: &Person| may_share && !person.admin && Some(&person.id) != device.owner.as_ref();
+        if may_share && !self.people.iter().any(other) {
             ui.add_space(8.0);
             ui.weak("There is nobody else to share it with.");
         }

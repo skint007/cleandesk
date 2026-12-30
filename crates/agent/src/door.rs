@@ -84,16 +84,26 @@ impl Door {
     /// `change` returns whether it did something.
     fn change_allowed(&self, change: impl FnOnce(&mut Vec<Allowed>) -> bool) {
         // First, because saving can take a while, and nobody may slip in meanwhile.
-        if !self.status.send_if_modified(|status| change(&mut status.always_allowed)) {
-            return;
-        }
+        self.status.send_if_modified(|status| change(&mut status.always_allowed));
         let mut config = lock(&self.config);
-        // What it is by now, so that the last one to get here saves and says what is true.
-        config.always_allowed = self.always_allowed();
-        self.save(&config);
+        // Also if it could not be saved the last time.
+        if config.always_allowed != self.always_allowed() {
+            self.save(&mut config);
+        }
+    }
+
+    /// Tells the server who is always allowed.
+    pub fn say_allowed(&self) {
+        self.say(&lock(&self.config));
+    }
+
+    /// Says what is saved, because that is what counts after a restart. Otherwise the server would forget that it has to
+    /// take something back. `config` has to be locked by now, so that the newest is said last.
+    fn say(&self, config: &Config) {
         if let Some(server) = &*lock(&self.server) {
+            let people = config.always_allowed.iter().map(|person| person.id.clone()).collect();
             // If this fails, the connection is about to end. The next login says it again.
-            let _ = server.try_send(says_allowed(&config.always_allowed));
+            let _ = server.try_send(AgentToServer::AlwaysAllowed(people));
         }
     }
 
@@ -149,13 +159,14 @@ impl Door {
     /// To be called after each login. Tells the server again what was chosen here, because that can have been
     /// while we were logging in. The connection counts as usable until the result is dropped.
     pub fn online(&self, server: mpsc::Sender<AgentToServer>) -> Online<'_> {
+        let config = lock(&self.config);
         *lock(&self.server) = Some(server.clone());
         self.status.send_modify(|status| status.online = true);
         if self.status.borrow().locked {
             // Has room, because nothing else was sent yet.
             let _ = server.try_send(AgentToServer::SetAccess(Access::Ask));
         }
-        let _ = server.try_send(says_allowed(&self.always_allowed()));
+        self.say(&config);
         Online(self)
     }
 
@@ -180,14 +191,16 @@ impl Door {
         }
         let mut config = lock(&self.config);
         config.ask_first = ask_first;
-        self.save(&config);
+        self.save(&mut config);
         drop(config);
         if !ask_first {
             update();
         }
     }
 
-    fn save(&self, config: &Config) {
+    /// Notes in `config` who is always allowed once that is saved.
+    fn save(&self, config: &mut Config) {
+        let new = Config { always_allowed: self.always_allowed(), ..config.clone() };
         // The computer can have been enrolled again since we started. That must not be undone, but being asked
         // has to count there too. The opposite does not, because the new server entry knows nothing of it. Neither
         // does whom to let in, because it can be another server, where the same IDs are other people.
@@ -199,20 +212,19 @@ impl Door {
                 let ask_first = other.ask_first || config.ask_first;
                 Config { ask_first, ..other }.save(&self.config_path)
             }
-            _ => config.save(&self.config_path),
+            _ => new.save(&self.config_path),
         };
         if let Err(e) = saved {
             warn!("the choice is lost when the agent restarts: {e:#}");
+        } else if config.always_allowed != new.always_allowed {
+            *config = new;
+            self.say(config);
         }
     }
 }
 
 fn allowed(numbers: &AtomicU64, Trusted { id, name }: Trusted) -> Allowed {
     Allowed { number: numbers.fetch_add(1, Ordering::Relaxed), id, name }
-}
-
-fn says_allowed(people: &[Trusted]) -> AgentToServer {
-    AgentToServer::AlwaysAllowed(people.iter().map(|person| person.id.clone()).collect())
 }
 
 pub(crate) struct Connected<'a>(&'a Door);
@@ -434,11 +446,38 @@ mod tests {
         home.door.always_allow(&anna, "Anna");
         home.door.ask_again(|person| person.number == old);
         assert_eq!(home.lets_in(["a", "b"]), [true, true]);
-        // Without a change, there is nothing to say, or the two sides could go on forever.
         assert_eq!(told(), ["b", "ba"]);
+        home.door.say_allowed();
+        assert_eq!(told(), ["ba"]);
         // Choosing to be asked is about everyone else.
         home.door.choose(Ask);
         assert_eq!(home.lets_in(["a", "c"]), [true, false]);
+    }
+
+    #[test]
+    fn the_server_hears_only_what_is_saved() {
+        let home = Home::new(false);
+        let (tx, mut server) = mpsc::channel(8);
+        let _online = home.door.online(tx);
+        let mut told = || {
+            std::iter::from_fn(|| server.try_recv().ok()).map(|msg| format!("{msg:?}")).collect::<Vec<_>>()
+        };
+        home.door.always_allow(&"a".into(), "Anna");
+        assert_eq!(told(), ["AlwaysAllowed([])", "AlwaysAllowed([\"a\"])"]);
+        // Nothing can be saved where there is a folder.
+        let path = home.folder.path().join("agent.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        home.door.ask_again(|_| true);
+        home.door.say_allowed();
+        // Counts already. But it would be forgotten after a restart, so the server has to say it again.
+        assert_eq!(
+            (home.lets_in(["a", "b"]), told()),
+            ([false, false], vec!["AlwaysAllowed([\"a\"])".into()])
+        );
+        std::fs::remove_dir(&path).unwrap();
+        home.door.ask_again(|_| true);
+        assert_eq!((told(), home.saved().always_allowed), (vec!["AlwaysAllowed([])".into()], vec![]));
     }
 
     #[test]

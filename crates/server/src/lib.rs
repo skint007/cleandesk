@@ -15,8 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use cleandesk_proto::net::{self, First, Halves, Limit, Place, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Person, Secret,
-    ServerInfo, ServerSetting, ServerSettings, ServerToAgent, ServerToViewer, ViewerToServer, You, write_msg,
+    AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Person, PersonId,
+    Secret, ServerInfo, ServerSetting, ServerSettings, ServerToAgent, ServerToViewer, ViewerToServer, You,
+    write_msg,
 };
 use cleandesk_update::TOTAL_TIMEOUT;
 use tokio::net::TcpListener;
@@ -196,9 +197,15 @@ impl Server {
 
         let read_loop = async {
             self.tell_access(&id)?;
+            // What it said last.
+            let mut always_allowed: Option<Vec<PersonId>> = None;
             loop {
                 match read_live(&mut reader, CONTROL_LIMIT).await? {
-                    AgentToServer::Ping => {}
+                    // These come every few seconds. Often enough to say it again if it did not arrive or could not be
+                    // saved there, and to notice what the command line has changed.
+                    AgentToServer::Ping => {
+                        self.remind(&id, always_allowed.as_deref().unwrap_or_default(), &confirm)?;
+                    }
                     AgentToServer::SetAccess(access) => {
                         info!(id, ?access, "chosen at the computer");
                         let changed = self.db.choose_access(&id, access)?;
@@ -213,13 +220,17 @@ impl Server {
                         }
                     }
                     AgentToServer::AlwaysAllowed(people) => {
-                        let (changed, ask_again) = self.db.set_always_allowed(&id, &people)?;
-                        if !ask_again.is_empty() {
-                            let _ = confirm.try_send(ServerToAgent::AskAgain(ask_again));
+                        let changed = self.db.set_always_allowed(&id, &people)?;
+                        // Only the first time. Later it is an answer, and answering that could go on forever.
+                        if always_allowed.is_none() {
+                            self.remind(&id, &people, &confirm)?;
                         }
                         if changed {
                             info!(id, ?people, "always allowed at the computer");
                             self.changed.send_replace(());
+                        }
+                        always_allowed = Some(people);
+                        if changed {
                             tokio::time::sleep(CHOICE_INTERVAL).await;
                         }
                     }
@@ -319,9 +330,9 @@ impl Server {
         let _order = lock(&self.order);
         let viewer = self.viewer(token)?;
         let allowed = match &change {
-            ViewerToServer::Share { device, .. } | ViewerToServer::AskAgain { device, .. } => {
-                self.db.may_share(&viewer, device)?
-            }
+            ViewerToServer::Share { device, .. } => self.db.may_share(&viewer, device)?,
+            // Also if members cannot share. This only makes their own computer more careful.
+            ViewerToServer::AskAgain { device, .. } => viewer.admin || self.db.owns(&viewer, device)?,
             _ => viewer.admin,
         };
         if !allowed {
@@ -338,7 +349,7 @@ impl Server {
             }
             ViewerToServer::AskAgain { device, person } => {
                 self.db.ask_again(&device, &person)?;
-                // If it is offline, it hears of this when it comes back.
+                // If it does not get this, it hears of it later, and at the latest before this person connects.
                 if let Some(agent) = lock(&self.agents).get(&device) {
                     let _ = agent.tx.try_send(ServerToAgent::AskAgain(vec![person]));
                 }
@@ -377,10 +388,6 @@ impl Server {
                 if !self.db.remove_person(&person)? {
                     return rejected(LAST_ADMIN);
                 }
-                // Would do no harm, because nobody gets the same ID. But it is still in their menus.
-                for agent in lock(&self.agents).values() {
-                    let _ = agent.tx.try_send(ServerToAgent::AskAgain(vec![person.clone()]));
-                }
             }
             ViewerToServer::ChangeSetting(ServerSetting::CodeMinutes(minutes))
                 if !ServerSettings::CODE_MINUTES.contains(&minutes) =>
@@ -409,6 +416,15 @@ impl Server {
         Ok(())
     }
 
+    /// Tells a computer whom it has to ask about again, among those that it always allows.
+    fn remind(&self, device: &str, allowed: &[PersonId], agent: &mpsc::Sender<ServerToAgent>) -> Result<()> {
+        let ask_again = self.db.not_allowed_any_more(device, allowed)?;
+        if !ask_again.is_empty() {
+            let _ = agent.try_send(ServerToAgent::AskAgain(ask_again));
+        }
+        Ok(())
+    }
+
     /// Gives the agent a fresh ticket and returns where the viewer should present it.
     async fn introduce(&self, device: &str, token: &Secret) -> Result<(String, Secret)> {
         let viewer = self.viewer(token)?;
@@ -425,6 +441,7 @@ impl Server {
             .context("this computer is offline")?;
 
         info!(viewer, device, "introducing viewer to computer");
+        let ask_again = self.db.must_ask_again(device, &person)?;
         let offer = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ticket = Secret::generate();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -432,6 +449,10 @@ impl Server {
         let _pending = PendingOffer { server: self, offer };
         let delivered = tokio::time::timeout(OFFER_TIMEOUT, async {
             let ticket = ticket.clone();
+            // It can have come back just now, and not know yet.
+            if ask_again {
+                agent.send(ServerToAgent::AskAgain(vec![person.clone()])).await.ok()?;
+            }
             agent.send(ServerToAgent::Offer { offer, ticket, person, viewer, access }).await.ok()?;
             ready_rx.await.ok()
         })

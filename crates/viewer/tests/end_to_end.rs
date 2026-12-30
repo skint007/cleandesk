@@ -655,13 +655,61 @@ async fn asking_again_is_chosen_in_the_tray() {
     // It was asked, because the answer was "always" again.
     until("the answer", || status().always_allowed.len() == 1).await;
 
-    // Whoever is removed from the server is gone from the menu too.
-    let mut admin = viewer(&world, &world.admin);
-    device_where(&mut admin, |d| d.online).await;
-    let person = world.db.viewer(&world.guest).unwrap().unwrap().id;
+    // Whoever is removed on the server's command line is gone from the menu too.
     device_where(&mut guest, |d| d.always_allowed).await;
-    admin.send(ViewerToServer::RemovePerson { person });
+    world.db.remove_viewer("guest").unwrap();
     until("the menu", || status().always_allowed.is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_that_comes_back_hears_first_whom_to_ask_about() {
+    let world = world(Access::Ask, Answer::No).await;
+    let token = world.db.add_viewer("Anna", false).unwrap();
+    let anna_id = world.db.viewer(&token).unwrap().unwrap().id;
+    let guest_id = world.db.viewer(&world.guest).unwrap().unwrap().id;
+    let code = world.db.create_code(Purpose::Computer).unwrap().0;
+    let config = cleandesk_agent::enroll(&world.server, code, "den".into(), Access::Ask).await.unwrap();
+    world.db.share("guest", "den", true).unwrap();
+    world.db.set_owner(&config.id, Some(&anna_id)).unwrap();
+    let connect = async || {
+        let (id, key) = (config.id.clone(), config.key.clone());
+        let (os, address, version) = ("Linux".into(), "127.0.0.1:1".into(), "1.0.0".into());
+        let login = Login::Agent { id, key, os, address, locked: true, version };
+        net::ask::<_, LoginReply>(&world.server, DIRECTORY_VERSION, &login).await.unwrap().1
+    };
+    let (from_server, mut to_server) = connect().await;
+    write_msg(&mut to_server, &AgentToServer::AlwaysAllowed(vec![guest_id.clone()])).await.unwrap();
+    let mut guest = viewer(&world, &world.guest);
+    device_where(&mut guest, |d| d.name == "den" && d.online && d.always_allowed).await;
+    drop((from_server, to_server));
+    device_where(&mut guest, |d| d.name == "den" && !d.online).await;
+
+    // Its owner may take it back, also where only admins share.
+    world.db.change_setting(ServerSetting::MembersShare(false)).unwrap();
+    let mut anna = viewer(&world, &token);
+    message(&mut anna, |message| match message {
+        ServerToViewer::People(people) => {
+            assert_eq!(people.iter().map(|person| &person.id).collect::<Vec<_>>(), [&guest_id]);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    anna.send(ViewerToServer::AskAgain { device: config.id.clone(), person: guest_id.clone() });
+    device_where(&mut guest, |d| d.name == "den" && !d.always_allowed).await;
+
+    // It has not said anything yet when someone wants to connect.
+    let (mut from_server, _to_server) = connect().await;
+    device_where(&mut guest, |d| d.name == "den" && d.online).await;
+    guest.send(ViewerToServer::Connect { device: config.id.clone() });
+    let mut heard = false;
+    loop {
+        match read_msg(&mut from_server, CONTROL_LIMIT).await.unwrap() {
+            ServerToAgent::AskAgain(people) => heard = people.contains(&guest_id),
+            ServerToAgent::Offer { person, .. } => break assert!(heard && person == guest_id),
+            _ => {}
+        }
+    }
 }
 
 /// Waits for a message from the server that `pick` accepts.

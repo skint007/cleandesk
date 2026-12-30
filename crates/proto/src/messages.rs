@@ -205,8 +205,8 @@ pub enum ServerToAgent {
     },
     /// What is set now. Sent at login and after every change.
     Access(Access),
-    /// These are no longer always allowed. Answered with [`AgentToServer::AlwaysAllowed`] if some of them were.
-    /// There is no message for the opposite: only someone at the computer can choose that.
+    /// These are no longer always allowed. Always answered with [`AgentToServer::AlwaysAllowed`], and sent again for as
+    /// long as that still has them. There is no message for the opposite: only someone at the computer can choose that.
     AskAgain(Vec<PersonId>),
 }
 
@@ -219,8 +219,8 @@ pub enum AgentToServer {
     },
     /// Someone at the computer chose this.
     SetAccess(Access),
-    /// Everyone who gets in without asking, by the choice of someone at the computer. Sent at login and after every
-    /// change.
+    /// Everyone who gets in without asking, by the choice of someone at the computer, as it is saved there. Sent at
+    /// login and after every change.
     AlwaysAllowed(Vec<PersonId>),
 }
 
@@ -238,8 +238,8 @@ pub enum ViewerToServer {
         person: PersonId,
         shared: bool,
     },
-    /// No longer lets someone in just because a person at the computer once chose to always allow them. For the
-    /// same people as [`Self::Share`].
+    /// No longer lets someone in just because a person at the computer once chose to always allow them. For admins,
+    /// and for the owner of the computer.
     AskAgain {
         device: DeviceId,
         person: PersonId,
@@ -279,7 +279,8 @@ pub enum ServerToViewer {
     Directory(Vec<Device>),
     // The next three are also sent at login and after every change.
     You(You),
-    /// Everyone, for those who can share something. Empty for others.
+    /// Everyone, for those who can share something. Owners who cannot only get those who are always allowed at their
+    /// computers, and others nobody.
     People(Vec<Person>),
     /// Only for admins.
     Server(ServerInfo),
