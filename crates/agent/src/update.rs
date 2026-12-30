@@ -47,6 +47,9 @@ pub const REPLACED: i32 = 75;
 /// Whether a new version is online.
 static ONLINE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the server speaks another version than we do, so that we cannot get in.
+pub(crate) static OTHER_PROTOCOL: AtomicBool = AtomicBool::new(false);
+
 /// Set by the service all the time while there is an agent that keeps running, or nothing for it to show.
 pub(crate) static AGENT_RUNS: AtomicBool = AtomicBool::new(false);
 
@@ -131,13 +134,13 @@ impl State {
         trial.starts > MAX_STARTS
     }
 
-    /// `refused` says that the server is there, but does not let us in.
-    fn may_try(&self, version: &Version, refused: bool, now: u64) -> bool {
+    /// `other_protocol` is [`OTHER_PROTOCOL`].
+    fn may_try(&self, version: &Version, other_protocol: bool, now: u64) -> bool {
         // Still there only if the state could not be saved since. Without this, it would be tried again and again.
         let gave_up = self.trial.as_ref().is_some_and(|trial| trial.version == *version && trial.starts > 0);
         let paused = self.failed.as_ref().is_some_and(|failed| {
             // The server may have changed since, so that now we are the ones who are too old for it.
-            let other_way_round = refused && failed.reason == OFFLINE;
+            let other_way_round = other_protocol && failed.reason == OFFLINE;
             // Not if the clock was wrong then.
             failed.version == *version && now.abs_diff(failed.when) <= PAUSE.as_secs() && !other_way_round
         });
@@ -368,8 +371,8 @@ async fn check(agent: &Agent, program: &Program) -> Result<()> {
     let source = Source::new(agent.door.config().server);
     let Some(release) = source.latest().await? else { return Ok(()) };
     if release.version > current() {
-        let refused = !agent.door.status().borrow().online;
-        if State::load(&program.state).may_try(&release.version, refused, now())
+        let other_protocol = OTHER_PROTOCOL.load(Ordering::Relaxed);
+        if State::load(&program.state).may_try(&release.version, other_protocol, now())
             && let Some(file) = release.program(NAME)
             && install(agent, program, &source, &release, file).await?
         {

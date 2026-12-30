@@ -399,7 +399,8 @@ fn keep_running(
     let mut problem = None;
     loop {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
-        if session == NO_SESSION || agent.is_some() && started.elapsed() > Duration::from_secs(60) {
+        let running = agent.as_ref().is_some_and(|(_, process)| !process.has_exited());
+        if session == NO_SESSION || running && started.elapsed() > Duration::from_secs(60) {
             update::AGENT_RUNS.store(true, Ordering::Relaxed);
         }
         if agent.as_ref().is_some_and(|(running_in, process)| *running_in != session || process.has_exited())

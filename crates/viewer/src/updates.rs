@@ -110,6 +110,10 @@ async fn check(
     if useless.as_ref() == Some(&release.version) {
         return Ok(None);
     }
+    if cfg!(windows) && !may_change(program) && program.with_file_name("cleandesk-agent.exe").exists() {
+        // The agent will replace us soon.
+        return Ok(None);
+    }
     let Some(file) = release.program(NAME).filter(|_| may_change(program)) else {
         return Ok(Some(News::Available(release.version)));
     };

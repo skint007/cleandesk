@@ -72,6 +72,13 @@ fn sign(key: &Path, folder: &Path, publisher: &str) -> Result<Release> {
             .unwrap_or(name)
             .split_once('_')
             .with_context(|| format!("{name} is not called PROGRAM_PLATFORM"))?;
+        // It would accept no more updates after this one.
+        let contents = std::fs::read(&path)?;
+        let key = publisher.trim().as_bytes();
+        ensure!(
+            contents.windows(key.len()).any(|part| part == key),
+            "{name} was built to accept updates from someone else"
+        );
         files.push(File {
             program: program.into(),
             platform: platform.into(),
@@ -106,13 +113,16 @@ mod tests {
         assert!(new_key(&key).is_err());
         std::fs::create_dir(&folder).unwrap();
         assert!(sign(&key, &folder, &public).is_err());
-        std::fs::write(folder.join("cleandesk-agent_windows-x86_64.exe"), "program").unwrap();
+        let program = folder.join("cleandesk-agent_windows-x86_64.exe");
+        std::fs::write(&program, "program").unwrap();
+        assert!(sign(&key, &folder, &public).unwrap_err().to_string().contains("someone else"));
+        std::fs::write(&program, format!("program{public}")).unwrap();
         // Again, because the first time has left a file there.
         for _ in 0..2 {
             let release = sign(&key, &folder, &public).unwrap();
             let [file] = &release.files[..] else { panic!("{release:?}") };
             assert_eq!((&*file.program, &*file.platform), ("cleandesk-agent", "windows-x86_64"));
-            assert_eq!(file.size, 7);
+            assert_eq!(file.size, 7 + public.len() as u64);
         }
         assert!(sign(&key, &folder, PUBLISHER).is_err());
     }

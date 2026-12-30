@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{self, read_live, spawn_writer, tailnet_ip};
+use cleandesk_proto::net::{self, VersionMismatch, read_live, spawn_writer, tailnet_ip};
 use cleandesk_proto::{
     Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Login, LoginReply, SESSION_VERSION, Secret,
     ServerToAgent,
@@ -153,6 +153,7 @@ async fn stay_connected(agent: &Agent, address: &str) {
     loop {
         let started = Instant::now();
         let Err(e) = serve_directory(agent, address).await;
+        update::OTHER_PROTOCOL.store(e.is::<VersionMismatch>(), Ordering::Relaxed);
         // A connection that lasted a while means the server is fine, so start over quickly.
         if started.elapsed() > Duration::from_secs(60) {
             delay = Duration::from_secs(1);
