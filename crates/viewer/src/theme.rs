@@ -10,6 +10,11 @@ use eframe::egui::{
 /// A little bolder than the rest. For names and headings.
 const MEDIUM: &str = "medium";
 
+/// As the font itself says.
+pub(crate) const FONT_COPYRIGHT: &str =
+    "Copyright 2011 Canonical Ltd. Licensed under the Ubuntu Font Licence 1.0";
+pub(crate) const FONT_LICENCE: &str = include_str!("../fonts/LICENCE.txt");
+
 pub(crate) struct Palette {
     pub background: Color32,
     /// Something that lies on the background.

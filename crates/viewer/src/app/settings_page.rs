@@ -216,6 +216,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     ui.label(RichText::new(version()).small().weak());
+                    // Whoever gets the program has to be able to read it.
+                    if ui.link(RichText::new("Font licence").small()).clicked() {
+                        self.dialog = Some(Dialog::FontLicence);
+                    }
                 });
             });
         });

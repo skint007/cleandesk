@@ -56,6 +56,8 @@ pub struct App {
     code: Option<Code>,
     /// The computer that we run on, if it is one of them.
     here: Option<DeviceId>,
+    /// The computer that was shown as the one that Enter connects to.
+    first: Option<DeviceId>,
     filter: String,
     /// The computer we asked the server to connect us to.
     requested: Option<Device>,
@@ -82,6 +84,7 @@ enum Dialog {
     SetOwner(Device, Option<PersonId>),
     SetAdmin(Person, bool),
     RemovePerson(Person),
+    FontLicence,
 }
 
 struct Remote {
@@ -141,6 +144,7 @@ impl App {
             server: None,
             code: None,
             here: None,
+            first: None,
             filter: String::new(),
             requested: None,
             notice: None,
@@ -243,7 +247,7 @@ impl App {
         let mut done = false;
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(16.0).corner_radius(10.0);
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).show(ctx, |ui| {
-            ui.set_width(320.0);
+            ui.set_width(if matches!(dialog, Dialog::FontLicence) { 560.0 } else { 320.0 });
             match &mut dialog {
                 Dialog::Rename(device, name) => {
                     ui.heading(format!("Rename {}", device.name));
@@ -312,6 +316,14 @@ impl App {
                         }
                         done = ui.button("Cancel").clicked();
                     });
+                }
+                Dialog::FontLicence => {
+                    ui.heading("Ubuntu font");
+                    ui.label(theme::FONT_COPYRIGHT);
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.label(RichText::new(theme::FONT_LICENCE).monospace().size(12.0));
+                    });
+                    done = ui.button("Close").clicked();
                 }
                 Dialog::RemovePerson(person) => {
                     ui.heading(format!("Remove {}?", person.name));

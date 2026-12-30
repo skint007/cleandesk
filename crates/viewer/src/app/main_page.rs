@@ -1,6 +1,6 @@
 //! The computers.
 
-use cleandesk_proto::{Access, Device, DeviceId, ViewerToServer};
+use cleandesk_proto::{Access, Device, DeviceId, ViewerToServer, You};
 use eframe::egui::{self, Align, Layout, Popup, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::settings_page::Page;
@@ -120,13 +120,16 @@ impl App {
             i.events.iter().any(|event| matches!(event, egui::Event::Text(text) if !text.trim().is_empty()))
         };
         // Whatever is typed elsewhere is meant for this field. It gets it right away, because it comes after this.
-        if self.dialog.is_none()
-            && !ui.ctx().text_edit_focused()
-            && !Popup::is_any_open(ui.ctx())
-            && ui.input(typed)
-        {
+        let undisturbed = self.dialog.is_none() && !Popup::is_any_open(ui.ctx());
+        if undisturbed && !ui.ctx().text_edit_focused() && ui.input(typed) {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
+        // Taken before anything else sees it, so that it does only one thing. Not without having searched, or a stray
+        // key would disturb someone.
+        let enter = undisturbed
+            && !self.filter.trim().is_empty()
+            && ui.memory(|memory| memory.has_focus(id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         let field = egui::TextEdit::singleline(&mut self.filter)
             .id(id)
             .hint_text("Find a computer")
@@ -134,12 +137,10 @@ impl App {
             .desired_width(196.0);
         let field = ui.add(field);
         widgets::paint_icon(ui, field.rect.left_center() + vec2(18.0, 0.0), icons::FIND, Palette::of(ui).dim);
-        let left_with = |key| field.lost_focus() && ui.input(|i| i.key_pressed(key));
-        if left_with(egui::Key::Escape) {
+        if undisturbed && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.filter.clear();
         }
-        // Not without having searched, or a stray key would disturb someone.
-        left_with(egui::Key::Enter) && !self.filter.trim().is_empty()
+        enter
     }
 
     fn show_list(&mut self, ui: &mut Ui, enter: bool) {
@@ -150,7 +151,12 @@ impl App {
         }
         let shown = found(&self.devices, &self.filter);
         let first = first_choice(&shown, self.here.as_ref());
-        if enter && let Some(device) = shown.iter().find(|device| Some(&device.id) == first.as_ref()) {
+        // Only if the user has already seen that it is the first one. It can have changed just now.
+        let seen = std::mem::replace(&mut self.first, first.clone());
+        if enter
+            && seen == first
+            && let Some(device) = shown.iter().find(|device| Some(&device.id) == first.as_ref())
+        {
             self.connect_to(device);
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -229,7 +235,8 @@ impl App {
             if let Some(place) = columns.access {
                 part(ui, place, cell, |ui| show_access(ui, device));
             }
-            if self.is_admin() {
+            let own = |you: &You| you.may_share && device.owner.as_ref() == Some(&you.id);
+            if self.is_admin() || self.you.as_ref().is_some_and(own) {
                 part(ui, columns.menu, cell, |ui| self.show_device_menu(ui, device));
             }
             let middle = Layout::centered_and_justified(egui::Direction::LeftToRight);
@@ -282,6 +289,13 @@ impl App {
             .inner;
         Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| {
             ui.set_width(220.0);
+            if !self.is_admin() {
+                // Their own computer. This is all that they can change about it.
+                if entry(ui, icons::SHARE, "Share with people") {
+                    self.open_settings(Page::Sharing);
+                }
+                return;
+            }
             let title = if device.locked { "Chosen at that computer" } else { "When someone connects" };
             ui.label(RichText::new(title).small().weak());
             ui.add_enabled_ui(!device.locked, |ui| {
