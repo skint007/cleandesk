@@ -128,6 +128,13 @@ async fn the_other_side_cannot_fill_the_disk() {
 }
 
 #[tokio::test]
+async fn endless_folders_are_refused() {
+    let folder = || FileMsg::Folder { name: "a".into() };
+    let (result, _) = receive_all((0..1000).map(|_| folder()).collect()).await;
+    assert!(result.unwrap_err().to_string().contains("inside each other"));
+}
+
+#[tokio::test]
 async fn endless_names_are_refused() {
     let started = std::time::Instant::now();
     let name = "x".repeat(300_000);
@@ -145,7 +152,8 @@ async fn very_deep_folders_are_left_out() {
     }
     fs::create_dir_all(&deepest).unwrap();
     let received = transfer(vec![from.path().join("top")], to.path()).await.unwrap();
-    assert!(received.note.unwrap().contains("too many folders"));
+    let note = received.note.unwrap();
+    assert!(note.contains("too many folders"), "{note}");
 }
 
 #[tokio::test]

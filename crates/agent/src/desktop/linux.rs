@@ -81,20 +81,28 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
 /// connect any more until someone approves it at the computer. So this goes on for a moment then. Not for longer,
 /// because the desktop shows a dialog if it does not accept the token, and that has to go away.
 async fn approved() -> Result<Approved> {
+    const LEFT: &str = "the viewer left before the desktop had answered";
     // The next one has to wait for the new token.
     static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let (viewer, left) = oneshot::channel::<()>();
+    let (viewer, mut left) = oneshot::channel::<()>();
     let approval = tokio::spawn(async move {
-        let _turn = ONE_AT_A_TIME.lock().await;
+        let _turn = tokio::select! {
+            biased;
+            _ = &mut left => bail!(LEFT),
+            turn = ONE_AT_A_TIME.lock() => turn,
+        };
         let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
         let more_time = if token.is_some() { FINISH_TIMEOUT } else { Duration::ZERO };
         let too_late = async {
             let _ = left.await;
-            tokio::time::sleep(more_time).await;
+            if !more_time.is_zero() {
+                tokio::time::sleep(more_time).await;
+            }
         };
         tokio::select! {
+            biased;
+            () = too_late => bail!(LEFT),
             approved = approve(token) => approved,
-            () = too_late => bail!("the viewer left before the desktop had answered"),
         }
     });
     let approved = approval.await?;

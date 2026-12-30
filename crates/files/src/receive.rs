@@ -7,7 +7,7 @@ use cleandesk_proto::{FileMsg, Secret, read_msg, shortened};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 
-use crate::{MAX_NAME, Progress, TRANSFER_LIMIT};
+use crate::{MAX_DEPTH, MAX_NAME, Progress, TRANSFER_LIMIT};
 
 const MAX_ITEMS: usize = 1_000_000;
 /// Left free, because systems do not work well with a full disk.
@@ -51,6 +51,9 @@ pub async fn receive(
             }
             FileMsg::Folder { name } if file.is_none() => {
                 count(&mut items, &name)?;
+                if inside.len() > MAX_DEPTH {
+                    bail!("there are more than {MAX_DEPTH} folders inside each other");
+                }
                 let path = create_folder(current, &safe_name(&name, cfg!(windows)))?;
                 if inside.is_empty() {
                     saved.push(path.clone());

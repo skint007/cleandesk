@@ -8,7 +8,7 @@ use cleandesk_proto::{FileMsg, write_msg};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWrite};
 
-use crate::{CHUNK, Progress};
+use crate::{CHUNK, MAX_DEPTH, Progress};
 
 /// Sends files and folders with everything in them. What cannot be read is left out and mentioned in the
 /// note at the end, unless there is nothing else.
@@ -88,9 +88,6 @@ fn name_of(path: &Path) -> String {
     }
 }
 
-/// Each folder needs some of the stack while its contents are looked at.
-const MAX_DEPTH: usize = 200;
-
 enum Step {
     Enter(String),
     File(PathBuf),
@@ -140,19 +137,23 @@ impl Plan {
             if !chosen && std::fs::symlink_metadata(path)?.is_symlink() {
                 bail!("it is a link to a folder");
             }
-            let entries = std::fs::read_dir(path)?;
-            self.steps.push(Step::Enter(name_of(path)));
-            for entry in entries {
+            // All of them first, so that the folder is closed before we look into those inside it. Programs can only
+            // have a few hundred open.
+            let mut inside = Vec::new();
+            for entry in std::fs::read_dir(path)? {
                 if self.waiting.strong_count() == 0 {
                     break;
                 }
-                let path = match entry {
-                    Ok(entry) => entry.path(),
-                    Err(e) => {
-                        self.skipped.add(path, &anyhow!("could not read all of it: {e}"));
-                        continue;
-                    }
-                };
+                match entry {
+                    Ok(entry) => inside.push(entry.path()),
+                    Err(e) => self.skipped.add(path, &anyhow!("could not read all of it: {e}")),
+                }
+            }
+            self.steps.push(Step::Enter(name_of(path)));
+            for path in inside {
+                if self.waiting.strong_count() == 0 {
+                    break;
+                }
                 if let Err(e) = self.add(&path, depth + 1) {
                     self.skipped.add(&path, &e);
                 }
