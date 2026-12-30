@@ -103,7 +103,8 @@ fn tag(choice: Choice) -> isize {
     match choice {
         Choice::Access(Access::Ask) => 0,
         Choice::Access(Access::Unattended) => 1,
-        Choice::Disconnect(session) => session as isize + 2,
+        Choice::OpenViewer => 2,
+        Choice::Disconnect(session) => session as isize + 3,
     }
 }
 
@@ -111,7 +112,8 @@ fn choice(tag: isize) -> Option<Choice> {
     match tag {
         0 => Some(Choice::Access(Access::Ask)),
         1 => Some(Choice::Access(Access::Unattended)),
-        _ => Some(Choice::Disconnect(u64::try_from(tag.checked_sub(2)?).ok()?)),
+        2 => Some(Choice::OpenViewer),
+        _ => Some(Choice::Disconnect(u64::try_from(tag.checked_sub(3)?).ok()?)),
     }
 }
 
@@ -152,6 +154,7 @@ mod tests {
         for original in [
             Choice::Access(Access::Ask),
             Choice::Access(Access::Unattended),
+            Choice::OpenViewer,
             Choice::Disconnect(0),
             Choice::Disconnect(41),
         ] {

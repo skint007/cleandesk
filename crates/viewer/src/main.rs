@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use cleandesk_viewer::Settings;
 use cleandesk_viewer::app::App;
 use cleandesk_viewer::keyboard::{Grab, WithKeyboard};
+use cleandesk_viewer::{Settings, window};
 use eframe::{NativeOptions, UserEvent, egui};
 use winit::event_loop::EventLoop;
 
@@ -17,11 +17,15 @@ struct Cli {
     /// Settings file [default: cleandesk/viewer.json in the user configuration directory]
     #[arg(long, env = "CLEANDESK_VIEWER_CONFIG")]
     config: Option<PathBuf>,
+    /// Bring the window to the front that is already open, if there is one
+    #[arg(long)]
+    show: bool,
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).init();
-    let settings = match Cli::parse().config {
+    let cli = Cli::parse();
+    let settings = match cli.config {
         Some(path) => path,
         None => Settings::default_path()?,
     };
@@ -29,6 +33,12 @@ fn main() -> Result<()> {
     // The UI owns the main thread and starts background tasks on this runtime.
     let runtime = tokio::runtime::Runtime::new()?;
     let _guard = runtime.enter();
+    if cli.show {
+        let token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|token| !token.is_empty());
+        if runtime.block_on(window::show_existing(&settings, token)) {
+            return Ok(());
+        }
+    }
 
     let options = NativeOptions {
         viewport: egui::ViewportBuilder::default()

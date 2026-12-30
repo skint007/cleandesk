@@ -33,15 +33,18 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, READ_CONTROL,
 };
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::desktop::native::{check, wide};
 use crate::{config, lock};
 
 const NAME: &str = "CleanDeskAgent";
+const VIEWER: &str = "cleandesk-viewer.exe";
 const NO_SESSION: u32 = u32::MAX;
 
 /// Copies this program to Program Files and starts it as a service. Needs an administrator.
@@ -58,13 +61,21 @@ pub fn install() -> Result<()> {
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
     .context("run this as an administrator")?;
-    remove(&manager)?;
-
     // SYSTEM will run this file, so it has to be somewhere only administrators can change.
     let program = program_path()?;
     let current = std::env::current_exe()?;
     if current != program {
         std::fs::create_dir_all(program.parent().context("no program directory")?)?;
+        // If it came together with the viewer, the tray can open that. First, because this fails while the viewer
+        // is open, and the service should still be there then.
+        let (viewer, installed) = (current.with_file_name(VIEWER), program.with_file_name(VIEWER));
+        if viewer.is_file() {
+            std::fs::copy(&viewer, &installed)
+                .with_context(|| format!("copying to {}; is the viewer still open?", installed.display()))?;
+        }
+    }
+    remove(&manager)?;
+    if current != program {
         std::fs::copy(&current, &program).with_context(|| format!("copying to {}", program.display()))?;
     }
 
@@ -428,6 +439,73 @@ impl UserToken {
     }
 }
 
+/// Starts a program that the user sees and that goes on without us. With the rights of the signed-in user, also
+/// if we have more.
+pub(crate) fn open_as_user(program: &Path, argument: &str) -> io::Result<()> {
+    let token = match UserToken::signed_in() {
+        UserToken::Token(token) => token,
+        UserToken::Nobody => return Err(io::Error::other("nobody is signed in")),
+        UserToken::NotAllowed => return Command::new(program).arg(argument).spawn().map(drop),
+    };
+    let mut command = wide(&format!("\"{}\" {argument}", program.display()));
+    let mut desktop = wide("winsta0\\default");
+    unsafe {
+        // Ours is that of SYSTEM.
+        let mut environment = null_mut();
+        check(CreateEnvironmentBlock(&mut environment, token.0.0, FALSE))?;
+        let mut startup: STARTUPINFOW = std::mem::zeroed();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.lpDesktop = desktop.as_mut_ptr();
+        let mut info: PROCESS_INFORMATION = std::mem::zeroed();
+        let started = check(CreateProcessAsUserW(
+            token.0.0,
+            null(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            FALSE,
+            // Not in our job, or it would end together with us.
+            CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB,
+            environment,
+            null(),
+            &startup,
+            &mut info,
+        ));
+        DestroyEnvironmentBlock(environment);
+        started?;
+        // The user has just clicked on us, so we may pass that on.
+        AllowSetForegroundWindow(info.dwProcessId);
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+    Ok(())
+}
+
+/// Ends every process in it when its handle is closed.
+fn create_job() -> io::Result<HANDLE> {
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        // What these processes start belongs to the job too, unless it says otherwise, as `open_as_user` does.
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let set = check(SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        ));
+        if let Err(e) = set {
+            CloseHandle(job);
+            return Err(e);
+        }
+        Ok(job)
+    }
+}
+
 /// A process that ends when this is dropped, or if the service itself dies.
 pub(crate) struct Process {
     handle: HANDLE,
@@ -486,19 +564,8 @@ impl Process {
 
     unsafe fn start_with(token: HANDLE, command: &str, pipes: Option<(HANDLE, HANDLE)>) -> io::Result<Self> {
         unsafe {
-            let job = CreateJobObjectW(null(), null());
-            if job.is_null() {
-                return Err(io::Error::last_os_error());
-            }
+            let job = create_job()?;
             let mut started = Self { handle: null_mut(), job };
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            check(SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            ))?;
 
             let mut command = wide(command);
             let mut desktop = wide("winsta0\\default");
@@ -592,5 +659,23 @@ mod tests {
     #[test]
     fn firewall_tool_is_found() {
         firewall(&["show", "rule", "name=all", "dir=in", "profile=domain"]).unwrap();
+    }
+
+    #[test]
+    #[ignore = "has to run as SYSTEM while somebody is signed in"]
+    fn the_viewer_belongs_to_the_user() {
+        // As the agent does.
+        unsafe { check(AssignProcessToJobObject(create_job().unwrap(), GetCurrentProcess())).unwrap() };
+        let shared = PathBuf::from(std::env::var_os("PUBLIC").unwrap()).join("cleandesk-test.txt");
+        let _ = std::fs::remove_file(&shared);
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let command = format!("/c (whoami & echo %APPDATA%) > \"{}\"", shared.display());
+        // Fails if it may not leave the job.
+        open_as_user(&system.join("cmd.exe"), &command).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        let said = std::fs::read_to_string(&shared).unwrap().to_lowercase();
+        std::fs::remove_file(&shared).unwrap();
+        println!("{said}");
+        assert!(!said.contains("system") && said.contains("\\users\\"), "{said}");
     }
 }

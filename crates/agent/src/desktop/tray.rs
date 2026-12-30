@@ -17,6 +17,8 @@ pub struct Status {
     pub locked: bool,
     /// Someone here chose to let people in, but the server has not confirmed it yet.
     pub releasing: bool,
+    /// The viewer is installed here too.
+    pub viewer: bool,
 }
 
 /// What the person at the computer has chosen.
@@ -25,6 +27,8 @@ pub enum Choice {
     Access(Access),
     /// End the session with this number.
     Disconnect(u64),
+    /// Show the window of the viewer.
+    OpenViewer,
 }
 
 /// The two ends that a tray icon needs.
@@ -71,6 +75,10 @@ impl Status {
         let mut menu = vec![Entry::Text(self.title())];
         if let Some((session, name)) = &self.connected {
             let (label, choice) = (format!("Disconnect {name}"), Some(Choice::Disconnect(*session)));
+            menu.push(Entry::Action { label, chosen: None, choice });
+        }
+        if self.viewer {
+            let (label, choice) = ("Open CleanDesk".into(), Some(Choice::OpenViewer));
             menu.push(Entry::Action { label, chosen: None, choice });
         }
         menu.push(Entry::Separator);
@@ -165,6 +173,10 @@ mod tests {
         status.connected = Some((7, "Anna".into()));
         assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
         assert_eq!(choices(&status)[0], ("Disconnect Anna".into(), None, Some(Choice::Disconnect(7))));
+        // Only where there is something to open.
+        assert!(choices(&status).iter().all(|(_, _, choice)| *choice != Some(Choice::OpenViewer)));
+        status.viewer = true;
+        assert_eq!(choices(&status)[1], ("Open CleanDesk".into(), None, Some(Choice::OpenViewer)));
     }
 
     #[test]

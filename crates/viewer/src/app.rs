@@ -20,7 +20,7 @@ use crate::keyboard::{Grab, Target};
 use crate::pointer::{Pointer, normalize};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
-use crate::{Settings, Wake};
+use crate::{Settings, Wake, window};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
@@ -48,6 +48,9 @@ pub struct App {
     clipboard: LocalClipboard,
     /// `None` once the window is closing.
     shortcuts: Option<Shortcuts>,
+    /// From later starts that want to see this window.
+    /// `None` once the window is closing.
+    requests: Option<window::Requests>,
 }
 
 enum Link {
@@ -112,6 +115,7 @@ impl App {
         grab.on_change(wake.clone());
         let mut app = Self {
             shortcuts: Some(Shortcuts::new(cc)),
+            requests: Some(window::listen(&settings_path, wake.clone())),
             clipboard: LocalClipboard::start(wake.clone()),
             wake,
             grab,
@@ -444,7 +448,14 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(token) = self.requests.as_ref().and_then(window::Requests::take) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let (Some(shortcuts), Some(token)) = (&mut self.shortcuts, token) {
+                shortcuts.raise(token);
+            }
+        }
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
     }
@@ -507,6 +518,8 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // It uses the window's connection to the desktop, which is about to close.
         self.shortcuts = None;
+        // From here on, a new start needs a window of its own.
+        self.requests = None;
     }
 }
 

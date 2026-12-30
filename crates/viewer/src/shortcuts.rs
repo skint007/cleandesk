@@ -1,4 +1,5 @@
-//! Asks the desktop to leave shortcuts such as Alt+Tab to our window while it has the focus.
+//! What we ask of the desktop for our window: to leave shortcuts such as Alt+Tab to it while it has the focus, and
+//! to bring it to the front.
 
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
@@ -6,12 +7,14 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 pub struct Shortcuts {
     #[cfg(target_os = "linux")]
     wayland: Option<wayland::Inhibit>,
+    #[cfg(target_os = "linux")]
+    raise: Option<wayland::Raise>,
 }
 
 impl Shortcuts {
     pub fn new(window: &(impl HasDisplayHandle + HasWindowHandle)) -> Self {
         #[cfg(target_os = "linux")]
-        return Self { wayland: wayland::Inhibit::new(window) };
+        return Self { wayland: wayland::Inhibit::new(window), raise: wayland::Raise::new(window) };
         #[cfg(not(target_os = "linux"))]
         {
             let _ = window;
@@ -25,6 +28,17 @@ impl Shortcuts {
         return self.wayland.is_some();
         #[cfg(not(target_os = "linux"))]
         false
+    }
+
+    /// Brings our window to the front. Desktops on Wayland only do that with a token, which they give to the
+    /// program that the user has just clicked on.
+    pub fn raise(&mut self, token: String) {
+        #[cfg(target_os = "linux")]
+        if let Some(raise) = &self.raise {
+            raise.raise(token);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = token;
     }
 
     /// Whether shortcuts should come to our window from now on.
@@ -49,6 +63,7 @@ mod wayland {
         zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as Manager,
         zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1 as Inhibitor,
     };
+    use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1 as Activation;
     use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
     /// We need nothing from the events, but they have to go somewhere.
@@ -68,6 +83,7 @@ mod wayland {
     delegate_noop!(Ignore: ignore WlSeat);
     delegate_noop!(Ignore: ignore Inhibitor);
     delegate_noop!(Ignore: Manager);
+    delegate_noop!(Ignore: Activation);
 
     pub struct Inhibit {
         connection: Connection,
@@ -78,22 +94,60 @@ mod wayland {
         active: Option<Inhibitor>,
     }
 
-    impl Inhibit {
-        /// Shares the window's connection. `None` on X11, and on desktops that do not offer this.
-        pub fn new(window: &(impl HasDisplayHandle + HasWindowHandle)) -> Option<Self> {
-            let RawDisplayHandle::Wayland(display) = window.display_handle().ok()?.as_raw() else {
-                return None;
-            };
-            let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
-                return None;
-            };
-            // SAFETY: both belong to the window, which outlives us.
-            let connection = Connection::from_backend(unsafe {
-                Backend::from_foreign_display(display.display.as_ptr().cast())
-            });
-            let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) };
-            let surface = WlSurface::from_id(&connection, id.ok()?).ok()?;
+    /// The window's connection to the desktop, and the window itself. `None` on X11.
+    fn share(window: &(impl HasDisplayHandle + HasWindowHandle)) -> Option<(Connection, WlSurface)> {
+        let RawDisplayHandle::Wayland(display) = window.display_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        // SAFETY: both belong to the window, which outlives us.
+        let connection = Connection::from_backend(unsafe {
+            Backend::from_foreign_display(display.display.as_ptr().cast())
+        });
+        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) };
+        let surface = WlSurface::from_id(&connection, id.ok()?).ok()?;
+        Some((connection, surface))
+    }
 
+    pub struct Raise {
+        connection: Connection,
+        activation: Activation,
+        surface: WlSurface,
+    }
+
+    impl Raise {
+        /// `None` on X11, and on desktops that do not offer this.
+        pub fn new(window: &(impl HasDisplayHandle + HasWindowHandle)) -> Option<Self> {
+            let (connection, surface) = share(window)?;
+            let (globals, queue) = registry_queue_init::<Ignore>(&connection).ok()?;
+            let activation = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
+            Some(Self { connection, activation, surface })
+        }
+
+        pub fn raise(&self, token: String) {
+            // Would end the program.
+            if token.contains('\0') {
+                return;
+            }
+            self.activation.activate(token, &self.surface);
+            if let Err(e) = self.connection.flush() {
+                warn!("could not bring the window to the front: {e}");
+            }
+        }
+    }
+
+    impl Drop for Raise {
+        fn drop(&mut self) {
+            self.activation.destroy();
+        }
+    }
+
+    impl Inhibit {
+        /// `None` on X11, and on desktops that do not offer this.
+        pub fn new(window: &(impl HasDisplayHandle + HasWindowHandle)) -> Option<Self> {
+            let (connection, surface) = share(window)?;
             let (globals, queue) = registry_queue_init::<Ignore>(&connection).ok()?;
             let manager = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
             let seat = globals.bind(&queue.handle(), 1..=1, ()).ok()?;

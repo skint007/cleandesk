@@ -24,6 +24,7 @@ mod polled_clipboard;
 mod screens;
 mod test_pattern;
 pub mod tray;
+pub(crate) mod viewer;
 #[cfg(windows)]
 mod windows_notice;
 #[cfg(windows)]
@@ -163,6 +164,11 @@ impl Backend {
             Self::Native => native::show_tray(tray),
             Self::TestPattern { tray: shown, .. } => _ = shown.send(tray),
         }
+    }
+
+    /// Whether the menu of the tray can open the viewer.
+    pub(crate) fn has_viewer(&self) -> bool {
+        matches!(self, Self::Native) && viewer::find().is_some()
     }
 
     /// Asks whoever is at the computer to let `caller` in. No answer means no.
