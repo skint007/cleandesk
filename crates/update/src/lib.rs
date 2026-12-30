@@ -31,6 +31,9 @@ pub fn current() -> Version {
     env!("CARGO_PKG_VERSION").parse().expect("Cargo checks it")
 }
 
+/// For a whole download, also over a slow connection.
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
 /// The server's file `latest`.
 #[derive(Serialize, Deserialize)]
 pub struct Signed {
@@ -116,7 +119,9 @@ impl Source {
         #[cfg(unix)]
         options.mode(0o755);
         let mut saved = options.open(to).await.with_context(|| format!("writing {}", to.display()))?;
-        let result = self.receive(file, &mut saved).await;
+        // Each part has its own time limit, but a server could send one byte at a time.
+        let result = tokio::time::timeout(TOTAL_TIMEOUT, self.receive(file, &mut saved)).await;
+        let result = result.unwrap_or_else(|_| Err(anyhow::anyhow!("the download took too long")));
         drop(saved);
         if result.is_err() {
             let _ = std::fs::remove_file(to);

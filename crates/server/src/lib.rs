@@ -17,6 +17,7 @@ use cleandesk_proto::{
     AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Secret,
     ServerToAgent, ServerToViewer, ViewerToServer, write_msg,
 };
+use cleandesk_update::TOTAL_TIMEOUT;
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -71,7 +72,9 @@ pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()
                 // Keeps its place until it is done, because nobody has to show who they are here.
                 First::Updates => {
                     let _place = place;
-                    updates::serve(&updates, halves).await
+                    tokio::time::timeout(TOTAL_TIMEOUT, updates::serve(&updates, halves))
+                        .await
+                        .context("the download took too long")?
                 }
             }
         }

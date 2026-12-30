@@ -38,6 +38,10 @@ const PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// become the new one themselves.
 pub const REPLACED: i32 = 75;
 
+/// Set once Windows knows that the service runs. Before that, it would not start it again.
+#[cfg(windows)]
+pub(crate) static SERVICE_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// This program, as it was when we started. The path would be lost once it is replaced.
 static PROGRAM: OnceLock<Program> = OnceLock::new();
 
@@ -45,6 +49,9 @@ struct Program {
     path: PathBuf,
     /// Where [`State`] is kept.
     state: PathBuf,
+    /// Whether this is the Windows service, which starts the agent.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    service: bool,
 }
 
 /// Held while [`State`] is changed.
@@ -137,7 +144,7 @@ pub fn enable() {
     #[cfg(target_os = "linux")]
     replaced::remember(&path);
     let state = config.with_file_name("agent-update.json");
-    let program = PROGRAM.get_or_init(|| Program { path, state });
+    let program = PROGRAM.get_or_init(|| Program { path, state, service });
 
     let mut state = State::load(&program.state);
     if state.trial.is_none() {
@@ -152,7 +159,10 @@ pub fn enable() {
     let mut reason = "it could not stay connected to the server";
     if failed {
         reason = "it did not keep running";
-        go_back(program, reason);
+        // The service has to go on until Windows knows that it runs.
+        if !service {
+            go_back(program, reason);
+        }
     }
     // A thread of its own, so that it works whatever happens to the rest.
     std::thread::spawn(move || {
@@ -261,10 +271,29 @@ fn restart(program: &Program) -> ! {
         let error = std::process::Command::new(&program.path).args(std::env::args_os().skip(1)).exec();
         error!("could not start the other version: {error}");
     }
-    // The service or launchd starts it again.
-    #[cfg(not(target_os = "linux"))]
+    // The service or launchd starts it again, and Windows the service.
+    #[cfg(windows)]
+    for _ in 0..300 {
+        if !program.service || SERVICE_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(target_os = "macos")]
     let _ = program;
     std::process::exit(REPLACED);
+}
+
+/// Puts a program back in its place if the agent was ended just while it was replacing itself. For the service.
+#[cfg(windows)]
+pub(crate) fn repair(program: &Path) {
+    if !program.exists() {
+        let others = [beside(program, "old"), beside(program, "new"), beside(program, "failed")];
+        if let Some(other) = others.iter().find(|other| other.exists()) {
+            let result = std::fs::rename(other, program);
+            warn!("the program was missing, using {}: {result:?}", other.display());
+        }
+    }
 }
 
 async fn check(agent: &Agent, program: &Program) -> Result<()> {
@@ -397,7 +426,8 @@ async fn update_viewer(program: &Program, source: &Source, release: &Release) ->
     let viewer = program.path.with_file_name(format!("{VIEWER}{}", std::env::consts::EXE_SUFFIX));
     clean_up(&viewer);
     let Some(file) = release.program(VIEWER).filter(|_| viewer.exists()) else { return Ok(()) };
-    if cleandesk_update::sha256(&viewer)? == file.sha256 {
+    let installed = viewer.clone();
+    if tokio::task::spawn_blocking(move || cleandesk_update::sha256(&installed)).await?? == file.sha256 {
         return Ok(());
     }
     info!("updating the viewer to version {}", release.version);
@@ -467,12 +497,9 @@ mod macos {
     }
 
     async fn requirement(app: &Path) -> Result<String> {
-        let output = Command::new("/usr/bin/codesign")
-            .args(["-d", "-r-"])
-            .arg(app)
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let output =
+            Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(app).kill_on_drop(true).output();
+        let output = tokio::time::timeout(Duration::from_secs(60), output).await??;
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         let requirement =
             text.lines().find_map(|line| line.trim_start_matches("# ").strip_prefix("designated => "));
@@ -609,7 +636,7 @@ mod tests {
         let app = if cfg!(target_os = "macos") { Path::new("/Applications/A.app") } else { program };
         assert_eq!(unit(program), app);
         assert_eq!(unit(Path::new("/x/cleandesk-agent")), Path::new("/x/cleandesk-agent"));
-        let at = |path: &str| Program { path: path.into(), state: PathBuf::new() };
+        let at = |path: &str| Program { path: path.into(), state: PathBuf::new(), service: false };
         let (app, new) = (Path::new("/A.app"), Path::new("/new"));
         assert_eq!(program_in(app, new, &at("/A.app/Contents/MacOS/x")), Path::new("/new/Contents/MacOS/x"));
         assert_eq!(program_in(Path::new("/x"), new, &at("/x")), new);

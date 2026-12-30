@@ -11,6 +11,7 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -346,6 +347,7 @@ fn supervise() -> Result<()> {
         .and_then(|service| restart_when_it_ends(&service))
         .inspect_err(|e| warn!("this service will stay the old version after an update: {e}"))
         .is_ok();
+    update::SERVICE_RUNS.store(true, Ordering::Relaxed);
     let result = keep_running(&stop, restarts, || {
         // Ending the agent can take a moment.
         report(ServiceState::StopPending, ServiceControlAccept::empty(), Duration::from_secs(10))
@@ -401,6 +403,7 @@ fn keep_running(
                 return Ok(End::Replaced);
             }
         } else if agent.is_none() && session != NO_SESSION {
+            update::repair(&program);
             match Process::start(&command, session) {
                 Ok(process) => (agent, problem) = (Some((session, process)), None),
                 Err(e) => {

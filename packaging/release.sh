@@ -20,6 +20,15 @@ if [ -n "$(git status --porcelain)" ]; then
     exit 1
 fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+# Both end up in commands that run as root on the server.
+if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "The version in Cargo.toml is not a version: '$version'" >&2
+    exit 1
+fi
+if ! [[ $folder =~ ^(/[0-9A-Za-z_-][0-9A-Za-z._-]*){2,}$ ]]; then
+    echo "This is not a good folder for updates: '$folder'" >&2
+    exit 1
+fi
 release=target/release-$version
 rm -rf "$release"
 mkdir -p "$release"
@@ -39,7 +48,8 @@ if [ -n "${mac:-}" ]; then
     git archive HEAD | ssh "$mac" 'mkdir -p cleandesk-release && cd cleandesk-release &&
         find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + && tar -x'
     ssh "$mac" 'cd cleandesk-release && zsh -lc "cargo build --release --locked --target-dir target -p cleandesk-agent"'
-    scp -q "$mac:cleandesk-release/target/release/cleandesk-agent" "$release/cleandesk-agent_macos-aarch64"
+    cpu=$(ssh "$mac" uname -m)
+    scp -q "$mac:cleandesk-release/target/release/cleandesk-agent" "$release/cleandesk-agent_macos-${cpu/arm64/aarch64}"
 fi
 
 cargo run --quiet --release --locked --target-dir target -p cleandesk-release -- sign --key "$key" "$release"
@@ -52,8 +62,11 @@ fi
 tar -C "$release" -c . | ssh "$server" "sudo sh -c '
     set -e
     umask 022
+    rm -rf \"$folder/$version.new\"
     mkdir -p \"$folder/$version.new\"
-    tar -C \"$folder/$version.new\" --no-same-owner -x
+    tar -C \"$folder/$version.new\" --no-same-owner --no-same-permissions -x
+    # The server runs as a user of its own.
+    chmod -R a+rX \"$folder/$version.new\"
     mv \"$folder/$version.new/latest\" \"$folder/latest.new\"
     rm -rf \"$folder/$version\"
     mv \"$folder/$version.new\" \"$folder/$version\"
