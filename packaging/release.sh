@@ -58,6 +58,15 @@ if [ "${1:-}" = build ]; then
     exit 0
 fi
 
+# If the messages to the server have changed, an older one would refuse the new version, and every computer would go
+# back to the version before.
+running=$(ssh "$server" cleandesk-server --version || true)
+if [ "$running" != "cleandesk-server $version" ] && [ "${1:-}" != anyway ]; then
+    echo "The server has '$running'. Install version $version there first, and restart it. If that is not needed" >&2
+    echo "for this version, run: packaging/release.sh anyway" >&2
+    exit 1
+fi
+
 # The file `latest` goes last and in one step, because from then on computers use what it says.
 tar -C "$release" -c . | ssh "$server" "sudo sh -c '
     set -e

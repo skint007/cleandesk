@@ -194,6 +194,11 @@ pub async fn try_out(program: &Path, name: &str, version: &Version) -> Result<()
 /// Puts a new file or folder in the place of another one, which is kept as `old`. That one may be a running
 /// program. Except on Windows, there is always one of the two in that place, even if the power fails.
 pub fn swap(current: &Path, new: &Path, old: &Path) -> Result<()> {
+    if !current.exists() {
+        // From an earlier try that could not even be undone.
+        return std::fs::rename(new, current)
+            .with_context(|| format!("putting {} in place", current.display()));
+    }
     remove(old).with_context(|| format!("removing {}", old.display()))?;
     #[cfg(unix)]
     if exchange(current, new, old).is_ok() {
@@ -202,7 +207,10 @@ pub fn swap(current: &Path, new: &Path, old: &Path) -> Result<()> {
     // Not every file system can do that.
     std::fs::rename(current, old).with_context(|| format!("moving {} away", current.display()))?;
     if let Err(e) = std::fs::rename(new, current) {
-        std::fs::rename(old, current).with_context(|| format!("putting {} back", current.display()))?;
+        // Unless someone else has put something there in the meantime. This would replace it.
+        if !current.exists() {
+            std::fs::rename(old, current).with_context(|| format!("putting {} back", current.display()))?;
+        }
         return Err(e).with_context(|| format!("replacing {}", current.display()));
     }
     Ok(())
@@ -256,7 +264,9 @@ pub fn clean_up(program: &Path) {
 
 /// Whether we could replace this program or app.
 pub fn may_change(program: &Path) -> bool {
-    let probe = beside(program, &format!("probe-{}", std::process::id()));
+    // Not called a program, because virus scanners look at those first.
+    let probe = program.with_file_name(format!(".cleandesk-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&probe);
     let created = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
     created && std::fs::remove_file(&probe).is_ok()
 }
@@ -333,6 +343,12 @@ mod tests {
         assert!(!new.exists());
         // Nothing to replace it with.
         assert!(swap(&current, &new, &old).is_err());
+        assert_eq!(read(&current), "2");
+        assert!(!old.exists());
+
+        // An empty place is just filled.
+        std::fs::rename(&current, &new).unwrap();
+        swap(&current, &new, &old).unwrap();
         assert_eq!(read(&current), "2");
         assert!(!old.exists());
 

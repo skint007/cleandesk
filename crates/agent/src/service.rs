@@ -14,7 +14,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::{AGENT_PORT, Secret};
@@ -357,6 +357,10 @@ fn supervise() -> Result<()> {
         // Windows starts us again, because we have not said that we stopped.
         std::process::exit(update::REPLACED);
     }
+    if let (Err(e), true) = (&result, restarts) {
+        error!("the service failed, starting again: {e:#}");
+        std::process::exit(1);
+    }
     report(ServiceState::Stopped, ServiceControlAccept::empty(), Duration::ZERO)?;
     result.map(drop)
 }
@@ -390,10 +394,14 @@ fn keep_running(
     let log = config::data_dir()?.join("agent.log");
     let command = format!("\"{}\" run --log-file \"{}\"", program.display(), log.display());
     let mut agent: Option<(u32, Process)> = None;
+    let mut started = Instant::now();
     // Why it could not be started the last time, so that the log does not repeat it every second.
     let mut problem = None;
     loop {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
+        if session == NO_SESSION || agent.is_some() && started.elapsed() > Duration::from_secs(60) {
+            update::AGENT_RUNS.store(true, Ordering::Relaxed);
+        }
         if agent.as_ref().is_some_and(|(running_in, process)| *running_in != session || process.has_exited())
         {
             let replaced = agent.as_ref().and_then(|(_, process)| process.exit_code());
@@ -405,7 +413,7 @@ fn keep_running(
         } else if agent.is_none() && session != NO_SESSION {
             update::repair(&program);
             match Process::start(&command, session) {
-                Ok(process) => (agent, problem) = (Some((session, process)), None),
+                Ok(process) => (agent, problem, started) = (Some((session, process)), None, Instant::now()),
                 Err(e) => {
                     let reason = Some(format!("{e:#}"));
                     if problem != reason {

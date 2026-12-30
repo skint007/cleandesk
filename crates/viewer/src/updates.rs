@@ -107,9 +107,10 @@ async fn check(
     let Some(release) = source.latest().await?.filter(|release| release.version > current()) else {
         return Ok(None);
     };
-    let Some(file) =
-        release.program(NAME).filter(|_| useless.as_ref() != Some(&release.version) && may_change(program))
-    else {
+    if useless.as_ref() == Some(&release.version) {
+        return Ok(None);
+    }
+    let Some(file) = release.program(NAME).filter(|_| may_change(program)) else {
         return Ok(Some(News::Available(release.version)));
     };
     // Another window can be doing the same.

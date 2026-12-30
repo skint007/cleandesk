@@ -8,6 +8,7 @@
 //! package manager has replaced it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,21 +27,36 @@ const FIRST_CHECK: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// How long a new version has to be online before the old one is given up.
 const PROBATION: Duration = Duration::from_secs(60);
-/// How long it can take until that is achieved, before the old one comes back.
+/// How long it can be offline until then, before the old one comes back.
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
-/// How much longer the Windows service waits, so that it only steps in if the agent did not.
+/// The same for the Windows service, if no agent keeps running.
 const SERVICE_PATIENCE: Duration = Duration::from_secs(6 * 60);
-/// How often a new version may start until then. On Windows this includes the service.
+/// How often [`watch`] looks.
+const TICK: Duration = Duration::from_secs(10);
+/// How often a new version may start until then.
 const MAX_STARTS: u32 = 8;
+/// What a start of the Windows service counts for. If it fails early, there is only one with each start of the
+/// computer.
+const SERVICE_START: u32 = 3;
 /// How long to stay away from a version that did not work. Maybe the reason was something else.
 const PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Tells whoever started us that the program was replaced, so that they start the new one, and on Windows also
 /// become the new one themselves.
 pub const REPLACED: i32 = 75;
 
+/// Whether a new version is online.
+static ONLINE: AtomicBool = AtomicBool::new(false);
+
+/// Set by the service all the time while there is an agent that keeps running, or nothing for it to show.
+pub(crate) static AGENT_RUNS: AtomicBool = AtomicBool::new(false);
+
+/// Why it went back.
+const CRASHED: &str = "it did not keep running";
+const OFFLINE: &str = "it could not stay connected to the server";
+
 /// Set once Windows knows that the service runs. Before that, it would not start it again.
 #[cfg(windows)]
-pub(crate) static SERVICE_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static SERVICE_RUNS: AtomicBool = AtomicBool::new(false);
 
 /// This program, as it was when we started. The path would be lost once it is replaced.
 static PROGRAM: OnceLock<Program> = OnceLock::new();
@@ -49,8 +65,8 @@ struct Program {
     path: PathBuf,
     /// Where [`State`] is kept.
     state: PathBuf,
+    config: PathBuf,
     /// Whether this is the Windows service, which starts the agent.
-    #[cfg_attr(not(windows), expect(dead_code))]
     service: bool,
 }
 
@@ -89,15 +105,19 @@ struct Failed {
 
 impl State {
     fn load(path: &Path) -> Self {
-        std::fs::read(path).ok().and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default()
+        Self::read(path).unwrap_or_default()
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
     }
 
     fn save(&self, path: &Path) -> Result<()> {
         write_private(path, &serde_json::to_vec_pretty(self)?)
     }
 
-    /// Notes a start of this version. Returns whether it has failed too often.
-    fn start(&mut self, version: &Version, now: u64) -> bool {
+    /// Notes a start of this version, which counts for `count`. Returns whether it has failed too often.
+    fn start(&mut self, version: &Version, count: u32, now: u64) -> bool {
         // Another one than the one on trial: either that has gone back to us, or someone has replaced it by hand.
         // If it never started, we were interrupted just before replacing the program.
         if let Some(trial) = self.trial.take_if(|trial| trial.version != *version)
@@ -107,16 +127,19 @@ impl State {
             self.failed = Some(Failed { version: trial.version, when: now, reason });
         }
         let Some(trial) = &mut self.trial else { return false };
-        trial.starts += 1;
+        trial.starts += count;
         trial.starts > MAX_STARTS
     }
 
-    fn may_try(&self, version: &Version, now: u64) -> bool {
+    /// `refused` says that the server is there, but does not let us in.
+    fn may_try(&self, version: &Version, refused: bool, now: u64) -> bool {
         // Still there only if the state could not be saved since. Without this, it would be tried again and again.
         let gave_up = self.trial.as_ref().is_some_and(|trial| trial.version == *version && trial.starts > 0);
         let paused = self.failed.as_ref().is_some_and(|failed| {
+            // The server may have changed since, so that now we are the ones who are too old for it.
+            let other_way_round = refused && failed.reason == OFFLINE;
             // Not if the clock was wrong then.
-            failed.version == *version && now.abs_diff(failed.when) <= PAUSE.as_secs()
+            failed.version == *version && now.abs_diff(failed.when) <= PAUSE.as_secs() && !other_way_round
         });
         !gave_up && !paused
     }
@@ -144,36 +167,62 @@ pub fn enable() {
     #[cfg(target_os = "linux")]
     replaced::remember(&path);
     let state = config.with_file_name("agent-update.json");
-    let program = PROGRAM.get_or_init(|| Program { path, state, service });
+    let program = PROGRAM.get_or_init(|| Program { path, state, config, service });
 
     let mut state = State::load(&program.state);
     if state.trial.is_none() {
         return;
     }
-    let failed = state.start(&current(), now());
+    let failed = state.start(&current(), if service { SERVICE_START } else { 1 }, now());
     // If this does not work, there is still the time limit.
     let _ = state.save(&program.state);
     if state.trial.is_none() {
         return;
     }
-    let mut reason = "it could not stay connected to the server";
-    if failed {
-        reason = "it did not keep running";
-        // The service has to go on until Windows knows that it runs.
-        if !service {
-            go_back(program, reason);
-        }
+    // The service has to go on until Windows knows that it runs.
+    if failed && !service {
+        go_back(program, CRASHED);
     }
     // A thread of its own, so that it works whatever happens to the rest.
-    std::thread::spawn(move || {
-        if !failed {
-            std::thread::sleep(if service { SERVICE_PATIENCE } else { PATIENCE });
-        }
-        // Until it works, or the version has proved itself after all.
-        while go_back(program, reason) {
+    std::thread::spawn(move || watch(program, failed));
+}
+
+/// Goes back once it is clear that this version does not work. Ends when it has proved itself.
+fn watch(program: &Program, mut failed: bool) {
+    let mut reason = CRASHED;
+    // Counted in steps, so that time while the computer sleeps does not count.
+    let mut waited = Duration::ZERO;
+    loop {
+        if failed {
+            if !go_back(program, reason) {
+                return;
+            }
+            // Something is in the way.
             std::thread::sleep(Duration::from_secs(30));
+            continue;
         }
-    });
+        std::thread::sleep(TICK);
+        // Only if it really says so, because nobody else would go back.
+        if State::read(&program.state).is_ok_and(|state| state.trial.is_none()) {
+            return;
+        }
+        waited += TICK;
+        if program.service {
+            // An agent that runs watches itself. Two that decide would only get in each other's way.
+            if AGENT_RUNS.swap(false, Ordering::Relaxed) {
+                waited = Duration::ZERO;
+            }
+            failed = waited >= SERVICE_PATIENCE;
+            reason = "its service could not keep the agent running";
+        } else {
+            if ONLINE.load(Ordering::Relaxed) {
+                // It has not failed while it is about to prove itself.
+                waited -= TICK;
+            }
+            failed = waited >= PATIENCE && server_answers(program) && !ONLINE.load(Ordering::Relaxed);
+            reason = OFFLINE;
+        }
+    }
 }
 
 fn config_among(args: &[String]) -> Option<PathBuf> {
@@ -202,29 +251,41 @@ pub(crate) async fn stay_current(agent: Arc<Agent>) {
     // What was already said about a version, so that the log does not repeat it.
     let mut problem = None;
     loop {
-        if let Err(e) = check(&agent, program).await {
-            let said = Some(format!("{e:#}"));
-            if problem != said {
-                warn!("no update: {e:#}");
-                problem = said;
-            }
+        let said = check(&agent, program).await.err().map(|e| format!("{e:#}"));
+        if let Some(text) = &said
+            && problem != said
+        {
+            warn!("no update: {text}");
         }
+        problem = said;
         tokio::time::sleep(INTERVAL).await;
     }
 }
 
-/// Gives up the old version once this one works. If that takes too long, [`enable`] goes back to it.
+/// Whether the server can be reached. If not, being offline says nothing about this version.
+fn server_answers(program: &Program) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    // If it cannot even read this, it is not the network.
+    let Ok(config) = Config::load(&program.config) else { return true };
+    let Ok(addresses) = config.server.to_socket_addrs() else { return false };
+    addresses.into_iter().any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(8)).is_ok())
+}
+
+/// Gives up the old version once this one works. If that takes too long, [`watch`] goes back to it.
 async fn prove_itself(agent: &Agent, program: &Program) {
     info!("this is a new version, {}", current());
     let mut status = agent.door.status();
     loop {
         let _ = status.wait_for(|status| status.online).await;
+        ONLINE.store(true, Ordering::Relaxed);
         // Somebody who got in is proof enough.
         let change = status.wait_for(|status| !status.online || status.connected.is_some());
         let lost = matches!(tokio::time::timeout(PROBATION, change).await, Ok(Ok(status)) if !status.online);
         if !lost {
             break;
         }
+        ONLINE.store(false, Ordering::Relaxed);
     }
     while let Err(e) = keep(program) {
         warn!("could not note that this version works: {e:#}");
@@ -239,7 +300,7 @@ fn keep(program: &Program) -> Result<()> {
     state.save(&program.state)?;
     if let Err(e) = remove(&trial.old) {
         // On Windows, if the service did not start again.
-        warn!("could not remove the version before, which will hold up the next update: {e}");
+        warn!("could not remove the version before: {e}");
     }
     Ok(())
 }
@@ -274,7 +335,7 @@ fn restart(program: &Program) -> ! {
     // The service or launchd starts it again, and Windows the service.
     #[cfg(windows)]
     for _ in 0..300 {
-        if !program.service || SERVICE_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
+        if !program.service || SERVICE_RUNS.load(Ordering::Relaxed) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -287,6 +348,8 @@ fn restart(program: &Program) -> ! {
 /// Puts a program back in its place if the agent was ended just while it was replacing itself. For the service.
 #[cfg(windows)]
 pub(crate) fn repair(program: &Path) {
+    // It is also missing for a moment while we go back ourselves.
+    let _changing = lock(&CHANGING);
     if !program.exists() {
         let others = [beside(program, "old"), beside(program, "new"), beside(program, "failed")];
         if let Some(other) = others.iter().find(|other| other.exists()) {
@@ -300,7 +363,8 @@ async fn check(agent: &Agent, program: &Program) -> Result<()> {
     let source = Source::new(agent.door.config().server);
     let Some(release) = source.latest().await? else { return Ok(()) };
     if release.version > current() {
-        if State::load(&program.state).may_try(&release.version, now())
+        let refused = !agent.door.status().borrow().online;
+        if State::load(&program.state).may_try(&release.version, refused, now())
             && let Some(file) = release.program(NAME)
             && install(agent, program, &source, &release, file).await?
         {
@@ -361,7 +425,11 @@ fn take_over(agent: &Agent, program: &Program, unit: &Path, new: &Path, version:
     }
     let _changing = lock(&CHANGING);
     info!("updating to version {version}");
-    let old = beside(unit, "old");
+    let mut old = beside(unit, "old");
+    if remove(&old).is_err() {
+        // Still in use, if the service could not start again the last time.
+        old = beside(unit, &format!("old-{}", now()));
+    }
     let mut state = State::load(&program.state);
     state.trial = Some(Trial { version: version.clone(), old: old.clone(), starts: 0, reason: None });
     // First, because without it nothing would go back.
@@ -425,6 +493,11 @@ async fn update_viewer(program: &Program, source: &Source, release: &Release) ->
     const VIEWER: &str = "cleandesk-viewer";
     let viewer = program.path.with_file_name(format!("{VIEWER}{}", std::env::consts::EXE_SUFFIX));
     clean_up(&viewer);
+    // One that does not run here. It would be the same the next time.
+    static USELESS: Mutex<Option<Version>> = Mutex::new(None);
+    if lock(&USELESS).as_ref() == Some(&release.version) {
+        return Ok(());
+    }
     let Some(file) = release.program(VIEWER).filter(|_| viewer.exists()) else { return Ok(()) };
     let installed = viewer.clone();
     if tokio::task::spawn_blocking(move || cleandesk_update::sha256(&installed)).await?? == file.sha256 {
@@ -433,6 +506,11 @@ async fn update_viewer(program: &Program, source: &Source, release: &Release) ->
     info!("updating the viewer to version {}", release.version);
     let new = staged(&viewer);
     source.download(file, &new).await?;
+    if let Err(e) = try_out(&new, VIEWER, &release.version).await {
+        *lock(&USELESS) = Some(release.version.clone());
+        let _ = remove(&new);
+        return Err(e);
+    }
     retire(&viewer, &new).inspect_err(|_| _ = remove(&new))
 }
 
@@ -452,6 +530,14 @@ mod macos {
         file: &File,
         version: &Version,
     ) -> Result<()> {
+        // What signing needs comes first, so that nothing is downloaded in vain.
+        let data = crate::data_dir()?;
+        let keychain = data.join("signing.keychain-db");
+        let password = std::fs::read_to_string(data.join("signing.password"))
+            .context("this Mac's own certificate is missing; run packaging/macos/install.sh again")?;
+        // Its permissions belong to whatever meets this, so without it they would be lost.
+        let requirement = requirement(app).await?;
+
         run("/bin/cp", &["-R".as_ref(), app.as_ref(), new.as_ref()]).await?;
         let program = new.join("Contents/MacOS").join(NAME);
         source.download(file, &program).await?;
@@ -461,10 +547,6 @@ mod macos {
             // Not everything has to be in there.
             let _ = run("/usr/libexec/PlistBuddy", &["-c".as_ref(), set.as_ref(), plist.as_ref()]).await;
         }
-        let data = crate::data_dir()?;
-        let keychain = data.join("signing.keychain-db");
-        let password = std::fs::read_to_string(data.join("signing.password"))
-            .context("this Mac's own certificate is missing; run packaging/macos/install.sh again")?;
         run(
             "/usr/bin/security",
             &["unlock-keychain".as_ref(), "-p".as_ref(), password.trim().as_ref(), keychain.as_ref()],
@@ -484,8 +566,6 @@ mod macos {
             ],
         )
         .await?;
-        // Its permissions belong to whatever meets this, so without it they would be lost.
-        let requirement = requirement(app).await?;
         run(
             "/usr/bin/codesign",
             &["--verify".as_ref(), "--strict".as_ref(), format!("-R={requirement}").as_ref(), new.as_ref()],
@@ -581,32 +661,37 @@ mod tests {
     fn a_new_version_may_not_start_too_often() {
         let version = Version::new(1, 0, 0);
         let mut state = trial(version.clone());
-        assert!(state.may_try(&version, 0));
+        assert!(state.may_try(&version, false, 0));
         for _ in 0..MAX_STARTS {
-            assert!(!state.start(&version, 0));
+            assert!(!state.start(&version, 1, 0));
         }
-        assert!(state.start(&version, 0));
+        assert!(state.start(&version, 1, 0));
         // Also if nothing can be saved any more.
-        assert!(!state.may_try(&version, 0));
+        assert!(!state.may_try(&version, false, 0));
     }
 
     #[test]
     fn a_version_that_was_replaced_gets_a_break() {
         let (new, old) = (Version::new(1, 0, 1), Version::new(1, 0, 0));
         let mut state = trial(new.clone());
-        state.start(&new, 1_000_000);
+        state.start(&new, 1, 1_000_000);
         // The version before is back.
-        assert!(!state.start(&old, 1_000_000));
+        assert!(!state.start(&old, 1, 1_000_000));
         assert!(state.trial.is_none());
-        assert!(!state.may_try(&new, 1_000_600));
-        assert!(state.may_try(&new, 1_000_000 + PAUSE.as_secs() + 1));
-        assert!(state.may_try(&Version::new(1, 0, 2), 1_000_600));
+        assert!(!state.may_try(&new, false, 1_000_600));
+        assert!(state.may_try(&new, false, 1_000_000 + PAUSE.as_secs() + 1));
+        assert!(state.may_try(&Version::new(1, 0, 2), false, 1_000_600));
+
+        // The server was updated after it, and does not let the version before in any more.
+        state.failed.as_mut().unwrap().reason = OFFLINE.into();
+        assert!(!state.may_try(&new, false, 1_000_600));
+        assert!(state.may_try(&new, true, 1_000_600));
 
         // Interrupted before the new version was in place.
         let mut state = trial(new.clone());
-        assert!(!state.start(&old, 1_000_000));
+        assert!(!state.start(&old, 1, 1_000_000));
         assert_eq!(state, State::default());
-        assert!(state.may_try(&new, 1_000_000));
+        assert!(state.may_try(&new, false, 1_000_000));
     }
 
     #[test]
@@ -636,7 +721,12 @@ mod tests {
         let app = if cfg!(target_os = "macos") { Path::new("/Applications/A.app") } else { program };
         assert_eq!(unit(program), app);
         assert_eq!(unit(Path::new("/x/cleandesk-agent")), Path::new("/x/cleandesk-agent"));
-        let at = |path: &str| Program { path: path.into(), state: PathBuf::new(), service: false };
+        let at = |path: &str| Program {
+            path: path.into(),
+            state: PathBuf::new(),
+            config: PathBuf::new(),
+            service: false,
+        };
         let (app, new) = (Path::new("/A.app"), Path::new("/new"));
         assert_eq!(program_in(app, new, &at("/A.app/Contents/MacOS/x")), Path::new("/new/Contents/MacOS/x"));
         assert_eq!(program_in(Path::new("/x"), new, &at("/x")), new);
