@@ -95,6 +95,14 @@ pub struct ServerSettings {
     pub members_share: bool,
 }
 
+/// One of the [`ServerSettings`], so that two admins do not undo each other's changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerSetting {
+    OfferUpdates(bool),
+    CodeMinutes(u32),
+    MembersShare(bool),
+}
+
 impl ServerSettings {
     pub const CODE_MINUTES: std::ops::RangeInclusive<u32> = 5..=7 * 24 * 60;
 }
@@ -243,7 +251,7 @@ pub enum ViewerToServer {
     RemovePerson {
         person: PersonId,
     },
-    ChangeSettings(ServerSettings),
+    ChangeSetting(ServerSetting),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -11,7 +11,7 @@ use eframe::egui::{
 const MEDIUM: &str = "medium";
 
 pub(crate) struct Palette {
-    background: Color32,
+    pub background: Color32,
     /// Something that lies on the background.
     pub panel: Color32,
     /// Something that is sunk into it, such as a text field.
@@ -106,7 +106,8 @@ impl Palette {
             (&mut widgets.active, self.button_hover),
             (&mut widgets.open, self.button_hover),
         ] {
-            (widget.bg_fill, widget.weak_bg_fill) = (fill, fill);
+            // The first is for the box of a checkbox, which would be hard to see otherwise.
+            (widget.bg_fill, widget.weak_bg_fill) = (self.off, fill);
             widget.bg_stroke = Stroke::NONE;
             widget.fg_stroke = Stroke::new(1.0, self.text);
             widget.corner_radius = CornerRadius::same(6);

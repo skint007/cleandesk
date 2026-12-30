@@ -184,6 +184,8 @@ impl App {
                 Event::Disconnected(reason) => {
                     self.link = Link::Down(reason);
                     self.requested = None;
+                    // What they ask for would get lost.
+                    self.dialog = None;
                 }
                 Event::Refused(reason) => {
                     self.directory = None;
@@ -233,7 +235,8 @@ impl App {
         let Some(mut dialog) = self.dialog.take() else { return };
         let mut request = None;
         let mut done = false;
-        let modal = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(16.0).corner_radius(10.0);
+        let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).show(ctx, |ui| {
             ui.set_width(320.0);
             match &mut dialog {
                 Dialog::Rename(device, name) => {

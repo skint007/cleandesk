@@ -1,6 +1,8 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
-use cleandesk_proto::{Device, Person, PersonId, Purpose, Secret, ServerInfo, ViewerToServer};
+use cleandesk_proto::{
+    Device, Person, PersonId, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings, ViewerToServer,
+};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, vec2};
 use tokio::sync::oneshot;
 
@@ -173,8 +175,7 @@ impl App {
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(page.title()).auto_shrink(false).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(22, 18)).show(ui, |ui| {
-                    ui.set_max_width(WIDTH);
-                    ui.set_width(ui.available_width());
+                    ui.set_width(ui.available_width().min(WIDTH));
                     self.show_page(ui, page);
                 });
             });
@@ -183,7 +184,8 @@ impl App {
 
     /// The list on the left.
     fn show_pages(&mut self, ui: &mut Ui, current: Page) {
-        let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 12));
+        let frame =
+            egui::Frame::new().fill(Palette::of(ui).background).inner_margin(egui::Margin::symmetric(10, 12));
         egui::Panel::left("pages").resizable(false).exact_size(214.0).frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if navigation(ui, icons::BACK, "Computers", false).clicked() {
@@ -522,8 +524,14 @@ impl App {
                 }
             });
         }
-        if !last_admin && danger(ui, &format!("Remove {}", person.name)).clicked() {
-            self.dialog = Some(Dialog::RemovePerson(person.clone()));
+        if !last_admin {
+            ui.horizontal(|ui| {
+                // Lines up with the rest.
+                ui.spacing_mut().button_padding.x = 0.0;
+                if danger(ui, &format!("Remove {}", person.name)).clicked() {
+                    self.dialog = Some(Dialog::RemovePerson(person.clone()));
+                }
+            });
         }
     }
 
@@ -560,7 +568,7 @@ impl App {
         });
         let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
         let unattended = if self.pages.unattended { " --unattended" } else { "" };
-        let options = format!("--server {server} --code {}{unattended}", code.expose());
+        let options = format!("--server {} --code {}{unattended}", quoted(server), code.expose());
         let commands: &[String] = &match self.pages.system {
             System::Linux => vec![format!("cleandesk-agent setup {options}")],
             System::Windows => {
@@ -624,12 +632,8 @@ impl App {
         let explanation =
             "If this is off, only admins choose who can connect to what. What is shared already stays.";
         setting(ui, title, explanation, 38.0, |ui| switch(ui, &mut new.members_share, title));
-        if new != settings {
-            // Not after the server's answer, or a second click in the meantime would undo the first one.
-            if let Some(server) = &mut self.server {
-                server.settings = new.clone();
-            }
-            self.send(ViewerToServer::ChangeSettings(new));
+        for setting in changes(&settings, &new) {
+            self.send(ViewerToServer::ChangeSetting(setting));
         }
 
         settings_start(ui, "Versions");
@@ -648,6 +652,28 @@ impl App {
 
 fn version() -> String {
     format!("CleanDesk {}", updates::version())
+}
+
+/// Only what the user has changed, because another admin can be changing the rest.
+fn changes(old: &ServerSettings, new: &ServerSettings) -> Vec<ServerSetting> {
+    let ServerSettings { offer_updates, code_minutes, members_share } = *new;
+    let mut changes = Vec::new();
+    if offer_updates != old.offer_updates {
+        changes.push(ServerSetting::OfferUpdates(offer_updates));
+    }
+    if code_minutes != old.code_minutes {
+        changes.push(ServerSetting::CodeMinutes(code_minutes));
+    }
+    if members_share != old.members_share {
+        changes.push(ServerSetting::MembersShare(members_share));
+    }
+    changes
+}
+
+/// For a command. Some shells look for files if there are brackets, as in IPv6 addresses.
+fn quoted(server: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".:-_".contains(c);
+    if server.chars().all(plain) { server.to_owned() } else { format!("\"{server}\"") }
 }
 
 fn is_older(version: &str, latest: Option<&str>) -> bool {
@@ -676,6 +702,20 @@ mod tests {
         assert_eq!(duration(15 * 60), "15 minutes");
         assert_eq!(duration(3600), "1 hour");
         assert_eq!(duration(7 * 86400), "7 days");
+    }
+
+    #[test]
+    fn only_changed_settings_are_sent() {
+        let old = ServerSettings::default();
+        assert_eq!(changes(&old, &old), []);
+        let new = ServerSettings { code_minutes: 15, ..old.clone() };
+        assert_eq!(changes(&old, &new), [ServerSetting::CodeMinutes(15)]);
+    }
+
+    #[test]
+    fn addresses_survive_a_shell() {
+        assert_eq!(quoted("home-server:7420"), "home-server:7420");
+        assert_eq!(quoted("[fd7a:115c:a1e0::1]:7420"), "\"[fd7a:115c:a1e0::1]:7420\"");
     }
 
     #[test]

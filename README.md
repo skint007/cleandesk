@@ -141,7 +141,7 @@ lower one by themselves.
   see your name if you have entered one in the viewer's settings, and which viewer you are connecting from.
 - **Unattended**: connections start right away. A notification stays up while someone is connected.
 
-Admin viewers can switch between the two in the directory, and rename or remove computers. The person at the
+Admin viewers can switch between the two in a computer's menu, and rename or remove it there. The person at the
 computer can choose as well, from the CleanDesk icon in the tray (in the menu bar on a Mac). They have the last
 word: once they have chosen "Ask me first", only they can change it back. The computer remembers that itself
 and asks no matter what the server says.
@@ -154,7 +154,7 @@ Windows hides new icons behind the arrow next to the clock. Drag it from there t
 visible. On Linux the icon needs a desktop that shows StatusNotifierItem icons, such as KDE.
 
 Viewers who are not admins see only their own computers and those that are shared with them, and can connect only to
-those. An admin chooses who owns a computer, under Edit in the directory. Owners can share theirs with others, unless
+those. An admin chooses who owns a computer, in its menu in the list. Owners can share theirs with others, unless
 an admin turns that off.
 
 Admins manage all of this in the viewer's settings, or on the server:
@@ -168,6 +168,11 @@ Admins manage all of this in the viewer's settings, or on the server:
 `cleandesk-server remove-viewer NAME` revokes access to the directory and to new connections. Neither that nor
 `unshare` cuts off a session that is already open. If the viewer was just about to connect, it can still do so
 for up to 30 seconds. To be sure, end the session from the CleanDesk icon at that computer afterwards.
+
+## The list of computers
+
+Just start typing to find a computer, and press Enter to connect to the first one that is online. The computer that
+you are using is marked as "This PC".
 
 ## Settings
 

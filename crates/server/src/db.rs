@@ -4,7 +4,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::{Access, Device, DeviceId, Person, PersonId, Purpose, Secret, ServerSettings};
+use cleandesk_proto::{
+    Access, Device, DeviceId, Person, PersonId, Purpose, Secret, ServerSetting, ServerSettings,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
@@ -35,8 +37,10 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
+    fn init(mut conn: Connection) -> Result<Self> {
+        // The command line and the server can both be the first to open it after an update.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS devices (
                  id TEXT PRIMARY KEY,
                  key_hash TEXT NOT NULL,
@@ -76,19 +80,18 @@ impl Db {
             ("viewers", "id", "TEXT"),
         ] {
             let known = "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2";
-            if !conn.prepare(known)?.exists([table, column])? {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), [])?;
+            if !tx.prepare(known)?.exists([table, column])? {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), [])?;
             }
         }
-        let without_id: Vec<String> = conn
+        let without_id: Vec<String> = tx
             .prepare("SELECT name FROM viewers WHERE id IS NULL")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         for name in without_id {
-            // The command line can be doing the same right now.
-            let change = "UPDATE viewers SET id = ?2 WHERE name = ?1 AND id IS NULL";
-            conn.execute(change, params![name, new_id()])?;
+            tx.execute("UPDATE viewers SET id = ?2 WHERE name = ?1", params![name, new_id()])?;
         }
+        tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -113,13 +116,14 @@ impl Db {
         Ok(settings)
     }
 
-    pub fn change_settings(&self, settings: &ServerSettings) -> Result<()> {
-        let ServerSettings { offer_updates, code_minutes, members_share } = *settings;
-        self.conn().execute(
-            "INSERT OR REPLACE INTO settings (name, value)
-             VALUES ('offer_updates', ?1), ('code_minutes', ?2), ('members_share', ?3)",
-            params![offer_updates, code_minutes, members_share],
-        )?;
+    pub fn change_setting(&self, setting: ServerSetting) -> Result<()> {
+        let (name, value) = match setting {
+            ServerSetting::OfferUpdates(on) => ("offer_updates", i64::from(on)),
+            ServerSetting::CodeMinutes(minutes) => ("code_minutes", minutes.into()),
+            ServerSetting::MembersShare(on) => ("members_share", on.into()),
+        };
+        self.conn()
+            .execute("INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)", params![name, value])?;
         Ok(())
     }
 
@@ -381,8 +385,13 @@ impl Db {
     }
 
     pub fn add_viewer(&self, name: &str, admin: bool) -> Result<Secret> {
-        insert_viewer(&self.conn(), name, admin)?
-            .with_context(|| format!("there is already a viewer called {name}"))
+        let mut conn = self.conn();
+        // Nobody else can take the name until this is done.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let token = insert_viewer(&tx, name, admin)?
+            .with_context(|| format!("there is already a viewer called {name}"))?;
+        tx.commit()?;
+        Ok(token)
     }
 
     /// Uses up `code` and adds someone who is not an admin.
@@ -723,7 +732,7 @@ mod tests {
         assert!(shown(&ben).is_empty());
         assert!(db.devices_for(&ben).unwrap().iter().all(|device| device.owner.is_none()));
 
-        db.change_settings(&ServerSettings { members_share: false, ..db.settings().unwrap() }).unwrap();
+        db.change_setting(ServerSetting::MembersShare(false)).unwrap();
         assert!(!db.may_share(&anna, &pc).unwrap() && shown(&anna).is_empty());
         // What is shared already stays, and so does their own computer.
         assert!(db.may_connect(&ben, &pc).unwrap() && db.may_connect(&anna, &pc).unwrap());
@@ -745,9 +754,38 @@ mod tests {
     fn settings_are_kept() {
         let db = Db::in_memory().unwrap();
         assert_eq!(db.settings().unwrap(), ServerSettings::default());
-        let settings = ServerSettings { offer_updates: false, code_minutes: 1440, members_share: false };
-        db.change_settings(&settings).unwrap();
+        db.change_setting(ServerSetting::OfferUpdates(false)).unwrap();
+        db.change_setting(ServerSetting::CodeMinutes(1440)).unwrap();
+        let settings = ServerSettings { offer_updates: false, code_minutes: 1440, members_share: true };
         assert_eq!(db.settings().unwrap(), settings);
         assert_eq!(db.create_code(Purpose::Person).unwrap().1, 1440);
+    }
+
+    #[test]
+    fn several_can_open_a_database_from_before_together() {
+        for _ in 0..20 {
+            let dir = std::env::temp_dir().join(Secret::generate().expose());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("server.db");
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE viewers (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, admin INTEGER NOT NULL);
+                 INSERT INTO viewers VALUES ('me', 'h', 1);",
+            )
+            .unwrap();
+            drop(old);
+            let together = std::sync::Barrier::new(4);
+            let ids: HashSet<PersonId> = std::thread::scope(|scope| {
+                let open = || {
+                    together.wait();
+                    Db::open(&path).unwrap().viewers().unwrap().remove(0).id
+                };
+                let threads: Vec<_> = (0..4).map(|_| scope.spawn(open)).collect();
+                threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(ids.len(), 1);
+        }
     }
 }

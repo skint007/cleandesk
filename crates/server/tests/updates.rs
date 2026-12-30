@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use cleandesk_proto::ServerSettings;
+use cleandesk_proto::{ServerSetting, UpdateRequest, net, read_msg, write_msg};
 use cleandesk_server::Db;
 use cleandesk_update::{File, Release, Signed, Source, Version, platform, sha256};
 use minisign::{KeyAlgorithm, KeyPair};
@@ -122,7 +122,7 @@ async fn an_admin_can_stop_updates() {
     // Opened a second time, as the server has it open already.
     let db = Db::open(&world.folder.path().join("server.db")).unwrap();
     let offer = |offer_updates| {
-        db.change_settings(&ServerSettings { offer_updates, ..ServerSettings::default() }).unwrap();
+        db.change_setting(ServerSetting::OfferUpdates(offer_updates)).unwrap();
     };
     offer(false);
     assert_eq!(world.source.latest().await.unwrap(), None);
@@ -131,4 +131,17 @@ async fn an_admin_can_stop_updates() {
     assert!(is_empty(to.path()));
     offer(true);
     assert_eq!(world.source.latest().await.unwrap(), Some(release));
+}
+
+#[tokio::test]
+async fn updates_stop_for_those_who_are_connected_already() {
+    let world = world().await;
+    world.publish("9.8.7", b"a bad one");
+    let (mut reader, mut writer) = net::open_updates(&world.source.server).await.unwrap();
+    // Time for the server to notice the connection.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let db = Db::open(&world.folder.path().join("server.db")).unwrap();
+    db.change_setting(ServerSetting::OfferUpdates(false)).unwrap();
+    write_msg(&mut writer, &UpdateRequest::File("agent_test".into())).await.unwrap();
+    assert_eq!(read_msg::<Option<u64>>(&mut reader, 1024).await.unwrap(), None);
 }

@@ -4,7 +4,7 @@ use cleandesk_proto::{Access, Device, DeviceId, ViewerToServer};
 use eframe::egui::{self, Align, Layout, Popup, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::settings_page::Page;
-use super::{App, Dialog, Link, access_label, last_seen, now};
+use super::{App, Dialog, Link, access_label, last_seen, now, sentence};
 use crate::icons::{self, Icon};
 use crate::theme::{Palette, medium};
 use crate::widgets::{self, dot, icon_button, part, primary};
@@ -56,9 +56,10 @@ impl App {
                     enter = self.show_head(ui);
                     self.show_notice(ui);
                     if let Link::Down(reason) = &self.link {
-                        let text = format!("Lost the connection to the server. Trying again. {reason}");
+                        let text = "Lost the connection to the server. Trying again.";
+                        let text = format!("{text} {}", sentence(reason));
                         widgets::note(ui, true, |ui| {
-                            ui.spinner();
+                            ui.add(egui::Spinner::new().size(14.0));
                             ui.add(egui::Label::new(text).wrap());
                         });
                     }
@@ -69,7 +70,9 @@ impl App {
     }
 
     fn show_footer(&self, ui: &mut Ui) {
-        let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(SIDE as i8, 6));
+        let frame = egui::Frame::new()
+            .fill(Palette::of(ui).background)
+            .inner_margin(egui::Margin::symmetric(SIDE as i8, 6));
         egui::Panel::bottom("footer").resizable(false).frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 20.0;

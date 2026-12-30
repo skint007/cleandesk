@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use cleandesk_proto::net::{self, First, Halves, Limit, Place, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Person, Secret,
-    ServerInfo, ServerSettings, ServerToAgent, ServerToViewer, ViewerToServer, You, write_msg,
+    ServerInfo, ServerSetting, ServerSettings, ServerToAgent, ServerToViewer, ViewerToServer, You, write_msg,
 };
 use cleandesk_update::TOTAL_TIMEOUT;
 use tokio::net::TcpListener;
@@ -44,6 +44,8 @@ struct Server {
     next_id: AtomicU64,
     /// Ticks whenever the directory changes.
     changed: watch::Sender<()>,
+    /// Held while someone's rights are looked up and used.
+    order: Mutex<()>,
     /// Of each viewer, by name.
     connections: Limit<String>,
     guesses: Guesses,
@@ -78,6 +80,7 @@ pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()
         offers: Mutex::default(),
         next_id: AtomicU64::new(1),
         changed: watch::Sender::new(()),
+        order: Mutex::default(),
         connections: Limit::new(MAX_CONNECTIONS),
         guesses: Guesses::default(),
         updates,
@@ -92,8 +95,8 @@ pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()
                 // Keeps its place until it is done, because nobody has to show who they are here.
                 First::Updates => {
                     let _place = place;
-                    let folder = server.db.settings()?.offer_updates.then_some(&*server.updates);
-                    tokio::time::timeout(TOTAL_TIMEOUT, updates::serve(folder, halves))
+                    let offered = || Ok(server.db.settings()?.offer_updates);
+                    tokio::time::timeout(TOTAL_TIMEOUT, updates::serve(&server.updates, offered, halves))
                         .await
                         .context("the download took too long")?
                 }
@@ -251,9 +254,9 @@ impl Server {
         let read_loop = async {
             loop {
                 let msg = read_live::<ViewerToServer>(&mut reader, CONTROL_LIMIT).await?;
-                // Checked every time, so removing a viewer takes effect while it is connected.
-                let viewer = self.db.viewer(&token)?.context("viewer was removed")?;
-                self.viewer_message(msg, viewer, &token, &tx).await?;
+                // Looks them up every time, so removing a viewer takes effect while it is connected.
+                self.viewer(&token)?;
+                self.viewer_message(msg, &token, &tx).await?;
             }
         };
         let push_news = async {
@@ -261,8 +264,7 @@ impl Server {
             let mut sent: Option<View> = None;
             loop {
                 changed.borrow_and_update();
-                let viewer = self.db.viewer(&token)?.context("viewer was removed")?;
-                let view = self.view(&viewer).await?;
+                let view = self.view(&token).await?;
                 for news in view.news_since(sent.as_ref()) {
                     tx.send(news).await?;
                 }
@@ -280,52 +282,60 @@ impl Server {
     async fn viewer_message(
         &self,
         msg: ViewerToServer,
-        viewer: Viewer,
         token: &Secret,
         tx: &mpsc::Sender<ServerToViewer>,
     ) -> Result<()> {
-        let change = match msg {
+        let reply = match msg {
             ViewerToServer::Ping => return Ok(()),
-            ViewerToServer::Connect { device } => {
-                // One at a time, so that a viewer cannot pile up requests.
-                let reply = match self.introduce(&device, viewer, token).await {
-                    Ok((address, ticket)) => ServerToViewer::ConnectReady { device, address, ticket },
-                    Err(e) => ServerToViewer::ConnectFailed { device, reason: e.to_string() },
-                };
-                tx.send(reply).await?;
-                return Ok(());
-            }
-            ViewerToServer::Share { device, person, shared } if self.db.may_share(&viewer, &device)? => {
-                info!(viewer = viewer.name, device, person, shared, "sharing");
-                self.db.set_shared(&person, &device, shared)?;
-                self.changed.send_replace(());
-                return Ok(());
-            }
-            change if !viewer.admin => {
-                info!(viewer = viewer.name, ?change, "refused: not an admin");
-                tx.send(ServerToViewer::Rejected("only an admin can do this".into())).await?;
-                return Ok(());
-            }
-            change => change,
+            // One at a time, so that a viewer cannot pile up requests.
+            ViewerToServer::Connect { device } => match self.introduce(&device, token).await {
+                Ok((address, ticket)) => Some(ServerToViewer::ConnectReady { device, address, ticket }),
+                Err(e) => Some(ServerToViewer::ConnectFailed { device, reason: e.to_string() }),
+            },
+            change => self.change(change, token)?,
         };
+        if let Some(reply) = reply {
+            tx.send(reply).await?;
+        }
+        Ok(())
+    }
 
-        info!(viewer = viewer.name, ?change, "change by an admin");
+    /// Does what a viewer wants if they may. Returns what there is to say about it.
+    fn change(&self, change: ViewerToServer, token: &Secret) -> Result<Option<ServerToViewer>> {
         const LAST_ADMIN: &str = "there has to be at least one admin; make someone else an admin first";
+        let rejected = |reason: &str| Ok(Some(ServerToViewer::Rejected(reason.into())));
+        // From looking up what they may do until it is done, so that nobody can take that away in between.
+        let _order = lock(&self.order);
+        let viewer = self.viewer(token)?;
+        let allowed = match &change {
+            ViewerToServer::Share { device, .. } => self.db.may_share(&viewer, device)?,
+            _ => viewer.admin,
+        };
+        if !allowed {
+            info!(viewer = viewer.name, ?change, "refused: not an admin");
+            return rejected("only an admin can do this");
+        }
+
+        info!(viewer = viewer.name, ?change, "change");
+        let mut reply = None;
         match change {
-            ViewerToServer::Ping | ViewerToServer::Connect { .. } | ViewerToServer::Share { .. } => {
-                unreachable!("handled above")
+            ViewerToServer::Ping | ViewerToServer::Connect { .. } => unreachable!("not a change"),
+            ViewerToServer::Share { device, person, shared } => {
+                self.db.set_shared(&person, &device, shared)?;
             }
             ViewerToServer::SetAccess { device, access } => {
-                if !self.db.set_access(&device, access)? && self.db.device_access(&device)?.is_some() {
-                    let reason =
-                        "someone at this computer chose to be asked first; only they can change that";
-                    tx.send(ServerToViewer::Rejected(reason.into())).await?;
-                }
+                let refused =
+                    !self.db.set_access(&device, access)? && self.db.device_access(&device)?.is_some();
                 self.tell_access(&device)?;
+                if refused {
+                    return rejected(
+                        "someone at this computer chose to be asked first; only they can change that",
+                    );
+                }
             }
             ViewerToServer::Rename { device, name } => match clean_name(&name) {
                 Some(name) => self.db.rename_device(&device, &name)?,
-                None => tx.send(ServerToViewer::Rejected("a computer needs a name".into())).await?,
+                None => return rejected("a computer needs a name"),
             },
             ViewerToServer::Remove { device } => {
                 self.db.remove_device(&device)?;
@@ -334,29 +344,32 @@ impl Server {
             ViewerToServer::SetOwner { device, owner } => self.db.set_owner(&device, owner.as_deref())?,
             ViewerToServer::CreateCode(purpose) => {
                 let (code, minutes) = self.db.create_code(purpose)?;
-                tx.send(ServerToViewer::Code { purpose, code, minutes }).await?;
+                reply = Some(ServerToViewer::Code { purpose, code, minutes });
             }
             ViewerToServer::SetAdmin { person, admin } => {
                 if !self.db.set_admin(&person, admin)? {
-                    tx.send(ServerToViewer::Rejected(LAST_ADMIN.into())).await?;
+                    return rejected(LAST_ADMIN);
                 }
             }
             ViewerToServer::RemovePerson { person } => {
                 if !self.db.remove_person(&person)? {
-                    tx.send(ServerToViewer::Rejected(LAST_ADMIN.into())).await?;
+                    return rejected(LAST_ADMIN);
                 }
             }
-            ViewerToServer::ChangeSettings(settings) => {
-                if ServerSettings::CODE_MINUTES.contains(&settings.code_minutes) {
-                    self.db.change_settings(&settings)?;
-                } else {
-                    let reason = "codes cannot be valid for that long, or that short".into();
-                    tx.send(ServerToViewer::Rejected(reason)).await?;
-                }
+            ViewerToServer::ChangeSetting(ServerSetting::CodeMinutes(minutes))
+                if !ServerSettings::CODE_MINUTES.contains(&minutes) =>
+            {
+                return rejected("codes cannot be valid for that long, or that short");
             }
+            ViewerToServer::ChangeSetting(setting) => self.db.change_setting(setting)?,
         }
         self.changed.send_replace(());
-        Ok(())
+        Ok(reply)
+    }
+
+    /// Whose token this is, as of now.
+    fn viewer(&self, token: &Secret) -> Result<Viewer> {
+        self.db.viewer(token)?.context("viewer was removed")
     }
 
     /// Tells a computer what is set for it now.
@@ -371,7 +384,8 @@ impl Server {
     }
 
     /// Gives the agent a fresh ticket and returns where the viewer should present it.
-    async fn introduce(&self, device: &str, viewer: Viewer, token: &Secret) -> Result<(String, Secret)> {
+    async fn introduce(&self, device: &str, token: &Secret) -> Result<(String, Secret)> {
+        let viewer = self.viewer(token)?;
         let access = match self.db.may_connect(&viewer, device)? {
             true => self.db.device_access(device)?,
             false => None,
@@ -397,30 +411,32 @@ impl Server {
         .await;
         delivered.ok().flatten().context("this computer is not responding")?;
         // Can have been taken back while we waited.
-        let viewer = self.db.viewer(token)?.context("viewer was removed")?;
+        let viewer = self.viewer(token)?;
         anyhow::ensure!(self.db.may_connect(&viewer, device)?, "this computer is no longer in the directory");
         Ok((address, ticket))
     }
 
-    async fn view(&self, viewer: &Viewer) -> Result<View> {
+    async fn view(&self, token: &Secret) -> Result<View> {
+        // First, because what they may see can change while we wait.
+        let update = updates::release(&self.updates).await.unwrap_or_else(|e| {
+            debug!("{e:#}");
+            None
+        });
+        let _order = lock(&self.order);
+        let viewer = self.viewer(token)?;
         let settings = self.db.settings()?;
-        let you = you(viewer, &settings);
-        let server = if viewer.admin {
-            let update = updates::release(&self.updates).await.unwrap_or_else(|e| {
-                debug!("{e:#}");
-                None
-            });
-            Some(ServerInfo {
+        Ok(View {
+            you: you(&viewer, &settings),
+            directory: self.directory(&viewer)?,
+            people: self.db.people_for(&viewer)?,
+            server: viewer.admin.then(|| ServerInfo {
                 version: env!("CARGO_PKG_VERSION").into(),
                 address: self.address.clone(),
                 started: self.started,
                 update: update.map(|release| release.version.to_string()),
                 settings,
-            })
-        } else {
-            None
-        };
-        Ok(View { you, directory: self.directory(viewer)?, people: self.db.people_for(viewer)?, server })
+            }),
+        })
     }
 
     fn directory(&self, viewer: &Viewer) -> Result<Vec<Device>> {

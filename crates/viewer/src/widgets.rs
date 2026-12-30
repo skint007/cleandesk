@@ -159,6 +159,7 @@ pub(crate) fn settings_start(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     line(ui, rect.left(), rect.right(), rect.bottom());
+    ui.spacing_mut().item_spacing.y = 0.0;
 }
 
 /// Something to copy, such as a command.
