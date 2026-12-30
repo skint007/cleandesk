@@ -11,16 +11,18 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::{AGENT_PORT, Secret};
 use tokio::fs::File;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
     ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -41,7 +43,7 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::desktop::native::{check, wide};
-use crate::{config, lock};
+use crate::{config, lock, update};
 
 const NAME: &str = "CleanDeskAgent";
 const VIEWER: &str = "cleandesk-viewer.exe";
@@ -66,12 +68,11 @@ pub fn install() -> Result<()> {
     let current = std::env::current_exe()?;
     if current != program {
         std::fs::create_dir_all(program.parent().context("no program directory")?)?;
-        // If it came together with the viewer, the tray can open that. First, because this fails while the viewer
-        // is open, and the service should still be there then.
+        // If it came together with the viewer, the tray can open that.
         let (viewer, installed) = (current.with_file_name(VIEWER), program.with_file_name(VIEWER));
         if viewer.is_file() {
-            std::fs::copy(&viewer, &installed)
-                .with_context(|| format!("copying to {}; is the viewer still open?", installed.display()))?;
+            install_viewer(&viewer, &installed)
+                .with_context(|| format!("copying to {}", installed.display()))?;
         }
     }
     remove(&manager)?;
@@ -92,6 +93,7 @@ pub fn install() -> Result<()> {
         account_password: None,
     };
     let service = manager.create_service(&info, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG)?;
+    restart_when_it_ends(&service)?;
     service.set_description("Lets this computer be controlled through CleanDesk")?;
 
     // Only the tailnet can reach the agent.
@@ -111,6 +113,17 @@ pub fn install() -> Result<()> {
     .context("adding the firewall rule")?;
     service.start::<&OsStr>(&[])?;
     Ok(())
+}
+
+/// Also works while the one before is still open.
+fn install_viewer(viewer: &Path, installed: &Path) -> Result<()> {
+    if !installed.exists() {
+        std::fs::copy(viewer, installed)?;
+        return Ok(());
+    }
+    let new = cleandesk_update::beside(installed, "new");
+    std::fs::copy(viewer, &new)?;
+    cleandesk_update::retire(installed, &new).inspect_err(|_| _ = std::fs::remove_file(&new))
 }
 
 /// Stops and removes the service. Leaves the program and its configuration.
@@ -328,31 +341,80 @@ fn supervise() -> Result<()> {
     };
     let accepted = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN;
     report(ServiceState::Running, accepted, Duration::ZERO)?;
-    let result = keep_running(&stop, || {
+    // Not only when installing, because those installed before need it too.
+    let restarts = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|manager| manager.open_service(NAME, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG))
+        .and_then(|service| restart_when_it_ends(&service))
+        .inspect_err(|e| warn!("this service will stay the old version after an update: {e}"))
+        .is_ok();
+    update::SERVICE_RUNS.store(true, Ordering::Relaxed);
+    let result = keep_running(&stop, restarts, || {
         // Ending the agent can take a moment.
         report(ServiceState::StopPending, ServiceControlAccept::empty(), Duration::from_secs(10))
     });
+    if matches!(result, Ok(End::Replaced)) {
+        info!("starting again as the other version");
+        // Windows starts us again, because we have not said that we stopped.
+        std::process::exit(update::REPLACED);
+    }
+    if let (Err(e), true) = (&result, restarts) {
+        error!("the service failed, starting again: {e:#}");
+        std::process::exit(1);
+    }
     report(ServiceState::Stopped, ServiceControlAccept::empty(), Duration::ZERO)?;
-    result
+    result.map(drop)
 }
 
-/// Calls `stopping` before it ends the agent.
-fn keep_running(stop: &Receiver<()>, stopping: impl FnOnce() -> windows_service::Result<()>) -> Result<()> {
+/// Makes Windows start the service again if it ends without having been told to.
+fn restart_when_it_ends(service: &Service) -> windows_service::Result<()> {
+    let restart = ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(1) };
+    service.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 60 * 60)),
+        reboot_msg: None,
+        command: None,
+        // The last one counts for all that follow.
+        actions: Some(vec![restart]),
+    })
+}
+
+/// Why the service ends.
+enum End {
+    Stopped,
+    /// There is another version now.
+    Replaced,
+}
+
+/// Calls `stopping` before it ends the agent. `restarts` says whether Windows starts us again.
+fn keep_running(
+    stop: &Receiver<()>,
+    restarts: bool,
+    stopping: impl FnOnce() -> windows_service::Result<()>,
+) -> Result<End> {
     let program = std::env::current_exe()?;
     let log = config::data_dir()?.join("agent.log");
     let command = format!("\"{}\" run --log-file \"{}\"", program.display(), log.display());
     let mut agent: Option<(u32, Process)> = None;
+    let mut started = Instant::now();
     // Why it could not be started the last time, so that the log does not repeat it every second.
     let mut problem = None;
     loop {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
+        let running = agent.as_ref().is_some_and(|(_, process)| !process.has_exited());
+        if session == NO_SESSION || running && started.elapsed() > Duration::from_secs(60) {
+            update::AGENT_RUNS.store(true, Ordering::Relaxed);
+        }
         if agent.as_ref().is_some_and(|(running_in, process)| *running_in != session || process.has_exited())
         {
+            let replaced = agent.as_ref().and_then(|(_, process)| process.exit_code());
             // Dropping it ends the process if it is still running.
             agent = None;
+            if replaced == Some(update::REPLACED as u32) && restarts {
+                return Ok(End::Replaced);
+            }
         } else if agent.is_none() && session != NO_SESSION {
+            update::repair(&program);
             match Process::start(&command, session) {
-                Ok(process) => (agent, problem) = (Some((session, process)), None),
+                Ok(process) => (agent, problem, started) = (Some((session, process)), None, Instant::now()),
                 Err(e) => {
                     let reason = Some(format!("{e:#}"));
                     if problem != reason {
@@ -367,7 +429,7 @@ fn keep_running(stop: &Receiver<()>, stopping: impl FnOnce() -> windows_service:
             Err(RecvTimeoutError::Timeout) => {}
             _ => {
                 stopping()?;
-                return Ok(());
+                return Ok(End::Stopped);
             }
         }
     }
@@ -604,6 +666,12 @@ impl Process {
 
     fn has_exited(&self) -> bool {
         unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    /// `None` while it is running.
+    fn exit_code(&self) -> Option<u32> {
+        let mut code = 0;
+        (self.has_exited() && unsafe { GetExitCodeProcess(self.handle, &mut code) } != 0).then_some(code)
     }
 }
 

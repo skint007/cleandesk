@@ -88,6 +88,18 @@ pub enum LoginReply {
     Refused(String),
 }
 
+// ---- Any program -> server, on a connection for updates ----
+
+/// The only message on such a connection. See [`crate::UPDATES_VERSION`] for why this may never change.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum UpdateRequest {
+    /// Answered with a `Vec<u8>`: what the publisher has signed, or nothing if there are no updates.
+    Latest,
+    /// One of the files of the latest version. Answered with an `Option<u64>`: `None` if there is no such file,
+    /// or its size, followed by just its contents.
+    File(String),
+}
+
 // ---- Agent <-> server ----
 
 #[derive(Debug, Serialize, Deserialize)]

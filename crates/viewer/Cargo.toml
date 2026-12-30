@@ -9,6 +9,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 cleandesk-clipboard = { workspace = true, features = ["system"] }
 cleandesk-files.workspace = true
 cleandesk-proto.workspace = true
+cleandesk-update.workspace = true
 dirs = "7.0.0"
 eframe = "0.38.1"
 openh264 = "0.9.10"

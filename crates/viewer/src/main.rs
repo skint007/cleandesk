@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use cleandesk_viewer::app::App;
 use cleandesk_viewer::keyboard::{Grab, WithKeyboard};
-use cleandesk_viewer::{Settings, window};
+use cleandesk_viewer::{Settings, updates, window};
 use eframe::{NativeOptions, UserEvent, egui};
 use winit::event_loop::EventLoop;
 
@@ -25,6 +25,7 @@ struct Cli {
 fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).init();
     let cli = Cli::parse();
+    updates::enable();
     let settings = match cli.config {
         Some(path) => path,
         None => Settings::default_path()?,

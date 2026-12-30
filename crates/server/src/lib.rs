@@ -2,19 +2,22 @@
 //! viewers to agents. Screen and input traffic never passes through it.
 
 mod db;
+mod updates;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use cleandesk_proto::net::{self, Halves, Limit, Place, read_live, spawn_writer};
+use cleandesk_proto::net::{self, First, Halves, Limit, Place, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Secret,
     ServerToAgent, ServerToViewer, ViewerToServer, write_msg,
 };
+use cleandesk_update::TOTAL_TIMEOUT;
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -50,7 +53,8 @@ struct OnlineAgent {
     _kick: oneshot::Sender<()>,
 }
 
-pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
+/// `updates` is the folder with newer versions of the programs, which does not have to exist.
+pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()> {
     let server = Arc::new(Server {
         db,
         agents: Mutex::default(),
@@ -59,11 +63,23 @@ pub async fn serve(listener: TcpListener, db: Db) -> Result<()> {
         changed: watch::Sender::new(()),
         connections: Limit::new(MAX_CONNECTIONS),
     });
-    let handle = move |login, halves, place| {
-        let server = server.clone();
-        async move { server.handle(login, halves, place).await }
+    let updates = Arc::new(updates);
+    let handle = move |first, halves, place| {
+        let (server, updates) = (server.clone(), updates.clone());
+        async move {
+            match first {
+                First::Message(login) => server.handle(login, halves, place).await,
+                // Keeps its place until it is done, because nobody has to show who they are here.
+                First::Updates => {
+                    let _place = place;
+                    tokio::time::timeout(TOTAL_TIMEOUT, updates::serve(&updates, halves))
+                        .await
+                        .context("the download took too long")?
+                }
+            }
+        }
     };
-    match net::listen(listener, DIRECTORY_VERSION, handle).await {}
+    match net::listen_for_updates_too(listener, DIRECTORY_VERSION, handle).await {}
 }
 
 impl Server {

@@ -11,7 +11,6 @@ pub mod service;
 mod session;
 #[cfg(target_os = "linux")]
 pub mod setup;
-#[cfg(target_os = "linux")]
 pub mod update;
 mod video;
 
@@ -21,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{self, read_live, spawn_writer, tailnet_ip};
+use cleandesk_proto::net::{self, VersionMismatch, read_live, spawn_writer, tailnet_ip};
 use cleandesk_proto::{
     Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Login, LoginReply, SESSION_VERSION, Secret,
     ServerToAgent,
@@ -63,6 +62,11 @@ impl Agent {
         let mut offers = lock(&self.offers);
         offers.retain(|offer| offer.expires > Instant::now());
         offers.push(offer);
+    }
+
+    /// Whether a viewer was told to connect and has not done so yet.
+    fn is_expecting(&self) -> bool {
+        lock(&self.offers).iter().any(|offer| offer.expires > Instant::now())
     }
 
     /// Does what someone at the computer has chosen.
@@ -132,8 +136,7 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         // There is no icon.
         std::future::pending().await
     };
-    #[cfg(target_os = "linux")]
-    tokio::spawn(update::follow(agent.clone()));
+    tokio::spawn(update::stay_current(agent.clone()));
     let sessions = net::listen(listener, SESSION_VERSION, {
         let agent = agent.clone();
         move |first, halves, place| session::serve(agent.clone(), first, halves, place)
@@ -150,6 +153,7 @@ async fn stay_connected(agent: &Agent, address: &str) {
     loop {
         let started = Instant::now();
         let Err(e) = serve_directory(agent, address).await;
+        update::OTHER_PROTOCOL.store(e.is::<VersionMismatch>(), Ordering::Relaxed);
         // A connection that lasted a while means the server is fine, so start over quickly.
         if started.elapsed() > Duration::from_secs(60) {
             delay = Duration::from_secs(1);
@@ -179,6 +183,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
     let (tx, rx) = mpsc::channel(16);
     spawn_writer(writer, rx, AgentToServer::Ping);
     let _online = agent.door.online(tx.clone());
+    update::OTHER_PROTOCOL.store(false, Ordering::Relaxed);
     loop {
         match read_live(&mut reader, CONTROL_LIMIT).await? {
             ServerToAgent::Ping => {}

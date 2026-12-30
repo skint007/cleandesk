@@ -94,11 +94,8 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    cleandesk_agent::update::enable();
     let cli = Cli::parse();
-    #[cfg(target_os = "linux")]
-    if matches!(cli.command, Command::Run { .. }) {
-        cleandesk_agent::update::remember_program();
-    }
     match &cli.command {
         #[cfg(windows)]
         Command::Install => {
