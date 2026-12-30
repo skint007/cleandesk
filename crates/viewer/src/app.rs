@@ -83,7 +83,7 @@ enum Link {
 enum Dialog {
     Rename(Device, String),
     Remove(Device),
-    Share(Device),
+    Share(DeviceId),
     SetOwner(Device, Option<PersonId>),
     SetAdmin(Person, bool),
     RemovePerson(Person),
@@ -281,7 +281,12 @@ impl App {
                         done = ui.button("Cancel").clicked();
                     });
                 }
-                Dialog::Share(device) => {
+                Dialog::Share(id) => {
+                    // As it is now, because someone else can be changing it.
+                    let Some(device) = self.devices.iter().find(|device| device.id == *id) else {
+                        done = true;
+                        return;
+                    };
                     ui.heading(format!("Share {}", device.name));
                     ui.label("Choose who can see it and connect to it. Admins always can.");
                     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| self.show_shares(ui, device));

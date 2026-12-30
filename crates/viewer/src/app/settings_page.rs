@@ -550,23 +550,22 @@ impl App {
             ui.weak("There are no computers on the server yet.");
         } else {
             ui.weak("Can connect to:");
-            let columns = ((ui.available_width() / 190.0) as usize).max(1);
-            egui::Grid::new("computers").num_columns(columns).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
-                for (index, device) in self.devices.iter().enumerate() {
-                    if device.owner.as_ref() == Some(&person.id) {
-                        ui.add_enabled(false, egui::Checkbox::new(&mut true, &device.name))
-                            .on_disabled_hover_text("This is their own computer");
-                    } else {
-                        let mut shared = person.shared.contains(&device.id);
-                        if ui.checkbox(&mut shared, &device.name).changed() {
-                            self.share(device, person, shared);
-                        }
+            let columns = (ui.available_width() / 190.0).max(1.0).floor();
+            let size = vec2(ui.available_width() / columns, 28.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
+            for row in self.devices.chunks(columns as usize) {
+                ui.horizontal(|ui| {
+                    for device in row {
+                        // All of the same width, so that a long name does not push the others out of the window.
+                        let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+                        let place = place.with_max_x(place.right() - 14.0);
+                        widgets::part(ui, place, Layout::left_to_right(Align::Center), |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            self.show_access(ui, person, device);
+                        });
                     }
-                    if (index + 1) % columns == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
+                });
+            }
         }
         if !last_admin {
             ui.horizontal(|ui| {
@@ -584,6 +583,19 @@ impl App {
         let known = self.settings.as_ref().map(|settings| settings.server.clone()).unwrap_or_default();
         let address = self.server.as_ref().map(|server| &server.address);
         address.filter(|address| is_local(&known) && !is_local(address)).cloned().unwrap_or(known)
+    }
+
+    /// Whether someone can connect to a computer, to be changed.
+    fn show_access(&self, ui: &mut Ui, person: &Person, device: &Device) {
+        if device.owner.as_ref() == Some(&person.id) {
+            ui.add_enabled(false, egui::Checkbox::new(&mut true, &device.name))
+                .on_disabled_hover_text("This is their own computer");
+            return;
+        }
+        let mut shared = person.shared.contains(&device.id);
+        if ui.checkbox(&mut shared, &device.name).on_hover_text(&device.name).changed() {
+            self.share(device, person, shared);
+        }
     }
 
     fn create_code(&mut self, purpose: Purpose) {

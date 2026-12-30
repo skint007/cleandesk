@@ -124,16 +124,13 @@ impl App {
         if undisturbed && !ui.ctx().text_edit_focused() && ui.input(typed) {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
-        // Taken before anything else sees it, so that it does only one thing. Not without having searched, or a stray
-        // key would disturb someone.
+        // Taken before anything else sees it, so that it does only one thing.
         let mut enter = false;
-        if undisturbed && !self.filter.trim().is_empty() && ui.memory(|memory| memory.has_focus(id)) {
-            // Not from holding it down, because what is first can have changed since it was pressed.
-            let pressed = |event: &egui::Event| {
-                matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. })
-            };
-            enter = ui.input(|i| i.events.iter().any(pressed));
-            enter &= ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if undisturbed && ui.memory(|memory| memory.has_focus(id)) {
+            enter = ui.input(|i| i.events.iter().any(is_enter));
+            if enter {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
         }
         let field = egui::TextEdit::singleline(&mut self.filter)
             .id(id)
@@ -145,7 +142,9 @@ impl App {
         if undisturbed && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.filter.clear();
         }
-        enter
+        // Not without having searched, or a stray key would disturb someone. And not while the search is changing,
+        // because its result has not been seen yet.
+        enter && !field.changed() && !self.filter.trim().is_empty()
     }
 
     fn show_list(&mut self, ui: &mut Ui, enter: bool) {
@@ -307,7 +306,7 @@ impl App {
             if !self.is_admin() {
                 // Their own computer. This is all that they can change about it.
                 if entry(ui, icons::PEOPLE, "Share with people") {
-                    self.dialog = Some(Dialog::Share(device.clone()));
+                    self.dialog = Some(Dialog::Share(device.id.clone()));
                 }
                 return;
             }
@@ -323,7 +322,7 @@ impl App {
             });
             ui.separator();
             if entry(ui, icons::PEOPLE, "Share with people") {
-                self.dialog = Some(Dialog::Share(device.clone()));
+                self.dialog = Some(Dialog::Share(device.id.clone()));
             }
             if entry(ui, icons::PERSON, "Owner") {
                 self.dialog = Some(Dialog::SetOwner(device.clone(), device.owner.clone()));
@@ -380,6 +379,16 @@ fn show_access(ui: &mut Ui, device: &Device) {
     }
 }
 
+/// Whether this means to connect. Not together with other keys, which mean something else. And not from holding it
+/// down, because what is first can have changed since it was pressed.
+fn is_enter(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.is_none()
+    )
+}
+
 fn found(devices: &[Device], filter: &str) -> Vec<Device> {
     let filter = filter.trim().to_lowercase();
     let matches = |device: &&Device| {
@@ -424,6 +433,22 @@ mod tests {
         assert_eq!(choice(""), Some("den".into()));
         assert_eq!(choice("here"), None);
         assert_eq!(choice("away"), None);
+    }
+
+    #[test]
+    fn only_enter_itself_connects() {
+        let press = |modifiers, repeat| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        assert!(is_enter(&press(egui::Modifiers::NONE, false)));
+        assert!(!is_enter(&press(egui::Modifiers::NONE, true)));
+        for modifiers in [egui::Modifiers::ALT, egui::Modifiers::SHIFT, egui::Modifiers::CTRL] {
+            assert!(!is_enter(&press(modifiers, false)), "{modifiers:?}");
+        }
     }
 
     #[test]
