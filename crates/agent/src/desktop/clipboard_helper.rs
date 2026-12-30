@@ -3,6 +3,7 @@
 //! The agent runs as SYSTEM. Windows lets SYSTEM read copied text, but hides that a password manager
 //! marked it as secret, so the agent must not read the clipboard itself.
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,12 +13,14 @@ use tokio::fs::File;
 use tokio::sync::mpsc;
 use tracing::warn;
 
+use super::clipboard::Period;
 use super::{Clipboard, ClipboardBackend, polled_clipboard};
 use crate::service::{Process, UserToken};
 
 #[derive(Serialize, Deserialize)]
 enum ToHelper {
-    Share(bool),
+    /// `None` if the clipboard is not shared.
+    Share(Option<Period>),
     Set(String),
 }
 
@@ -57,34 +60,31 @@ async fn serve(backend: &ClipboardBackend) -> Result<()> {
     let (copied_tx, mut copied) = mpsc::channel(1);
     tokio::spawn(async move {
         // Ends when the helper does, which is when `_process` is dropped at the latest.
-        while let Ok(text) = read_msg::<String>(&mut from_helper, SESSION_LIMIT).await {
-            if copied_tx.send(text).await.is_err() {
+        while let Ok(copied) = read_msg::<(Period, String)>(&mut from_helper, SESSION_LIMIT).await {
+            if copied_tx.send(copied).await.is_err() {
                 return;
             }
         }
     });
     // What the helper knows.
-    let mut sharing = false;
+    let mut period = None;
     loop {
         tokio::select! {
             biased;
             // First, because the helper only takes text while it shares.
-            changed = backend.shared(!sharing) => {
-                if changed.is_none() {
-                    return Ok(());
-                }
-                sharing = !sharing;
-                tell(&mut to_helper, ToHelper::Share(sharing)).await?;
+            changed = backend.period_after(period) => {
+                let Some(new) = changed else { return Ok(()) };
+                period = new;
+                tell(&mut to_helper, ToHelper::Share(period)).await?;
             }
             text = backend.received() => match text {
                 Some(text) => tell(&mut to_helper, ToHelper::Set(text)).await?,
                 None => return Ok(()),
             },
-            text = copied.recv() => {
-                let text = text.context("the clipboard helper stopped")?;
-                if let Some(period) = backend.period() {
-                    backend.copied(period, text);
-                }
+            copied = copied.recv() => {
+                // It says when it was copied, because it can have waited on the way.
+                let (period, text) = copied.context("the clipboard helper stopped")?;
+                backend.copied(period, text);
             }
         }
     }
@@ -101,10 +101,15 @@ async fn tell(helper: &mut File, msg: ToHelper) -> Result<()> {
 pub async fn run() -> Result<()> {
     let (clipboard, backend) = Clipboard::new();
     polled_clipboard::start(backend);
+    // The period of the agent that we are in.
+    let current = Cell::new(None);
     let send = async {
         let mut output = tokio::io::stdout();
         loop {
-            write_msg(&mut output, &clipboard.copied().await).await?;
+            let text = clipboard.copied().await;
+            if let Some(period) = current.get() {
+                write_msg(&mut output, &(period, text)).await?;
+            }
         }
     };
     let receive = async {
@@ -112,7 +117,12 @@ pub async fn run() -> Result<()> {
         loop {
             // Fails when the agent is gone, which ends this process.
             match read_msg(&mut input, SESSION_LIMIT).await? {
-                ToHelper::Share(sharing) => clipboard.share(sharing),
+                ToHelper::Share(period) => {
+                    // Off in any case, because there was a break between two periods.
+                    clipboard.share(false);
+                    clipboard.share(period.is_some());
+                    current.set(period);
+                }
                 ToHelper::Set(text) => clipboard.set(text),
             }
         }

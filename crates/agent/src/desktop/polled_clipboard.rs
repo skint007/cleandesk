@@ -18,7 +18,7 @@ pub fn start(backend: ClipboardBackend) {
             Ok(clipboard) => clipboard,
             Err(e) => return warn!("the clipboard is not available: {e:#}"),
         };
-        while runtime.block_on(backend.shared(true)).is_some() {
+        while runtime.block_on(backend.period_after(None)).is_some() {
             // What was copied before does not count.
             let mut seen = change_count();
             let mut latest = seen;

@@ -540,6 +540,7 @@ impl Remote {
                 }
             }
         }
+        self.pointer.follow_screens(&self.session.screens());
         self.fps.update(self.session.frames());
 
         if self.show_files

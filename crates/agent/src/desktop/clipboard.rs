@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use cleandesk_clipboard::{Filter, usable};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 /// The session's side of the computer's clipboard. Works until dropped, and does nothing if the platform
@@ -13,7 +14,7 @@ pub struct Clipboard(Arc<watch::Sender<State>>);
 pub(crate) struct ClipboardBackend(Arc<watch::Sender<State>>);
 
 /// A time during which the clipboard is shared without a break.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Period(u64);
 
 /// Only the newest text matters in each direction, so nothing queues up.
@@ -28,6 +29,12 @@ struct State {
     /// Text for the viewer.
     copied: Option<String>,
     over: bool,
+}
+
+impl State {
+    fn period(&self) -> Option<Period> {
+        self.sharing.then_some(Period(self.period))
+    }
 }
 
 impl Clipboard {
@@ -83,15 +90,14 @@ impl ClipboardBackend {
 
     /// Has to be known before reading the clipboard, which must not happen when this is `None`.
     pub fn period(&self) -> Option<Period> {
-        let state = self.0.borrow();
-        state.sharing.then_some(Period(state.period))
+        self.0.borrow().period()
     }
 
     /// Passes on what was copied, unless it came from the viewer, or sharing was turned off since `period`.
     /// Platforms leave out what is marked as secret.
     pub fn copied(&self, period: Period, text: String) {
         self.0.send_if_modified(|state| {
-            let current = state.sharing && state.period == period.0;
+            let current = state.period() == Some(period);
             let text = if current { state.filter.copied(text) } else { None };
             let new = text.is_some();
             state.copied = text.or(state.copied.take());
@@ -109,10 +115,11 @@ impl ClipboardBackend {
         });
     }
 
-    /// Waits until the clipboard is shared, or is not. `None` once the session is over.
+    /// Waits until [`Self::period`] is another one than `known`, and returns it. The outer `None` means that the
+    /// session is over.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    pub async fn shared(&self, sharing: bool) -> Option<()> {
-        take(&self.0, |state| (state.sharing == sharing).then_some(())).await
+    pub async fn period_after(&self, known: Option<Period>) -> Option<Option<Period>> {
+        take(&self.0, |state| Some(state.period()).filter(|period| *period != known)).await
     }
 
     /// Waits until the session is over.
@@ -229,6 +236,20 @@ mod tests {
     }
 
     #[test]
+    fn a_break_that_nobody_noticed_starts_another_period() {
+        let (session, backend) = Clipboard::new();
+        session.share(true);
+        let first = backend.period();
+        assert_eq!(now(backend.period_after(first)), None);
+        session.share(false);
+        session.share(true);
+        let second = now(backend.period_after(first)).unwrap().unwrap();
+        assert!(second.is_some() && second != first);
+        session.share(false);
+        assert_eq!(now(backend.period_after(second)), Some(Some(None)));
+    }
+
+    #[test]
     fn only_the_newest_text_counts() {
         let (session, backend) = Clipboard::new();
         session.share(true);
@@ -246,11 +267,11 @@ mod tests {
     async fn waiting_ends_with_a_change_or_the_session() {
         let (session, backend) = Clipboard::new();
         let platform = tokio::spawn(async move {
-            backend.shared(true).await.unwrap();
-            assert!(backend.period().is_some());
+            let first = backend.period_after(None).await.unwrap();
+            assert!(first.is_some() && first == backend.period());
             assert_eq!(backend.received().await.as_deref(), Some("text"));
             assert_eq!(backend.received().await, None);
-            assert_eq!(backend.shared(false).await, None);
+            assert_eq!(backend.period_after(first).await, None);
             backend.over().await;
         });
         tokio::task::yield_now().await;

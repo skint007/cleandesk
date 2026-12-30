@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use cleandesk_proto::{InputEvent, MouseButton, Point};
 use eframe::egui::{Event, MouseWheelUnit, PointerButton, Pos2, Rect, Vec2};
 
+use crate::session::Screens;
+
 /// Gives up waiting for another screen after this, in case it cannot be shown.
 const SWITCHING: Duration = Duration::from_secs(3);
 
@@ -19,9 +21,19 @@ pub(crate) struct Pointer {
     /// The screen that the user just chose, and when. Until it is visible, clicks do not count: they
     /// would be meant for the old picture, but land on the new screen.
     awaited: Option<(usize, Instant)>,
+    screens: Screens,
 }
 
 impl Pointer {
+    /// To be called in each frame with the computer's screens.
+    pub fn follow_screens(&mut self, screens: &Screens) {
+        if self.screens != *screens {
+            self.screens = screens.clone();
+            // The computer can show another one by itself. Its pointer is still on the one before then.
+            self.sent = None;
+        }
+    }
+
     /// To be called when the user has chosen another screen.
     pub fn await_screen(&mut self, screen: usize, now: Instant) {
         self.awaited = Some((screen, now));
@@ -135,6 +147,7 @@ pub(crate) fn normalize(pos: Pos2, rect: Rect) -> Point {
 
 #[cfg(test)]
 mod tests {
+    use cleandesk_proto::Screen;
     use eframe::egui::{Modifiers, MouseWheelSource, TouchPhase, pos2, vec2};
 
     use super::*;
@@ -261,6 +274,23 @@ mod tests {
         pointer.await_screen(2, start);
         assert!(pointer.is_switching(start + Duration::from_millis(2900)));
         assert!(!pointer.is_switching(start + SWITCHING));
+    }
+
+    #[test]
+    fn says_where_it_is_again_when_the_computer_changes_the_screen() {
+        let screen = Screen { width: 100, height: 100 };
+        let mut screens = Screens { all: vec![screen.clone()], selected: 0 };
+        let mut pointer = Pointer::default();
+        pointer.follow_screens(&screens);
+        assert_eq!(frame(&mut pointer, &[moved(5, 500)]), ["5,500"]);
+        pointer.follow_screens(&screens);
+        let press = [button(LEFT, true, 5, 500)];
+        assert_eq!(frame(&mut pointer, &press), ["Left down"]);
+        assert_eq!(frame(&mut pointer, &[button(LEFT, false, 5, 500)]), ["Left up"]);
+        // The chosen one is back, and even at the same position.
+        screens.all.push(screen);
+        pointer.follow_screens(&screens);
+        assert_eq!(frame(&mut pointer, &press), ["5,500", "Left down"]);
     }
 
     #[test]
