@@ -623,7 +623,11 @@ impl Injector {
                 event
             }
             InputEvent::PointerButton { button, pressed } => {
-                // The resolution may have changed since the pointer last moved.
+                if pressed {
+                    // Another display can have taken its place since the pointer last moved.
+                    self.display = shown_display(&self.screens);
+                }
+                // The resolution may have changed too.
                 self.position = self.locate(self.pointer);
                 if pressed {
                     self.count_click(button);

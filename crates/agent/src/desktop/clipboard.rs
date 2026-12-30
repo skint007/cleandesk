@@ -34,8 +34,9 @@ impl Clipboard {
     pub fn share(&self, sharing: bool) {
         self.0.send_modify(|state| {
             state.sharing = sharing;
-            if !sharing && (state.received.take().is_some() | state.copied.take().is_some()) {
-                // It did not arrive, so it is still new if it is copied again.
+            if !sharing {
+                (state.received, state.copied) = (None, None);
+                // Something may not have arrived, here or further on. It is still new if it is copied again.
                 state.filter.forget();
             }
         });
@@ -166,6 +167,19 @@ mod tests {
         assert_eq!(now(session.copied()), None);
         backend.copied("private too".into());
         assert_eq!(now(session.copied()), Some("private too".into()));
+    }
+
+    #[test]
+    fn text_is_new_again_after_sharing_was_off() {
+        let (session, backend) = Clipboard::new();
+        session.share(true);
+        backend.copied("text".into());
+        // As in the helper on Windows: passed on, and dropped only after that.
+        assert_eq!(now(session.copied()), Some("text".into()));
+        session.share(false);
+        session.share(true);
+        backend.copied("text".into());
+        assert_eq!(now(session.copied()), Some("text".into()));
     }
 
     #[test]

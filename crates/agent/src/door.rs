@@ -110,6 +110,18 @@ impl Door {
     }
 
     fn lock(&self, ask_first: bool) {
+        let update = || {
+            self.status.send_modify(|status| {
+                (status.locked, status.releasing) = (ask_first, false);
+                if ask_first {
+                    status.access = Some(Access::Ask);
+                }
+            });
+        };
+        // First, because saving can take a while, and nobody may slip in meanwhile.
+        if ask_first {
+            update();
+        }
         let mut config = lock(&self.config);
         config.ask_first = ask_first;
         // The computer can have been enrolled again since we started. That must not be undone, but being asked
@@ -128,12 +140,9 @@ impl Door {
             warn!("the choice is lost when the agent restarts: {e:#}");
         }
         drop(config);
-        self.status.send_modify(|status| {
-            (status.locked, status.releasing) = (ask_first, false);
-            if ask_first {
-                status.access = Some(Access::Ask);
-            }
-        });
+        if !ask_first {
+            update();
+        }
     }
 }
 
@@ -211,6 +220,27 @@ mod tests {
         let _online = home.door.online(tx);
         assert_eq!(told(&mut server), [Ask]);
         assert_eq!(home.status(), Status { online: true, ..Home::new(true).status() });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn being_asked_does_not_wait_for_the_disk() {
+        let home = Home::new(false);
+        let path = home.folder.path().join("agent.json");
+        std::fs::remove_file(&path).unwrap();
+        // Reading this waits until someone writes to it.
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        std::thread::scope(|scope| {
+            let choosing = scope.spawn(|| home.door.choose(Ask));
+            let started = std::time::Instant::now();
+            while home.door.access(Unattended) != Ask && started.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            let (access, saved) = (home.door.access(Unattended), choosing.is_finished());
+            std::fs::write(&path, "").unwrap();
+            assert_eq!((access, saved), (Ask, false));
+        });
+        assert!(home.saved().ask_first);
     }
 
     #[test]

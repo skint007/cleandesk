@@ -14,6 +14,8 @@ pub(crate) type ScreenId = u64;
 pub struct Screens {
     state: Arc<watch::Sender<State>>,
     changes: watch::Receiver<State>,
+    /// The last result of [`Self::changed`].
+    seen: Vec<ScreenId>,
     /// Where the pointer is on the shown screen.
     pub pointer: watch::Receiver<Option<Point>>,
 }
@@ -53,18 +55,17 @@ impl Screens {
         changes.mark_changed();
         let (pointer_tx, pointer) = watch::channel(None);
         (
-            Self { state: state.clone(), changes, pointer },
+            Self { state: state.clone(), changes, seen: Vec::new(), pointer },
             ScreensBackend { state, pointer: pointer_tx.into() },
         )
     }
 
-    /// Shows another screen: a position in the last result of [`Self::changed`]. The first screen counts if
-    /// there is no such one.
+    /// Shows another screen: a position in the last result of [`Self::changed`], even if the screens are others
+    /// by now. The first one counts if there is no such position.
     pub fn select(&self, position: usize) {
-        self.state.send_modify(|state| {
-            let screen = state.all.get(position).or(state.all.first());
-            state.chosen = screen.map(|(id, _)| *id).or(state.chosen);
-        });
+        if let Some(screen) = self.seen.get(position).or(self.seen.first()) {
+            self.state.send_modify(|state| state.chosen = Some(*screen));
+        }
     }
 
     /// Waits for a change, including one by [`Self::select`]. Returns all screens and the position of the one
@@ -73,6 +74,7 @@ impl Screens {
         // Cannot fail, because we have the sender.
         let _ = self.changes.changed().await;
         let state = self.changes.borrow_and_update();
+        self.seen = state.all.iter().map(|(id, _)| *id).collect();
         (state.all.iter().map(|(_, screen)| screen.clone()).collect(), state.position())
     }
 }
@@ -179,6 +181,7 @@ mod tests {
     async fn another_screen_stands_in_until_the_chosen_one_is_back() {
         let (mut session, backend) = Screens::new(Some(10));
         backend.report(screens(&[10, 20, 30]));
+        seen(&mut session).await;
         session.select(2);
         assert_eq!((backend.shown(), seen(&mut session).await.1), (Some(30), 2));
         backend.report(screens(&[10, 20]));
@@ -194,9 +197,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shows_another_screen_when_capture_ends() {
-        let (session, backend) = Screens::new(Some(20));
+    async fn a_choice_is_about_the_screens_that_were_seen() {
+        let (mut session, backend) = Screens::new(Some(30));
         backend.report(screens(&[10, 20, 30]));
+        seen(&mut session).await;
+        backend.report(screens(&[20, 30]));
+        session.select(1);
+        assert_eq!((backend.shown(), seen(&mut session).await), (Some(20), (vec![20, 30], 0)));
+    }
+
+    #[tokio::test]
+    async fn shows_another_screen_when_capture_ends() {
+        let (mut session, backend) = Screens::new(Some(20));
+        backend.report(screens(&[10, 20, 30]));
+        seen(&mut session).await;
         assert_eq!(backend.lost(20), Some(10));
         assert_eq!(backend.shown(), Some(10));
         // Chosen before the capture of the old one ended.
@@ -210,10 +224,11 @@ mod tests {
         assert_eq!(backend.lost(30), None);
     }
 
-    #[test]
-    fn late_pictures_of_another_screen_are_dropped() {
-        let (session, backend) = Screens::new(None);
+    #[tokio::test]
+    async fn late_pictures_of_another_screen_are_dropped() {
+        let (mut session, backend) = Screens::new(None);
         backend.report(screens(&[10, 20]));
+        seen(&mut session).await;
         let frames = watch::Sender::new(None);
         let publish = |id| {
             backend.publish(&frames, id, Frame { screen: 0, width: 2, height: 2, bgra: vec![0; 16] });
