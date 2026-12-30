@@ -84,7 +84,7 @@ On each Windows computer, as an administrator:
     cleandesk-agent.exe install
 
 This installs a service that runs as SYSTEM, which it needs to show the login screen. It accepts
-connections only from Tailscale addresses. Its key and log are in `C:\ProgramData\CleanDesk`.
+connections only from Tailscale addresses. Its key and logs are in `C:\ProgramData\CleanDesk`.
 
 On each Mac to control, from a copy of this repository and with Rust and the Xcode command line tools
 installed:

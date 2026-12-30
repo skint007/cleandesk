@@ -30,7 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-pub use config::Config;
+pub use config::{Config, data_dir};
 use desktop::Backend;
 use desktop::tray::{Choice, Tray};
 use door::{Connected, Door};
