@@ -2,13 +2,12 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{connect, read_live, spawn_writer};
+use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, Mark, SESSION_VERSION, Screen, Secret,
-    VIDEO_LIMIT, ViewerToAgent, read_msg, write_msg,
+    AgentToViewer, CLIPBOARD_LIMIT, InputEvent, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
+    ViewerToAgent,
 };
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
@@ -181,18 +180,7 @@ async fn run(
     shared: &Arc<Mutex<Shared>>,
     wake: &Wake,
 ) -> Result<String> {
-    let (mut reader, mut writer) = connect(address).await?.into_split();
-    let exchange = async {
-        write_msg(&mut writer, &Hello { version: SESSION_VERSION }).await?;
-        let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch(SESSION_VERSION) {
-            bail!(reason);
-        }
-        write_msg(&mut writer, &open).await
-    };
-    tokio::time::timeout(Duration::from_secs(10), exchange)
-        .await
-        .context("the computer did not answer")??;
+    let (mut reader, writer) = net::open(address, SESSION_VERSION, &open).await?;
 
     let (tx, rx) = mpsc::channel(256);
     spawn_writer(writer, rx, ViewerToAgent::Ping);

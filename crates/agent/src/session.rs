@@ -3,14 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{Handshake, Handshakes, read_live, spawn_writer};
+use cleandesk_proto::net::{Halves, read_live, spawn_writer};
 use cleandesk_proto::{
-    Access, AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Hello, InputEvent, MouseButton, SESSION_LIMIT,
-    SESSION_VERSION, ViewerToAgent, keys, read_msg, write_msg,
+    Access, AgentToViewer, CLIPBOARD_LIMIT, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys,
+    write_msg,
 };
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::desktop::Caller;
 use crate::flow::Flow;
@@ -20,45 +19,16 @@ use crate::{Agent, Offer, lock, video};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
 
-pub(crate) async fn accept(agent: Arc<Agent>, listener: TcpListener) -> Result<()> {
-    let handshakes = Handshakes::default();
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                warn!("accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-        };
-        let Some(handshake) = handshakes.admit(peer.ip()) else { continue };
-        let agent = agent.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle(&agent, stream, handshake).await {
-                info!(%peer, "session connection ended: {e:#}");
-            }
-        });
-    }
-}
-
-async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = stream.into_split();
-    let first = tokio::time::timeout(Duration::from_secs(10), async {
-        write_msg(&mut writer, &Hello { version: SESSION_VERSION }).await?;
-        let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch(SESSION_VERSION) {
-            bail!(reason);
-        }
-        read_msg(&mut reader, CONTROL_LIMIT).await
-    })
-    .await
-    .context("no ticket within the time limit")??;
-
+/// Handles a connection from a viewer, up to its end.
+pub(crate) async fn serve(
+    agent: Arc<Agent>,
+    first: ViewerToAgent,
+    (mut reader, mut writer): Halves,
+) -> Result<()> {
+    let agent = &*agent;
     let (ticket, name) = match first {
         ViewerToAgent::Open { ticket, name } => (ticket, name),
         ViewerToAgent::Files { key, request } => {
-            drop(handshake);
             agent.files.serve(&key, request, reader, writer).await;
             return Ok(());
         }
@@ -67,8 +37,6 @@ async fn handle(agent: &Agent, stream: TcpStream, handshake: Handshake) -> Resul
     let Some(offer) = agent.redeem(&ticket) else {
         return write_msg(&mut writer, &AgentToViewer::Ended("this ticket is not valid".into())).await;
     };
-
-    drop(handshake);
     let caller = Caller::new(&name, &offer.viewer);
 
     let (tx, queue) = mpsc::channel(2);

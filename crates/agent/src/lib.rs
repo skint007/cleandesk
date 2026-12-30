@@ -20,13 +20,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{connect, read_live, spawn_writer, tailnet_ip};
+use cleandesk_proto::net::{self, read_live, spawn_writer, tailnet_ip};
 use cleandesk_proto::{
-    Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Hello, Login, LoginReply, Secret, ServerToAgent,
-    read_msg, write_msg,
+    Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Login, LoginReply, SESSION_VERSION, Secret,
+    ServerToAgent,
 };
 use tokio::net::TcpListener;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
@@ -193,7 +192,7 @@ impl Drop for Online<'_> {
 /// Adds this computer to the directory using a one-time code from the server.
 pub async fn enroll(server: &str, code: Secret, name: String, access: Access) -> Result<Config> {
     let login = Login::Enroll { code, name, os: os_name(), access };
-    match log_in(server, login).await?.0 {
+    match net::ask(server, DIRECTORY_VERSION, &login).await?.0 {
         LoginReply::Enrolled { id, key } => {
             Ok(Config { server: server.to_owned(), id, key, ask_first: false })
         }
@@ -202,7 +201,7 @@ pub async fn enroll(server: &str, code: Secret, name: String, access: Access) ->
     }
 }
 
-/// Runs until the listener fails. `path` is where the configuration comes from.
+/// Runs forever. `path` is where the configuration comes from.
 pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: Backend) -> Result<()> {
     let mut address = listener.local_addr()?;
     if address.ip().is_unspecified() {
@@ -236,8 +235,12 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
     };
     #[cfg(target_os = "linux")]
     tokio::spawn(update::follow(agent.clone()));
+    let sessions = net::listen(listener, SESSION_VERSION, {
+        let agent = agent.clone();
+        move |first, halves| session::serve(agent.clone(), first, halves)
+    });
     tokio::select! {
-        result = session::accept(agent.clone(), listener) => result,
+        never = sessions => match never {},
         () = stay_connected(&agent, &address) => unreachable!("reconnects forever"),
         () = choose => unreachable!("never ends"),
     }
@@ -267,7 +270,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
         address: address.to_owned(),
         locked: config.ask_first,
     };
-    let (reply, mut reader, writer) = log_in(&config.server, login).await?;
+    let (reply, (mut reader, writer)) = net::ask(&config.server, DIRECTORY_VERSION, &login).await?;
     match reply {
         LoginReply::Agent => info!("online, accepting sessions on {address}"),
         LoginReply::Refused(reason) => bail!(reason),
@@ -292,23 +295,6 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
             }
         }
     }
-}
-
-async fn log_in(server: &str, login: Login) -> Result<(LoginReply, OwnedReadHalf, OwnedWriteHalf)> {
-    let (mut reader, mut writer) = connect(server).await?.into_split();
-    let exchange = async {
-        write_msg(&mut writer, &Hello { version: DIRECTORY_VERSION }).await?;
-        let hello: Hello = read_msg(&mut reader, CONTROL_LIMIT).await?;
-        if let Some(reason) = hello.mismatch(DIRECTORY_VERSION) {
-            bail!(reason);
-        }
-        write_msg(&mut writer, &login).await?;
-        read_msg::<LoginReply>(&mut reader, CONTROL_LIMIT).await
-    };
-    let reply = tokio::time::timeout(Duration::from_secs(10), exchange)
-        .await
-        .context("the server did not answer")??;
-    Ok((reply, reader, writer))
 }
 
 fn os_name() -> String {
