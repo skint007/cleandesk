@@ -192,6 +192,8 @@ fn watch(program: &Program, mut failed: bool) {
     let mut reason = CRASHED;
     // Counted in steps, so that time while the computer sleeps does not count.
     let mut waited = Duration::ZERO;
+    // For how long the server could be reached lately. We need a moment to connect once it is back.
+    let mut reachable = Duration::ZERO;
     loop {
         if failed {
             if !go_back(program, reason) {
@@ -219,7 +221,10 @@ fn watch(program: &Program, mut failed: bool) {
                 // It has not failed while it is about to prove itself.
                 waited -= TICK;
             }
-            failed = waited >= PATIENCE && server_answers(program) && !ONLINE.load(Ordering::Relaxed);
+            if waited >= PATIENCE {
+                reachable = if server_answers(program) { reachable + TICK } else { Duration::ZERO };
+            }
+            failed = reachable >= PROBATION && !ONLINE.load(Ordering::Relaxed);
             reason = OFFLINE;
         }
     }
