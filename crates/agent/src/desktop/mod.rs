@@ -1,7 +1,8 @@
 //! Screen capture, input injection and user prompts for each platform.
 //!
-//! To support a platform, add a module with `open`, `ask` and `announce`, and select it as `native`.
+//! To support a platform, add a module with `open`, `ask`, `announce` and `show_tray`, and select it as `native`.
 
+mod clipboard;
 #[cfg(windows)]
 pub mod clipboard_helper;
 #[cfg(target_os = "linux")]
@@ -34,6 +35,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use cleandesk_proto::{InputEvent, Screen};
+pub use clipboard::Clipboard;
+pub(crate) use clipboard::ClipboardBackend;
 use marks::Marks;
 use tokio::sync::{mpsc, watch};
 use tray::Tray;
@@ -160,30 +163,6 @@ impl ScreensBackend {
         let scale = |v: f64, size: f64| (v / (size - 1.0).max(1.0) * f64::from(u16::MAX)) as u16;
         let pointer = inside.map(|(x, y)| (scale(x, width), scale(y, height)));
         self.pointer.send_if_modified(|current| std::mem::replace(current, pointer) != pointer);
-    }
-}
-
-/// The computer's clipboard. Works until dropped, and does nothing if the platform refused access.
-pub struct Clipboard {
-    /// Whether to report what is copied. The clipboard is not read while this is off.
-    pub watch: watch::Sender<bool>,
-    pub copied: mpsc::Receiver<String>,
-    pub set: mpsc::Sender<String>,
-}
-
-/// The platform's side of [`Clipboard`].
-pub(crate) struct ClipboardBackend {
-    pub watch: watch::Receiver<bool>,
-    pub copied: mpsc::Sender<String>,
-    pub set: mpsc::Receiver<String>,
-}
-
-impl Clipboard {
-    pub(crate) fn new() -> (Self, ClipboardBackend) {
-        let (watch, watched) = watch::channel(false);
-        let (copied_tx, copied) = mpsc::channel(1);
-        let (set, set_rx) = mpsc::channel(4);
-        (Self { watch, copied, set }, ClipboardBackend { watch: watched, copied: copied_tx, set: set_rx })
     }
 }
 

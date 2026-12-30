@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use cleandesk_clipboard::Clipboard;
+use cleandesk_clipboard::{Clipboard, Filter};
 use tracing::warn;
 
 use crate::Wake;
@@ -31,16 +31,21 @@ impl LocalClipboard {
                 Ok(clipboard) => clipboard,
                 Err(e) => return warn!("the clipboard is not available: {e:#}"),
             };
+            let mut filter = Filter::default();
             let mut last_session = 0;
             for request in requests_rx {
                 match request {
-                    Request::Write(text) => clipboard.write(text),
+                    Request::Write(text) => {
+                        if let Some(text) = filter.received(text) {
+                            clipboard.write(text);
+                        }
+                    }
                     Request::Read { session } => {
                         // Any text is new to a new session.
                         if std::mem::replace(&mut last_session, session) != session {
-                            clipboard.forget();
+                            filter.forget();
                         }
-                        if let Some(text) = clipboard.read_new() {
+                        if let Some(text) = clipboard.read().and_then(|text| filter.copied(text)) {
                             let _ = new_text_tx.send((session, text));
                             wake();
                         }

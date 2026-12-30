@@ -7,6 +7,7 @@ edition.workspace = true
 ab_glyph = "0.2.33"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+cleandesk-clipboard.workspace = true
 cleandesk-files.workspace = true
 cleandesk-proto.workspace = true
 epaint_default_fonts = "0.38.1"
@@ -49,4 +50,4 @@ objc2-foundation = "0.3.2"
 objc2-screen-capture-kit = "0.3.2"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-cleandesk-clipboard.workspace = true
+cleandesk-clipboard = { workspace = true, features = ["system"] }

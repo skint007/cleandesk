@@ -357,23 +357,19 @@ mod clipboard {
     async fn share(
         portal: &Portal,
         session: &Session<RemoteDesktop>,
-        mut backend: ClipboardBackend,
+        backend: ClipboardBackend,
     ) -> Result<()> {
         // The plain signal. The library's own stream makes a D-Bus call for each one before handing it
         // over, so it could not tell us right away whether another has arrived.
         let mut changes = portal.receive_signal("SelectionOwnerChanged").await?;
         let mut requests = std::pin::pin!(portal.receive_selection_transfer::<RemoteDesktop>().await?);
-        // What both sides have, as far as we know.
-        let mut last = String::new();
+        // What we offer to other programs.
+        let mut offered = String::new();
         loop {
             tokio::select! {
-                text = backend.set.recv() => {
+                text = backend.received() => {
                     let Some(text) = text else { return Ok(()) };
-                    // It may have waited here while something else was slow.
-                    if !*backend.watch.borrow() {
-                        continue;
-                    }
-                    last = text;
+                    offered = text;
                     let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
                     if let Err(e) = portal.set_selection(session, types).await {
                         warn!("could not set the clipboard: {e}");
@@ -381,7 +377,7 @@ mod clipboard {
                 }
                 // Another program pastes what we set.
                 Some((_, _, serial)) = requests.next() => {
-                    let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &last));
+                    let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &offered));
                     let done = matches!(write.await, Ok(Ok(())));
                     // Fails if the program has given up, which is no reason to stop sharing.
                     if let Err(e) = portal.selection_write_done(session, serial, done).await {
@@ -393,7 +389,7 @@ mod clipboard {
                     // Reading gives us whatever is there by then. If something else was copied in the
                     // meantime, its change has arrived too, and only that says whether it is a secret.
                     let text = loop {
-                        let text = if *backend.watch.borrow() {
+                        let text = if backend.is_shared() {
                             read_change(portal, session, &change).await
                         } else {
                             None
@@ -403,11 +399,8 @@ mod clipboard {
                             _ => break text,
                         }
                     };
-                    if let Some(text) = text && text != last {
-                        last = text.clone();
-                        if backend.copied.send(text).await.is_err() {
-                            return Ok(());
-                        }
+                    if let Some(text) = text {
+                        backend.copied(text);
                     }
                 }
             }
@@ -449,10 +442,11 @@ mod clipboard {
         let mut bytes = Vec::new();
         let pipe = pipe::Receiver::from_owned_fd(fd)?;
         pipe.take(CLIPBOARD_LIMIT as u64 + 1).read_to_end(&mut bytes).await?;
-        if bytes.is_empty() || bytes.len() > CLIPBOARD_LIMIT {
+        if bytes.len() > CLIPBOARD_LIMIT {
+            info!("not sharing the copied text, which is over the limit");
             return Ok(None);
         }
-        Ok(String::from_utf8(bytes).ok().map(|text| text.replace("\r\n", "\n")))
+        Ok(String::from_utf8(bytes).ok())
     }
 }
 

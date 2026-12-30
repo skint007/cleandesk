@@ -5,8 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{Halves, read_live, spawn_writer};
 use cleandesk_proto::{
-    Access, AgentToViewer, CLIPBOARD_LIMIT, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys,
-    write_msg,
+    Access, AgentToViewer, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys, write_msg,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::info;
@@ -122,14 +121,9 @@ async fn session(
                     }
                     Some(ViewerToAgent::Ack) => flow.acknowledged(),
                     Some(ViewerToAgent::ShareClipboard(share)) => {
-                        desktop.clipboard.watch.send_replace(share);
+                        desktop.clipboard.share(share);
                     }
-                    Some(ViewerToAgent::Clipboard(text)) => {
-                        if text.len() <= CLIPBOARD_LIMIT && *desktop.clipboard.watch.borrow() {
-                            // Only the newest matters, so there is no point in waiting for a busy clipboard.
-                            let _ = desktop.clipboard.set.try_send(text);
-                        }
-                    }
+                    Some(ViewerToAgent::Clipboard(text)) => desktop.clipboard.set(text),
                     Some(ViewerToAgent::SelectScreen(screen)) => {
                         // What is held belongs to the old screen.
                         for event in held.track(InputEvent::ReleaseAll) {
@@ -142,10 +136,8 @@ async fn session(
                     Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                     None => break Ok("the viewer left"),
                 },
-                Some(text) = desktop.clipboard.copied.recv() => {
-                    if *desktop.clipboard.watch.borrow() {
-                        let _ = tx.send(AgentToViewer::Clipboard(text)).await;
-                    }
+                text = desktop.clipboard.copied() => {
+                    let _ = tx.send(AgentToViewer::Clipboard(text)).await;
                 }
                 Ok(()) = desktop.screens.all.changed() => {
                     let all = desktop.screens.all.borrow_and_update().clone();

@@ -55,14 +55,12 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
             }
         }
     });
-    let (clipboard, mut backend) = Clipboard::new();
+    let (clipboard, backend) = Clipboard::new();
     tokio::spawn(async move {
         let mut count = 0;
-        while let Some(text) = backend.set.recv().await {
+        while let Some(text) = backend.received().await {
             count += 1;
-            if backend.copied.send(format!("remote {count} {text}")).await.is_err() {
-                return;
-            }
+            backend.copied(format!("remote {count} {text}"));
         }
     });
     Desktop { frames, input, clipboard, screens: screens_side, marks }
