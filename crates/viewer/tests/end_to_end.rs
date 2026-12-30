@@ -8,9 +8,9 @@ use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_proto::net;
 use cleandesk_proto::{
     Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, FileRequest,
-    InputEvent, Login, LoginReply, Mark, MarkColor, Purpose, SESSION_VERSION, Secret, ServerSettings,
-    ServerToAgent, ServerToViewer, Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys, read_msg,
-    write_msg,
+    InputEvent, Login, LoginReply, Mark, MarkColor, Purpose, SESSION_VERSION, Secret, ServerSetting,
+    ServerSettings, ServerToAgent, ServerToViewer, Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys,
+    read_msg, write_msg,
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event, join};
@@ -610,7 +610,7 @@ async fn inviting_someone_and_making_them_an_admin() {
         ViewerToServer::SetAdmin { person: you.id.clone(), admin: true },
         ViewerToServer::CreateCode(Purpose::Person),
         ViewerToServer::RemovePerson { person: you.id.clone() },
-        ViewerToServer::ChangeSettings(ServerSettings::default()),
+        ViewerToServer::ChangeSetting(ServerSetting::OfferUpdates(false)),
     ] {
         anna.send(request);
         assert!(rejected(&mut anna).await.contains("only an admin"));
@@ -665,8 +665,7 @@ async fn owners_share_their_computer() {
     let shared = device_where(&mut guest, |d| d.online).await;
     assert_eq!(shared.owner, None);
 
-    let settings = ServerSettings { members_share: false, ..ServerSettings::default() };
-    admin.send(ViewerToServer::ChangeSettings(settings));
+    admin.send(ViewerToServer::ChangeSetting(ServerSetting::MembersShare(false)));
     message(&mut anna, |message| matches!(message, ServerToViewer::You(you) if !you.may_share).then_some(()))
         .await;
     anna.send(share(false));

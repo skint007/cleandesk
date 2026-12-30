@@ -11,11 +11,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::info;
 
 /// Answers the one request that such a connection is for. `folder` has the files as
-/// `packaging/release.sh` puts them there. `None` if there are none to be had.
-pub async fn serve(folder: Option<&Path>, (mut reader, mut writer): Halves) -> Result<()> {
+/// `packaging/release.sh` puts them there. `offered` says
+/// whether there are any to be had, at the time of the request.
+pub async fn serve(
+    folder: &Path,
+    offered: impl Fn() -> Result<bool>,
+    (mut reader, mut writer): Halves,
+) -> Result<()> {
     let request = tokio::time::timeout(PEER_TIMEOUT, read_msg(&mut reader, CONTROL_LIMIT))
         .await
         .context("no request within the time limit")??;
+    let folder = offered()?.then_some(folder);
     match request {
         UpdateRequest::Latest => {
             let latest = match folder {

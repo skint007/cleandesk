@@ -1,6 +1,8 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
-use cleandesk_proto::{Device, Person, Purpose, Secret, ServerInfo, ViewerToServer, You};
+use cleandesk_proto::{
+    Device, Person, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings, ViewerToServer, You,
+};
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 use tokio::sync::oneshot;
 
@@ -359,7 +361,7 @@ impl App {
         let Some(Code { purpose: Purpose::Computer, code, minutes }) = &self.code else { return };
         show_code(ui, code, *minutes);
         let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
-        let options = format!("--server {server} --code {}", code.expose());
+        let options = format!("--server {} --code {}", quoted(server), code.expose());
         let commands = [
             ("Linux, from the package", format!("cleandesk-agent setup {options}")),
             (
@@ -436,12 +438,8 @@ impl App {
                 .labelled_by(label.id);
         });
         ui.weak("For inviting people and adding computers. Each code works once.");
-        if new != settings {
-            // Not after the server's answer, or a second click in the meantime would undo the first one.
-            if let Some(server) = &mut self.server {
-                server.settings = new.clone();
-            }
-            self.send(ViewerToServer::ChangeSettings(new));
+        for setting in changes(&settings, &new) {
+            self.send(ViewerToServer::ChangeSetting(setting));
         }
 
         section(ui, "Versions");
@@ -486,6 +484,28 @@ fn show_code(ui: &mut Ui, code: &Secret, minutes: u32) {
     ui.weak(format!("Works once, within {}.", duration(i64::from(minutes) * 60)));
 }
 
+/// Only what the user has changed, because another admin can be changing the rest.
+fn changes(old: &ServerSettings, new: &ServerSettings) -> Vec<ServerSetting> {
+    let ServerSettings { offer_updates, code_minutes, members_share } = *new;
+    let mut changes = Vec::new();
+    if offer_updates != old.offer_updates {
+        changes.push(ServerSetting::OfferUpdates(offer_updates));
+    }
+    if code_minutes != old.code_minutes {
+        changes.push(ServerSetting::CodeMinutes(code_minutes));
+    }
+    if members_share != old.members_share {
+        changes.push(ServerSetting::MembersShare(members_share));
+    }
+    changes
+}
+
+/// For a command. Some shells look for files if there are brackets, as in IPv6 addresses.
+fn quoted(server: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".:-_".contains(c);
+    if server.chars().all(plain) { server.to_owned() } else { format!("\"{server}\"") }
+}
+
 fn is_older(version: &str, latest: Option<&str>) -> bool {
     let parse = |version: &str| version.parse::<cleandesk_update::Version>().ok();
     latest.and_then(parse).zip(parse(version)).is_some_and(|(latest, version)| version < latest)
@@ -512,6 +532,20 @@ mod tests {
         assert_eq!(duration(15 * 60), "15 minutes");
         assert_eq!(duration(3600), "1 hour");
         assert_eq!(duration(7 * 86400), "7 days");
+    }
+
+    #[test]
+    fn only_changed_settings_are_sent() {
+        let old = ServerSettings::default();
+        assert_eq!(changes(&old, &old), []);
+        let new = ServerSettings { code_minutes: 15, ..old.clone() };
+        assert_eq!(changes(&old, &new), [ServerSetting::CodeMinutes(15)]);
+    }
+
+    #[test]
+    fn addresses_survive_a_shell() {
+        assert_eq!(quoted("home-server:7420"), "home-server:7420");
+        assert_eq!(quoted("[fd7a:115c:a1e0::1]:7420"), "\"[fd7a:115c:a1e0::1]:7420\"");
     }
 
     #[test]

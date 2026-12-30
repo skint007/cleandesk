@@ -185,6 +185,8 @@ impl App {
                 Event::Disconnected(reason) => {
                     self.link = Link::Down(reason);
                     self.requested = None;
+                    // What they ask for would get lost.
+                    self.dialog = None;
                 }
                 Event::Refused(reason) => {
                     self.directory = None;
