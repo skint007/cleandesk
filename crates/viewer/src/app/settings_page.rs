@@ -1,16 +1,22 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
-use cleandesk_proto::{Device, Person, Purpose, Secret, ServerInfo, ViewerToServer, You};
-use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
+use cleandesk_proto::{Device, Person, PersonId, Purpose, Secret, ServerInfo, ViewerToServer};
+use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, vec2};
 use tokio::sync::oneshot;
 
-use super::{App, Dialog, Link, last_seen, now, primary_button};
-use crate::directory;
+use super::{App, Dialog, Link, last_seen, now};
+use crate::icons::{self, Icon};
 use crate::shortcuts::Shortcuts;
-use crate::{Settings, updates};
+use crate::theme::{Palette, medium};
+use crate::widgets::{
+    self, copyable, danger, navigation, paint_icon, primary, segments, setting, settings_start, switch,
+};
+use crate::{Settings, directory, updates};
 
 /// Of an invite code as it is shown, such as `7k3m-9p2x`.
 const CODE_LENGTH: usize = 9;
+/// Lines get hard to follow if they are longer.
+const WIDTH: f32 = 620.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -22,21 +28,30 @@ pub(super) enum Page {
 }
 
 impl Page {
+    const ALL: [Self; 5] = [Self::Connection, Self::Sharing, Self::People, Self::AddComputer, Self::Server];
+
     fn title(self) -> &'static str {
         match self {
-            Self::Connection => "Connection",
+            Self::Connection => "Connection and profile",
             Self::Sharing => "Sharing your PC",
-            Self::People => "People",
-            Self::AddComputer => "Add computer",
+            Self::People => "People and invites",
+            Self::AddComputer => "Add a computer",
             Self::Server => "Server",
         }
     }
 
-    fn all(admin: bool) -> &'static [Self] {
-        match admin {
-            true => &[Self::Connection, Self::Sharing, Self::People, Self::AddComputer, Self::Server],
-            false => &[Self::Connection, Self::Sharing],
+    fn icon(self) -> Icon {
+        match self {
+            Self::Connection => icons::PERSON,
+            Self::Sharing => icons::SHARE,
+            Self::People => icons::PEOPLE,
+            Self::AddComputer => icons::PLUS,
+            Self::Server => icons::SERVER,
         }
+    }
+
+    fn for_admins(self) -> bool {
+        matches!(self, Self::People | Self::AddComputer | Self::Server)
     }
 }
 
@@ -46,6 +61,21 @@ pub(super) struct Form {
     /// An access token or an invite code.
     pub key: String,
     pub name: String,
+    /// Showing the field for another key, although there is one already.
+    another_key: bool,
+}
+
+impl Form {
+    pub fn new(settings: Option<&Settings>) -> Self {
+        let Some(Settings { server, name, .. }) = settings else { return Self::default() };
+        Self { server: server.clone(), name: name.clone(), ..Self::default() }
+    }
+
+    fn key_field(&mut self) -> egui::TextEdit<'_> {
+        // A code works only once, and is typed by hand.
+        let hidden = self.key.trim().len() > CODE_LENGTH;
+        egui::TextEdit::singleline(&mut self.key).password(hidden)
+    }
 }
 
 /// Exchanging an invite code for an access token.
@@ -63,6 +93,27 @@ pub(super) struct Code {
     pub minutes: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum System {
+    Linux,
+    Windows,
+    Mac,
+}
+
+/// What the pages remember while they are open.
+pub(super) struct State {
+    /// Whose details are shown.
+    person: Option<PersonId>,
+    system: System,
+    unattended: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { person: None, system: System::Linux, unattended: false }
+    }
+}
+
 impl App {
     /// All there is to see as long as there is no server to connect to.
     pub(super) fn show_welcome(&mut self, ui: &mut Ui) {
@@ -71,74 +122,129 @@ impl App {
             ui.set_max_width(360.0);
             ui.heading("Connect to your server");
             ui.add_space(12.0);
-            self.show_notice(ui);
             ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                self.show_form(ui, "Connect");
+                self.show_notice(ui);
+                let mut left = false;
+                let mut field = |ui: &mut Ui, title: &str, field: egui::TextEdit<'_>, explanation: &str| {
+                    let label = ui.label(title);
+                    left |= ui.add(field.margin(vec2(10.0, 7.0))).labelled_by(label.id).lost_focus();
+                    if !explanation.is_empty() {
+                        ui.label(RichText::new(explanation).small().weak());
+                    }
+                    ui.add_space(4.0);
+                };
+                let server = egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address");
+                field(ui, "Server", server, "");
+                let explanation = if self.settings.is_some() {
+                    "Leave this empty to keep the current one"
+                } else {
+                    "Ask an admin of the server for an invite code"
+                };
+                field(ui, "Invite code or access token", self.form.key_field(), explanation);
+                let name = egui::TextEdit::singleline(&mut self.form.name).char_limit(40);
+                field(ui, "Your name", name, "Shown to people when you ask to connect");
+                ui.add_space(4.0);
+                self.show_submit(ui, "Connect", left);
                 ui.add_space(8.0);
-                ui.weak(version());
+                ui.label(RichText::new(version()).small().weak());
             });
         });
     }
 
-    pub(super) fn show_settings(&mut self, ui: &mut Ui, page: Page) {
-        let admin = self.is_admin();
-        // They may have been an admin until just now.
-        let mut page = if Page::all(admin).contains(&page) { page } else { Page::Connection };
-        let mut done = false;
-        ui.horizontal(|ui| {
-            ui.heading("Settings");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.button("Done").clicked());
-        });
-        ui.horizontal_wrapped(|ui| {
-            for option in Page::all(admin) {
-                if ui.selectable_value(&mut page, *option, option.title()).clicked() {
-                    self.notice = None;
-                }
-            }
-        });
-        ui.separator();
+    pub(super) fn open_settings(&mut self, page: Page) {
         self.page = Some(page);
-        self.show_notice(ui);
-        egui::ScrollArea::vertical().id_salt(page.title()).auto_shrink(false).show(ui, |ui| {
-            let link_up = matches!(self.link, Link::Up);
-            if page != Page::Connection && !link_up {
-                ui.label("This needs a connection to the server.");
-                return;
+        self.pages = State::default();
+        self.notice = None;
+        self.form = Form::new(self.settings.as_ref());
+    }
+
+    fn close_settings(&mut self) {
+        self.page = None;
+        self.notice = None;
+        self.code = None;
+    }
+
+    pub(super) fn show_settings(&mut self, ui: &mut Ui, page: Page) {
+        // They may have been an admin until just now.
+        let page = if page.for_admins() && !self.is_admin() { Page::Connection } else { page };
+        self.page = Some(page);
+        self.show_pages(ui, page);
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(0.0);
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(page.title()).auto_shrink(false).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(22, 18)).show(ui, |ui| {
+                    ui.set_max_width(WIDTH);
+                    ui.set_width(ui.available_width());
+                    self.show_page(ui, page);
+                });
+            });
+        });
+    }
+
+    /// The list on the left.
+    fn show_pages(&mut self, ui: &mut Ui, current: Page) {
+        let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 12));
+        egui::Panel::left("pages").resizable(false).exact_size(214.0).frame(frame).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if navigation(ui, icons::BACK, "Computers", false).clicked() {
+                self.close_settings();
             }
-            match page {
-                Page::Connection => self.show_connection(ui),
-                Page::Sharing => self.show_sharing(ui),
-                Page::People => self.show_people(ui),
-                Page::AddComputer => self.show_add_computer(ui),
-                Page::Server => self.show_server(ui),
+            ui.add_space(8.0);
+            let mut entries = |ui: &mut Ui, for_admins: bool| {
+                for page in Page::ALL.into_iter().filter(|page| page.for_admins() == for_admins) {
+                    if navigation(ui, page.icon(), page.title(), page == current).clicked() && page != current
+                    {
+                        self.notice = None;
+                        self.page = Some(page);
+                    }
+                }
+            };
+            entries(ui, false);
+            if self.you.as_ref().is_some_and(|you| you.admin) {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("For admins").small().weak());
+                });
+                entries(ui, true);
+            }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(version()).small().weak());
+                });
+            });
+        });
+    }
+
+    fn show_page(&mut self, ui: &mut Ui, page: Page) {
+        let link_up = matches!(self.link, Link::Up);
+        ui.horizontal(|ui| {
+            ui.heading(page.title());
+            if page == Page::People && link_up {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary("Invite someone")).clicked() {
+                        self.create_code(Purpose::Person);
+                    }
+                });
             }
         });
-        if done {
-            self.page = None;
-            self.notice = None;
-            self.code = None;
+        self.show_notice(ui);
+        if page != Page::Connection && !link_up {
+            ui.weak("This needs a connection to the server.");
+            return;
+        }
+        match page {
+            Page::Connection => self.show_connection(ui),
+            Page::Sharing => self.show_sharing(ui),
+            Page::People => self.show_people(ui),
+            Page::AddComputer => self.show_add_computer(ui),
+            Page::Server => self.show_server(ui),
         }
     }
 
-    fn show_form(&mut self, ui: &mut Ui, action: &str) {
-        let mut left = false;
-        let mut field = |ui: &mut Ui, title: &str, field: egui::TextEdit<'_>| {
-            let label = ui.label(title);
-            left |= ui.add(field).labelled_by(label.id).lost_focus();
-        };
-        let server = egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address");
-        field(ui, "Server", server);
-        // A code works only once, and is typed by hand.
-        let hidden = self.form.key.trim().len() > CODE_LENGTH;
-        let hint = if self.settings.is_some() { "Leave empty to keep the current one" } else { "" };
-        let key = egui::TextEdit::singleline(&mut self.form.key).password(hidden).hint_text(hint);
-        field(ui, "Invite code or access token", key);
-        ui.weak("Ask an admin of the server for an invite code");
-        field(ui, "Your name", egui::TextEdit::singleline(&mut self.form.name).char_limit(40));
-        ui.weak("Shown to people when you ask to connect to their computer");
-        ui.add_space(8.0);
-        let enter = left && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
+    /// The button that uses what is in the form. `left` says that the user has just left one of its fields.
+    fn show_submit(&mut self, ui: &mut Ui, action: &str, left: bool) {
         let key = match self.form.key.trim() {
             "" => self.settings.as_ref().map(|settings| settings.token.clone()),
             key => Some(Secret::from(key.to_owned())),
@@ -149,7 +255,8 @@ impl App {
             ui.label("Enter your name to use an invite code.");
         }
         let ready = !server.is_empty() && key.is_some() && !nameless && self.joining.is_none();
-        let submit = ui.add_enabled(ready, primary_button(action)).clicked() || (ready && enter);
+        let enter = left && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let submit = ui.add_enabled(ready, primary(action)).clicked() || (ready && enter);
         if self.joining.is_some() {
             ui.spinner();
         }
@@ -208,32 +315,62 @@ impl App {
     }
 
     fn show_connection(&mut self, ui: &mut Ui) {
-        if let Some(You { name, admin, .. }) = &self.you {
-            let role = if *admin { "an admin" } else { "a member" };
-            ui.label(format!("The server knows you as {name}, {role}."));
-        }
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(vec2(360.0, 0.0), Layout::top_down_justified(Align::Min), |ui| {
-            self.show_form(ui, "Save and reconnect");
+        const ROOM: f32 = 220.0;
+        settings_start(ui, "");
+        let mut left = false;
+        let mut field = |ui: &mut Ui, field: egui::TextEdit<'_>| {
+            left |= ui.add(field.desired_width(180.0).margin(vec2(10.0, 7.0))).lost_focus();
+        };
+        setting(ui, "Server", "", ROOM, |ui| {
+            field(ui, egui::TextEdit::singleline(&mut self.form.server).hint_text("Name or address"));
         });
-
-        section(ui, "When you connect to a computer");
-        let supported = self.shortcuts.as_ref().is_some_and(Shortcuts::supported);
-        if let Some(settings) = &mut self.settings {
-            let before = (settings.share_clipboard, settings.send_shortcuts, settings.pin_bar);
-            ui.checkbox(&mut settings.share_clipboard, "Share the clipboard while controlling");
-            ui.add_enabled_ui(supported, |ui| {
-                ui.checkbox(&mut settings.send_shortcuts, "Send shortcuts such as Alt+Tab to the computer")
-                    .on_disabled_hover_text("Needs a desktop with Wayland");
-            });
-            ui.checkbox(&mut settings.pin_bar, "Keep the bar open");
-            if before != (settings.share_clipboard, settings.send_shortcuts, settings.pin_bar) {
-                self.save_settings();
+        setting(ui, "Your name", "Shown to people when you ask to connect", ROOM, |ui| {
+            field(ui, egui::TextEdit::singleline(&mut self.form.name).char_limit(40));
+        });
+        let known = match &self.you {
+            Some(you) if you.admin => format!("As {}, an admin of this server", you.name),
+            Some(you) => format!("As {}. You see your own computers and those shared with you", you.name),
+            None => "Not right now".into(),
+        };
+        setting(ui, "Signed in", &known, ROOM, |ui| {
+            if self.form.another_key {
+                field(ui, self.form.key_field().hint_text("Code or token"));
+            } else if ui.button("Use another code or token").clicked() {
+                self.form.another_key = true;
             }
+        });
+        let saved = self.settings.as_ref();
+        let changed = saved.is_none_or(|saved| {
+            saved.server != self.form.server.trim() || saved.name != self.form.name.trim()
+        }) || !self.form.key.trim().is_empty();
+        if changed {
+            ui.add_space(12.0);
+            self.show_submit(ui, "Save and reconnect", left);
         }
 
-        section(ui, "About");
-        ui.label(version());
+        settings_start(ui, "In a session");
+        let supported = self.shortcuts.as_ref().is_some_and(Shortcuts::supported);
+        let Some(settings) = &mut self.settings else { return };
+        let mut changed = false;
+        let mut option = |ui: &mut Ui, title: &str, explanation: &str, enabled: bool, on: &mut bool| {
+            setting(ui, title, explanation, 38.0, |ui| {
+                ui.add_enabled_ui(enabled, |ui| changed |= switch(ui, on, title));
+            });
+        };
+        let explanation =
+            "Text that you copy on one side can be pasted on the other, while you are in control";
+        option(ui, "Share the clipboard", explanation, true, &mut settings.share_clipboard);
+        let explanation = if supported {
+            "Such as Alt+Tab, while you are in control"
+        } else {
+            "Such as Alt+Tab, while you are in control. This needs a desktop with Wayland"
+        };
+        option(ui, "Send shortcuts", explanation, supported, &mut settings.send_shortcuts);
+        let explanation = "Otherwise it hides until you move to the top";
+        option(ui, "Keep the bar open", explanation, true, &mut settings.pin_bar);
+        if changed {
+            self.save_settings();
+        }
     }
 
     fn show_sharing(&mut self, ui: &mut Ui) {
@@ -243,7 +380,7 @@ impl App {
         if own.is_empty() {
             ui.label("No computer on the server belongs to you yet.");
             ui.weak(if you.admin {
-                "Choose who owns a computer under Edit in the list of computers."
+                "Choose who owns a computer in its menu in the list of computers."
             } else {
                 "An admin can set that. Then you can choose here who may connect to it."
             });
@@ -253,94 +390,140 @@ impl App {
             ui.label("Only admins can share computers on this server.");
             return;
         }
-        ui.label("Choose who can see your computer and connect to it.");
-        ui.weak("Admins always can. If your computer asks first, you still decide each time.");
+        ui.weak(
+            "Choose who can see your computer and connect to it. Admins always can. If it asks first, you still \
+             decide each time.",
+        );
         for device in own {
-            section(ui, &device.name);
+            settings_start(ui, &device.name);
             let others: Vec<Person> =
                 self.people.iter().filter(|person| !person.admin && person.id != you.id).cloned().collect();
             if others.is_empty() {
+                ui.add_space(8.0);
                 ui.weak("There is nobody else to share it with.");
             }
             for person in others {
-                self.show_share(ui, &person, &device, &person.name);
-            }
-        }
-    }
-
-    /// Whether a computer is shared with someone, to be changed.
-    fn show_share(&self, ui: &mut Ui, person: &Person, device: &Device, label: &str) {
-        let mut shared = person.shared.contains(&device.id);
-        // Shows the change once the server has made it.
-        if ui.checkbox(&mut shared, label).changed() {
-            self.send(ViewerToServer::Share { device: device.id.clone(), person: person.id.clone(), shared });
-        }
-    }
-
-    fn show_people(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            if ui.add(primary_button("Invite someone")).clicked() {
-                self.create_code(Purpose::Person);
-            }
-            ui.weak("They only see the computers that you share with them.");
-        });
-        if let Some(Code { purpose: Purpose::Person, code, minutes }) = &self.code {
-            show_code(ui, code, *minutes);
-            let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
-            ui.label(format!("They enter it in the CleanDesk viewer, with {server} as the server."));
-        }
-        let you = self.you.as_ref().map(|you| you.id.clone());
-        for person in self.people.clone() {
-            egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&person.name).strong().size(15.0));
-                    if Some(&person.id) == you.as_ref() {
-                        ui.weak("you");
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Remove").clicked() {
-                            self.dialog = Some(Dialog::RemovePerson(person.clone()));
-                        }
-                        let mut admin = person.admin;
-                        egui::ComboBox::from_id_salt(("role", &person.id))
-                            .selected_text(role(admin))
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for option in [false, true] {
-                                    ui.selectable_value(&mut admin, option, role(option));
-                                }
-                            });
-                        if admin != person.admin {
-                            self.dialog = Some(Dialog::SetAdmin(person.clone(), admin));
+                setting(ui, &person.name, "", 38.0, |ui| {
+                    ui.push_id((&device.id, &person.id), |ui| {
+                        let mut shared = person.shared.contains(&device.id);
+                        if switch(ui, &mut shared, &format!("{} can connect to {}", person.name, device.name))
+                        {
+                            self.share(&device, &person, shared);
                         }
                     });
                 });
-                if person.admin {
-                    ui.weak("Can connect to every computer");
-                    return;
-                }
-                let own = |device: &Device| device.owner.as_ref() == Some(&person.id);
-                let count = self.devices.iter().filter(|d| own(d) || person.shared.contains(&d.id)).count();
-                let title = match count {
-                    0 => "No computers".to_owned(),
-                    1 => "1 computer".to_owned(),
-                    _ => format!("{count} computers"),
-                };
-                egui::CollapsingHeader::new(title).id_salt(("computers", &person.id)).show(ui, |ui| {
-                    if self.devices.is_empty() {
-                        ui.weak("There are no computers on the server yet.");
-                    }
-                    for device in &self.devices {
-                        if own(device) {
-                            ui.add_enabled(false, egui::Checkbox::new(&mut true, &device.name))
-                                .on_disabled_hover_text("This is their own computer");
-                        } else {
-                            self.show_share(ui, &person, device, &device.name);
+            }
+        }
+    }
+
+    fn share(&self, device: &Device, person: &Person, shared: bool) {
+        // Shows the change once the server has made it.
+        self.send(ViewerToServer::Share { device: device.id.clone(), person: person.id.clone(), shared });
+    }
+
+    fn show_people(&mut self, ui: &mut Ui) {
+        if let Some(Code { purpose: Purpose::Person, code, minutes }) = &self.code {
+            let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
+            copyable(ui, code.expose(), 26.0);
+            let text = format!(
+                "Works once, for {}. They enter it in the CleanDesk viewer, with {server} as the server. Then choose \
+                 here what they can connect to.",
+                duration(i64::from(*minutes) * 60)
+            );
+            ui.label(RichText::new(text).small().weak());
+        }
+        settings_start(ui, "");
+        for person in self.people.clone() {
+            self.show_person(ui, &person);
+        }
+    }
+
+    fn show_person(&mut self, ui: &mut Ui, person: &Person) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let palette = Palette::of(ui);
+        let open = self.pages.person.as_ref() == Some(&person.id);
+        let own = |device: &Device| device.owner.as_ref() == Some(&person.id);
+        let count = self.devices.iter().filter(|d| own(d) || person.shared.contains(&d.id)).count();
+        let summary = match count {
+            _ if person.admin => "Admin".to_owned(),
+            0 => "No computers".to_owned(),
+            1 => "1 computer".to_owned(),
+            _ => format!("{count} computers"),
+        };
+        let you = self.you.as_ref().is_some_and(|you| you.id == person.id);
+        let name = if you { format!("{} (you)", person.name) } else { person.name.clone() };
+
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+        let row = ui.interact(rect, ui.scope_id().with(("person", &person.id)), Sense::click());
+        row.widget_info(|| {
+            let label = format!("{name}, {summary}");
+            egui::WidgetInfo::selected(egui::Role::Button, true, open, label)
+        });
+        if row.hovered() || row.has_focus() {
+            ui.painter().rect_filled(rect, 6.0, palette.panel);
+        }
+        let icon = if open { icons::EXPANDED } else { icons::CLOSED };
+        paint_icon(ui, rect.left_center() + vec2(13.0, 0.0), icon, palette.dim);
+        let at = rect.left_center() + vec2(34.0, 0.0);
+        ui.painter().text(at, egui::Align2::LEFT_CENTER, &name, medium(15.0), palette.text);
+        let at = rect.right_center() - vec2(4.0, 0.0);
+        let font = egui::FontId::proportional(14.0);
+        ui.painter().text(at, egui::Align2::RIGHT_CENTER, &summary, font, palette.dim);
+        if row.clicked() {
+            self.pages.person = (!open).then(|| person.id.clone());
+        }
+        if open {
+            let margin = egui::Margin { left: 34, right: 4, top: 4, bottom: 16 };
+            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.push_id(&person.id, |ui| self.show_details(ui, person));
+            });
+        }
+        let bottom = ui.min_rect().bottom();
+        widgets::line(ui, rect.left(), rect.right(), bottom);
+    }
+
+    fn show_details(&mut self, ui: &mut Ui, person: &Person) {
+        let last_admin = person.admin && self.people.iter().filter(|person| person.admin).count() < 2;
+        ui.horizontal(|ui| {
+            let mut admin = person.admin;
+            ui.add_enabled_ui(!last_admin, |ui| {
+                segments(ui, &mut admin, &[(false, "Member"), (true, "Admin")]);
+            });
+            if admin != person.admin {
+                self.dialog = Some(Dialog::SetAdmin(person.clone(), admin));
+            }
+            if last_admin {
+                ui.label(RichText::new("The only admin, so this cannot change").small().weak());
+            }
+        });
+        if person.admin {
+            ui.weak("Can connect to every computer.");
+        } else if self.devices.is_empty() {
+            ui.weak("There are no computers on the server yet.");
+        } else {
+            ui.weak("Can connect to:");
+            let columns = ((ui.available_width() / 190.0) as usize).max(1);
+            egui::Grid::new("computers").num_columns(columns).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+                for (index, device) in self.devices.iter().enumerate() {
+                    if device.owner.as_ref() == Some(&person.id) {
+                        ui.add_enabled(false, egui::Checkbox::new(&mut true, &device.name))
+                            .on_disabled_hover_text("This is their own computer");
+                    } else {
+                        let mut shared = person.shared.contains(&device.id);
+                        if ui.checkbox(&mut shared, &device.name).changed() {
+                            self.share(device, person, shared);
                         }
                     }
-                });
+                    if (index + 1) % columns == 0 {
+                        ui.end_row();
+                    }
+                }
             });
+        }
+        if !last_admin && danger(ui, &format!("Remove {}", person.name)).clicked() {
+            self.dialog = Some(Dialog::RemovePerson(person.clone()));
         }
     }
 
@@ -350,80 +533,84 @@ impl App {
     }
 
     fn show_add_computer(&mut self, ui: &mut Ui) {
-        ui.label(
-            "Install CleanDesk on the computer, then create a code and run the command for its system there.",
-        );
-        if ui.add(primary_button("Create a code")).clicked() {
+        let Some(Code { purpose: Purpose::Computer, code, minutes }) = &self.code else {
+            ui.weak(
+                "Install CleanDesk on the computer that you want to reach. Then create a code for it here.",
+            );
+            ui.add_space(4.0);
+            if ui.add(primary("Create a code")).clicked() {
+                self.create_code(Purpose::Computer);
+            }
+            return;
+        };
+        let valid = duration(i64::from(*minutes) * 60);
+        ui.weak(format!(
+            "Run this on the computer that you want to reach. The code works once, for {valid}."
+        ));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let systems = [(System::Linux, "Linux"), (System::Windows, "Windows"), (System::Mac, "Mac")];
+            segments(ui, &mut self.pages.system, &systems);
+            let hint = match self.pages.system {
+                System::Linux => "With the package installed",
+                System::Windows => "In a terminal, as an administrator",
+                System::Mac => "In a copy of the source code",
+            };
+            ui.label(RichText::new(hint).small().weak());
+        });
+        let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
+        let unattended = if self.pages.unattended { " --unattended" } else { "" };
+        let options = format!("--server {server} --code {}{unattended}", code.expose());
+        let commands: &[String] = &match self.pages.system {
+            System::Linux => vec![format!("cleandesk-agent setup {options}")],
+            System::Windows => {
+                vec![format!("cleandesk-agent.exe enroll {options}"), "cleandesk-agent.exe install".into()]
+            }
+            System::Mac => vec![
+                format!("cargo run --release -p cleandesk-agent -- enroll {options}"),
+                "packaging/macos/install.sh".into(),
+            ],
+        };
+        for command in commands {
+            copyable(ui, command, 14.0);
+        }
+        settings_start(ui, "");
+        let title = "Let people in without asking";
+        setting(ui, title, "For computers that nobody sits at", 38.0, |ui| {
+            switch(ui, &mut self.pages.unattended, title);
+        });
+        ui.add_space(12.0);
+        if ui.button("Create another code").clicked() {
             self.create_code(Purpose::Computer);
         }
-        let Some(Code { purpose: Purpose::Computer, code, minutes }) = &self.code else { return };
-        show_code(ui, code, *minutes);
-        let server = self.settings.as_ref().map(|settings| settings.server.as_str()).unwrap_or_default();
-        let options = format!("--server {server} --code {}", code.expose());
-        let commands = [
-            ("Linux, from the package", format!("cleandesk-agent setup {options}")),
-            (
-                "Windows, as an administrator",
-                format!("cleandesk-agent.exe enroll {options}\ncleandesk-agent.exe install"),
-            ),
-            (
-                "Mac, from a copy of the source code",
-                format!(
-                    "cargo run --release -p cleandesk-agent -- enroll {options}\npackaging/macos/install.sh"
-                ),
-            ),
-        ];
-        for (system, command) in commands {
-            section(ui, system);
-            ui.horizontal(|ui| {
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(command.clone());
-                }
-                ui.add(egui::Label::new(RichText::new(command).monospace()).wrap());
-            });
-        }
-        ui.add_space(8.0);
-        // The normal font would draw the two dashes as one.
-        ui.horizontal_wrapped(|ui| {
-            ui.weak(
-                "To allow connections without someone approving them, add this to the command with the code:",
-            );
-            ui.label(RichText::new("--unattended").monospace());
-        });
     }
 
     fn show_server(&mut self, ui: &mut Ui) {
         let Some(ServerInfo { version, address, started, update, settings }) = self.server.clone() else {
             return;
         };
-        egui::Grid::new("status").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
-            let running = duration(now() - started);
-            let update = update.clone().unwrap_or_else(|| "None".into());
-            for (name, value) in [
-                ("Version", version),
-                ("Address", address),
-                ("Running for", running),
-                ("Latest published update", update),
-            ] {
-                ui.weak(name);
-                ui.label(value);
-                ui.end_row();
-            }
-        });
+        ui.add_space(4.0);
+        egui::Grid::new("status").num_columns(2).min_row_height(20.0).spacing(vec2(22.0, 4.0)).show(
+            ui,
+            |ui| {
+                let running = format!("{version}, running for {}", duration(now() - started));
+                let update = update.clone().unwrap_or_else(|| "None published".into());
+                for (name, value) in [("Address", address), ("Version", running), ("Latest update", update)] {
+                    ui.weak(name);
+                    ui.label(value);
+                    ui.end_row();
+                }
+            },
+        );
 
         let mut new = settings.clone();
-        section(ui, "Settings");
-        ui.checkbox(&mut new.offer_updates, "Offer updates to computers");
-        ui.weak(
-            "Turn this off to stop a bad version from spreading. Computers that need an update to understand the \
-             server stay offline until it is on again.",
-        );
-        ui.add_space(4.0);
-        ui.checkbox(&mut new.members_share, "Members can share their own computers");
-        ui.weak("If this is off, only admins choose who can connect to what. What is shared already stays.");
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let label = ui.label("New codes are valid for");
+        settings_start(ui, "");
+        let title = "Offer updates to computers";
+        let explanation = "Turn this off to stop a bad version from spreading. Computers that need an update to \
+                           understand the server stay offline until it is on again.";
+        setting(ui, title, explanation, 38.0, |ui| switch(ui, &mut new.offer_updates, title));
+        let title = "How long new codes are valid";
+        setting(ui, title, "For inviting people and adding computers", 130.0, |ui| {
             egui::ComboBox::from_id_salt("code_minutes")
                 .selected_text(duration(i64::from(new.code_minutes) * 60))
                 .show_ui(ui, |ui| {
@@ -431,11 +618,12 @@ impl App {
                         let text = duration(i64::from(minutes) * 60);
                         ui.selectable_value(&mut new.code_minutes, minutes, text);
                     }
-                })
-                .response
-                .labelled_by(label.id);
+                });
         });
-        ui.weak("For inviting people and adding computers. Each code works once.");
+        let title = "Members can share their own computers";
+        let explanation =
+            "If this is off, only admins choose who can connect to what. What is shared already stays.";
+        setting(ui, title, explanation, 38.0, |ui| switch(ui, &mut new.members_share, title));
         if new != settings {
             // Not after the server's answer, or a second click in the meantime would undo the first one.
             if let Some(server) = &mut self.server {
@@ -444,46 +632,22 @@ impl App {
             self.send(ViewerToServer::ChangeSettings(new));
         }
 
-        section(ui, "Versions");
-        egui::Grid::new("versions").num_columns(3).striped(true).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
-            for device in &self.devices {
-                ui.label(&device.name);
-                match &device.version {
-                    None => ui.weak("Unknown"),
-                    Some(version) if is_older(version, update.as_deref()) => ui
-                        .label(RichText::new(version).color(ui.visuals().warn_fg_color))
-                        .on_hover_text("There is a newer one"),
-                    Some(version) => ui.label(version),
-                };
-                ui.weak(if device.online { "Online".into() } else { last_seen(device.last_seen, now()) });
-                ui.end_row();
-            }
-        });
+        settings_start(ui, "Versions");
+        for device in &self.devices {
+            let seen = if device.online { "Online".into() } else { last_seen(device.last_seen, now()) };
+            setting(ui, &device.name, &seen, 100.0, |ui| match &device.version {
+                None => ui.weak("Unknown"),
+                Some(version) if is_older(version, update.as_deref()) => ui
+                    .label(RichText::new(version).color(Palette::of(ui).warning))
+                    .on_hover_text("There is a newer one"),
+                Some(version) => ui.label(version),
+            });
+        }
     }
 }
 
 fn version() -> String {
-    format!("CleanDesk viewer {}", updates::version())
-}
-
-fn role(admin: bool) -> &'static str {
-    if admin { "Admin" } else { "Member" }
-}
-
-fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(12.0);
-    ui.label(RichText::new(title).strong());
-}
-
-fn show_code(ui: &mut Ui, code: &Secret, minutes: u32) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(code.expose()).monospace().size(24.0));
-        if ui.button("Copy").clicked() {
-            ui.ctx().copy_text(code.expose().to_owned());
-        }
-    });
-    ui.weak(format!("Works once, within {}.", duration(i64::from(minutes) * 60)));
+    format!("CleanDesk {}", updates::version())
 }
 
 fn is_older(version: &str, latest: Option<&str>) -> bool {

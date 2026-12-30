@@ -1,13 +1,16 @@
 //! The window. Everything here runs on the UI thread; [`crate::directory`] and [`crate::session`]
 //! do the waiting.
 
+mod main_page;
 mod settings_page;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cleandesk_proto::{Access, Device, Person, PersonId, ServerInfo, ServerToViewer, ViewerToServer, You};
+use cleandesk_proto::{
+    Access, Device, DeviceId, Person, PersonId, ServerInfo, ServerToViewer, ViewerToServer, You, net,
+};
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
@@ -23,8 +26,9 @@ use crate::pointer::{Pointer, normalize};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::updates::{self, News, Updates};
-use crate::{Settings, Wake, window};
-use settings_page::{Code, Form, Joining, Page};
+use crate::widgets::{note, primary};
+use crate::{Settings, Wake, theme, window};
+use settings_page::{Code, Form, Joining, Page, State};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
@@ -39,6 +43,7 @@ pub struct App {
     form: Form,
     /// `None` while showing the directory.
     page: Option<Page>,
+    pages: State,
     joining: Option<Joining>,
     directory: Option<Directory>,
     updates: Option<Updates>,
@@ -49,6 +54,8 @@ pub struct App {
     /// Only for admins.
     server: Option<ServerInfo>,
     code: Option<Code>,
+    /// The computer that we run on, if it is one of them.
+    here: Option<DeviceId>,
     filter: String,
     /// The computer we asked the server to connect us to.
     requested: Option<Device>,
@@ -108,13 +115,7 @@ struct Fps {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, settings_path: PathBuf, grab: Grab) -> Self {
-        cc.egui_ctx.all_styles_mut(|style| {
-            style.spacing.button_padding = vec2(12.0, 6.0);
-            style.spacing.item_spacing = vec2(8.0, 8.0);
-            style.spacing.interact_size.y = 30.0;
-            // The icons of a session's bar are explained this way.
-            style.interaction.tooltip_delay = 0.15;
-        });
+        theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load(&settings_path);
         let wake: Wake = Arc::new(move || ctx.request_repaint());
@@ -126,11 +127,8 @@ impl App {
             wake,
             grab,
             settings_path,
-            form: Form {
-                server: settings.as_ref().map(|s| s.server.clone()).unwrap_or_default(),
-                key: String::new(),
-                name: settings.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
-            },
+            form: Form::new(settings.as_ref()),
+            pages: State::default(),
             page: None,
             joining: None,
             settings,
@@ -142,6 +140,7 @@ impl App {
             people: Vec::new(),
             server: None,
             code: None,
+            here: None,
             filter: String::new(),
             requested: None,
             notice: None,
@@ -194,7 +193,13 @@ impl App {
                     self.dialog = None;
                 }
                 Event::Message(ServerToViewer::Ping) => {}
-                Event::Message(ServerToViewer::Directory(devices)) => self.devices = devices,
+                Event::Message(ServerToViewer::Directory(devices)) => {
+                    let here = |device: &&Device| {
+                        device.address.as_ref().is_some_and(|address| net::is_this_computer(address))
+                    };
+                    self.here = devices.iter().find(here).map(|device| device.id.clone());
+                    self.devices = devices;
+                }
                 Event::Message(ServerToViewer::You(you)) => {
                     if !you.admin {
                         (self.server, self.code, self.dialog) = (None, None, None);
@@ -211,6 +216,7 @@ impl App {
                     if let Some(requested) = self.requested.take_if(|r| r.id == device) {
                         let name = self.settings.as_ref().map(|s| s.name.clone()).unwrap_or_default();
                         let session = Session::open(address, ticket, name, self.wake.clone());
+                        self.filter.clear();
                         self.remote = Some(Remote::new(requested.name, session, self.wake.clone()));
                     }
                 }
@@ -221,145 +227,6 @@ impl App {
                 }
             }
         }
-    }
-
-    fn show_directory(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Computers");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Settings").clicked() {
-                    self.page = Some(Page::Connection);
-                    self.notice = None;
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter").desired_width(180.0));
-            });
-        });
-        self.show_notice(ui);
-        match &self.link {
-            Link::Up => {}
-            Link::Connecting => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Connecting to the server");
-                });
-                return;
-            }
-            Link::Down(reason) => {
-                banner(ui, &format!("Server connection lost, retrying. {reason}"));
-            }
-        }
-        if self.devices.is_empty() {
-            if matches!(self.link, Link::Up) && !self.is_admin() {
-                ui.add_space(24.0);
-                ui.label("No computers have been shared with you yet.");
-            } else if matches!(self.link, Link::Up) {
-                ui.add_space(24.0);
-                ui.label("No computers yet.");
-                if ui.add(primary_button("Add a computer")).clicked() {
-                    self.page = Some(Page::AddComputer);
-                }
-            }
-            return;
-        }
-
-        let filter = self.filter.trim().to_lowercase();
-        let shown: Vec<Device> = self
-            .devices
-            .iter()
-            .filter(|d| d.name.to_lowercase().contains(&filter) || d.os.to_lowercase().contains(&filter))
-            .cloned()
-            .collect();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if shown.is_empty() {
-                ui.label("No computer matches the filter.");
-            }
-            for (title, online) in [("Connectable", true), ("Offline", false)] {
-                let group: Vec<_> = shown.iter().filter(|d| d.online == online).collect();
-                if group.is_empty() {
-                    continue;
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("{title} ({})", group.len())).strong());
-                for device in group {
-                    self.show_device(ui, device);
-                }
-            }
-        });
-    }
-
-    fn show_device(&mut self, ui: &mut Ui, device: &Device) {
-        let link_up = matches!(self.link, Link::Up);
-        egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
-                if device.online {
-                    ui.painter().circle_filled(dot.center(), 5.0, online_color(ui));
-                } else {
-                    let stroke = egui::Stroke::new(1.5, ui.visuals().weak_text_color());
-                    ui.painter().circle_stroke(dot.center(), 4.5, stroke);
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new(&device.name).strong().size(15.0));
-                    let status =
-                        if device.online { "Online".to_owned() } else { last_seen(device.last_seen, now()) };
-                    ui.weak(format!("{status} · {}", device.os));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.requested.as_ref().is_some_and(|r| r.id == device.id) {
-                        ui.spinner();
-                    }
-                    let can_connect = device.online && link_up && self.requested.is_none();
-                    if ui.add_enabled(can_connect, primary_button("Connect")).clicked() {
-                        self.notice = None;
-                        self.requested = Some(device.clone());
-                        self.send(ViewerToServer::Connect { device: device.id.clone() });
-                    }
-                    if self.is_admin() {
-                        self.show_device_controls(ui, device, link_up);
-                    } else {
-                        ui.weak(access_label(device.access));
-                    }
-                });
-            });
-        });
-    }
-
-    fn show_device_controls(&mut self, ui: &mut Ui, device: &Device, enabled: bool) {
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.menu_button("Edit", |ui| {
-                if ui.button("Rename").clicked() {
-                    self.dialog = Some(Dialog::Rename(device.clone(), device.name.clone()));
-                    ui.close();
-                }
-                if ui.button("Owner").clicked() {
-                    self.dialog = Some(Dialog::SetOwner(device.clone(), device.owner.clone()));
-                    ui.close();
-                }
-                if ui.button("Remove from directory").clicked() {
-                    self.dialog = Some(Dialog::Remove(device.clone()));
-                    ui.close();
-                }
-            });
-            if device.locked {
-                let label = egui::Button::new("Ask first").min_size(vec2(130.0, 0.0));
-                ui.add_enabled(false, label)
-                    .on_disabled_hover_text("Chosen at that computer. Only someone there can change it.");
-                return;
-            }
-            let mut access = device.access;
-            egui::ComboBox::from_id_salt(&device.id)
-                .selected_text(access_label(access))
-                .width(130.0)
-                .show_ui(ui, |ui| {
-                    for option in [Access::Ask, Access::Unattended] {
-                        ui.selectable_value(&mut access, option, access_label(option));
-                    }
-                });
-            if access != device.access {
-                self.send(ViewerToServer::SetAccess { device: device.id.clone(), access });
-            }
-        });
     }
 
     fn show_dialog(&mut self, ctx: &egui::Context) {
@@ -378,7 +245,7 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         let ready = !name.trim().is_empty();
-                        if ui.add_enabled(ready, primary_button("Rename")).clicked() || (ready && enter) {
+                        if ui.add_enabled(ready, primary("Rename")).clicked() || (ready && enter) {
                             request = Some(ViewerToServer::Rename {
                                 device: device.id.clone(),
                                 name: name.trim().to_owned(),
@@ -411,7 +278,7 @@ impl App {
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.add(primary_button("Save")).clicked() {
+                        if ui.add(primary("Save")).clicked() {
                             let (device, owner) = (device.id.clone(), owner.clone());
                             request = Some(ViewerToServer::SetOwner { device, owner });
                         }
@@ -461,17 +328,21 @@ impl App {
 
     fn show_notice(&mut self, ui: &mut Ui) {
         if let Some(notice) = &self.notice {
-            banner(ui, notice);
+            note(ui, true, |ui| _ = ui.add(egui::Label::new(notice).wrap()));
         }
         match self.updates.as_ref().and_then(Updates::news) {
             None => {}
             Some(News::Available(version)) => {
-                ui.weak(format!("CleanDesk {version} is available. Update it the way you installed it."));
+                let text = format!("CleanDesk {version} is available. Update it the way you installed it.");
+                note(ui, false, |ui| _ = ui.add(egui::Label::new(text).wrap()));
             }
             Some(News::Installed) => {
-                ui.horizontal(|ui| {
-                    ui.label("A new version of CleanDesk is installed.");
-                    if ui.button("Restart now").clicked() {
+                note(ui, false, |ui| {
+                    ui.label("A new version of CleanDesk is installed. Restart to use it.");
+                    let restart = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(primary("Restart now")).clicked()
+                    });
+                    if restart.inner {
                         match updates::start_again() {
                             Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(e) => self.notice = Some(format!("Could not start it: {e:#}")),
@@ -557,14 +428,14 @@ impl eframe::App for App {
             }
             return;
         }
-        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(20.0)).show(
-            ui,
-            |ui| match self.page {
-                _ if self.directory.is_none() => self.show_welcome(ui),
-                Some(page) => self.show_settings(ui, page),
-                None => self.show_directory(ui),
-            },
-        );
+        match self.page {
+            _ if self.directory.is_none() => {
+                let frame = egui::Frame::central_panel(ui.style()).inner_margin(20.0);
+                egui::CentralPanel::default().frame(frame).show(ui, |ui| self.show_welcome(ui));
+            }
+            Some(page) => self.show_settings(ui, page),
+            None => self.show_computers(ui),
+        }
         self.show_dialog(&ctx);
         // Keeps "last seen" current.
         ctx.request_repaint_after(Duration::from_secs(30));
@@ -843,24 +714,6 @@ fn paint_pointer(ui: &Ui, rect: Rect, (x, y): (u16, u16)) {
     for half in halves {
         painter.add(egui::Shape::convex_polygon(half, Color32::WHITE, egui::Stroke::NONE));
     }
-}
-
-fn primary_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(29, 98, 184))
-}
-
-fn online_color(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode { Color32::from_rgb(76, 195, 114) } else { Color32::from_rgb(24, 135, 62) }
-}
-
-fn banner(ui: &mut Ui, text: &str) {
-    egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.0, ui.visuals().warn_fg_color)).show(
-        ui,
-        |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(text);
-        },
-    );
 }
 
 /// Reasons start with a small letter, because they usually come after something else.

@@ -29,6 +29,13 @@ pub fn tailnet_ip() -> Option<IpAddr> {
     tailscale_address(&addresses, cfg!(target_os = "macos"))
 }
 
+/// Whether an `ip:port` belongs to this computer.
+pub fn is_this_computer(address: &str) -> bool {
+    let Ok(address) = address.parse::<SocketAddr>() else { return false };
+    if_addrs::get_if_addrs()
+        .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.ip() == address.ip()))
+}
+
 /// Picks it from the names and addresses of all interfaces.
 fn tailscale_address(addresses: &[(&str, IpAddr)], macos: bool) -> Option<IpAddr> {
     let is_tailscale = |name: &str| {
@@ -351,6 +358,12 @@ pub async fn read_live<T: DeserializeOwned>(stream: &mut OwnedReadHalf, limit: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_itself() {
+        assert!(is_this_computer("127.0.0.1:7421"));
+        assert!(!is_this_computer("192.0.2.1:7421") && !is_this_computer("nonsense"));
+    }
 
     #[test]
     fn private_ranges() {

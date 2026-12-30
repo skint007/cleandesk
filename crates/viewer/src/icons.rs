@@ -96,6 +96,68 @@ pub(crate) const LEAVE: Icon = &[
     Line(&[(17.5, 8.5), (21.0, 12.0), (17.5, 15.5)]),
 ];
 
+pub(crate) const GEAR: Icon = &[
+    Circle((12.0, 12.0), 3.2),
+    Circle((12.0, 12.0), 6.6),
+    Line(&[(12.0, 2.8), (12.0, 5.8)]),
+    Line(&[(12.0, 18.2), (12.0, 21.2)]),
+    Line(&[(2.8, 12.0), (5.8, 12.0)]),
+    Line(&[(18.2, 12.0), (21.2, 12.0)]),
+    Line(&[(5.5, 5.5), (7.6, 7.6)]),
+    Line(&[(16.4, 16.4), (18.5, 18.5)]),
+    Line(&[(5.5, 18.5), (7.6, 16.4)]),
+    Line(&[(16.4, 7.6), (18.5, 5.5)]),
+];
+pub(crate) const FIND: Icon = &[Circle((10.5, 10.5), 6.5), Line(&[(15.4, 15.4), (21.0, 21.0)])];
+pub(crate) const MORE: Icon =
+    &[Circle((5.0, 12.0), 0.9), Circle((12.0, 12.0), 0.9), Circle((19.0, 12.0), 0.9)];
+pub(crate) const PLUS: Icon = &[Line(&[(12.0, 5.0), (12.0, 19.0)]), Line(&[(5.0, 12.0), (19.0, 12.0)])];
+pub(crate) const PEOPLE: Icon = &[
+    Circle((9.0, 8.5), 3.5),
+    Curve([(2.8, 19.5), (2.8, 15.5), (5.4, 13.5), (9.0, 13.5)]),
+    Curve([(9.0, 13.5), (12.6, 13.5), (15.2, 15.5), (15.2, 19.5)]),
+    Curve([(15.5, 5.3), (18.8, 6.2), (18.8, 10.8), (15.5, 11.7)]),
+    Curve([(17.6, 14.2), (19.9, 15.0), (21.2, 16.8), (21.2, 19.5)]),
+];
+pub(crate) const PERSON: Icon = &[
+    Circle((12.0, 8.5), 3.8),
+    Curve([(4.5, 20.0), (4.5, 15.7), (7.5, 13.5), (12.0, 13.5)]),
+    Curve([(12.0, 13.5), (16.5, 13.5), (19.5, 15.7), (19.5, 20.0)]),
+];
+pub(crate) const SERVER: Icon = &[
+    Box(3.5, 4.0, 17.0, 7.0, 1.6),
+    Box(3.5, 13.0, 17.0, 7.0, 1.6),
+    Line(&[(7.0, 7.5), (8.0, 7.5)]),
+    Line(&[(7.0, 16.5), (8.0, 16.5)]),
+];
+pub(crate) const SHARE: Icon = &[
+    Line(&[(12.0, 15.0), (12.0, 3.5)]),
+    Line(&[(8.0, 7.2), (12.0, 3.5), (16.0, 7.2)]),
+    Line(&[(7.0, 11.0), (5.0, 11.0), (5.0, 20.5), (19.0, 20.5), (19.0, 11.0), (17.0, 11.0)]),
+];
+/// Someone is asked.
+pub(crate) const ASK: Icon = &[
+    Closed(&[(4.0, 4.5), (20.0, 4.5), (20.0, 16.0), (11.0, 16.0), (6.5, 20.0), (6.5, 16.0), (4.0, 16.0)]),
+    Line(&[(8.5, 10.2), (15.5, 10.2)]),
+];
+/// A door that is open.
+pub(crate) const OPEN: Icon = &[
+    Line(&[(5.5, 20.5), (5.5, 3.5), (14.5, 3.5), (14.5, 20.5)]),
+    Line(&[(3.0, 20.5), (21.0, 20.5)]),
+    Line(&[(11.3, 12.2), (11.3, 12.8)]),
+    Line(&[(14.5, 6.0), (18.5, 6.0), (18.5, 20.5)]),
+];
+pub(crate) const LOCK: Icon = &[
+    Box(5.0, 10.5, 14.0, 9.5, 1.6),
+    Line(&[(8.0, 10.5), (8.0, 8.0)]),
+    Curve([(8.0, 8.0), (8.0, 2.7), (16.0, 2.7), (16.0, 8.0)]),
+    Line(&[(16.0, 8.0), (16.0, 10.5)]),
+];
+pub(crate) const CHECK: Icon = &[Line(&[(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)])];
+pub(crate) const CLOSED: Icon = &[Line(&[(9.0, 5.5), (15.5, 12.0), (9.0, 18.5)])];
+pub(crate) const EXPANDED: Icon = &[Line(&[(5.5, 9.0), (12.0, 15.5), (18.5, 9.0)])];
+pub(crate) const BACK: Icon = &[Line(&[(15.0, 5.5), (8.5, 12.0), (15.0, 18.5)])];
+
 pub(crate) fn paint(painter: &Painter, area: Rect, icon: Icon, color: Color32) {
     let scale = area.width() / 24.0;
     let stroke = Stroke::new(1.7 * scale, color);
@@ -160,6 +222,21 @@ mod tests {
             FADE,
             UNDO,
             CLEAR,
+            GEAR,
+            FIND,
+            MORE,
+            PLUS,
+            PEOPLE,
+            PERSON,
+            SERVER,
+            SHARE,
+            ASK,
+            OPEN,
+            LOCK,
+            CHECK,
+            CLOSED,
+            EXPANDED,
+            BACK,
         ] {
             for part in icon {
                 let points = match part {

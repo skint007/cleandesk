@@ -314,7 +314,7 @@ impl Db {
         Ok(name.clone())
     }
 
-    /// All devices by name. `online` is always false here; only the running server knows.
+    /// All devices by name. `online` is always false and `address` missing here; only the running server knows.
     pub fn devices(&self) -> Result<Vec<Device>> {
         let conn = self.conn();
         let mut query = conn.prepare(
@@ -332,6 +332,7 @@ impl Db {
                 locked: row.get(5)?,
                 version: row.get(6)?,
                 owner: row.get(7)?,
+                address: None,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
