@@ -14,7 +14,10 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temporary).with_context(|| format!("writing {}", temporary.display()))?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .inspect_err(|_| _ = std::fs::remove_file(&temporary))
+        .with_context(|| format!("writing {}", path.display()))
 }

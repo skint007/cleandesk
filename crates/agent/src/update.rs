@@ -223,8 +223,9 @@ fn watch(program: &Program, mut failed: bool) {
             if ONLINE.load(Ordering::Relaxed) {
                 // It has not failed while it is about to prove itself.
                 waited -= TICK;
-            }
-            if waited >= PATIENCE {
+                // Slowly, so that being online now and then is not enough.
+                reachable = reachable.saturating_sub(TICK);
+            } else if waited >= PATIENCE {
                 reachable = if server_answers(program) { reachable + TICK } else { Duration::ZERO };
             }
             failed = reachable >= PROBATION && !ONLINE.load(Ordering::Relaxed);
@@ -252,7 +253,7 @@ pub(crate) async fn stay_current(agent: Arc<Agent>) {
         // From going back.
         let _ = remove(&beside(&unit(&program.path), "failed"));
     }
-    if let Some(Failed { version, reason, .. }) = state.failed {
+    if let Some(Failed { version, reason, .. }) = state.failed.filter(|failed| failed.version != current()) {
         warn!("version {version} did not work on this computer: {reason}");
     }
     tokio::time::sleep(FIRST_CHECK).await;
@@ -305,6 +306,8 @@ fn keep(program: &Program) -> Result<()> {
     let _changing = lock(&CHANGING);
     let mut state = State::load(&program.state);
     let Some(trial) = state.trial.take() else { return Ok(()) };
+    // From an earlier try.
+    state.failed.take_if(|failed| failed.version == trial.version);
     state.save(&program.state)?;
     if let Err(e) = remove(&trial.old) {
         // On Windows, if the service did not start again.

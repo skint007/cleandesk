@@ -183,6 +183,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
     let (tx, rx) = mpsc::channel(16);
     spawn_writer(writer, rx, AgentToServer::Ping);
     let _online = agent.door.online(tx.clone());
+    update::OTHER_PROTOCOL.store(false, Ordering::Relaxed);
     loop {
         match read_live(&mut reader, CONTROL_LIMIT).await? {
             ServerToAgent::Ping => {}
