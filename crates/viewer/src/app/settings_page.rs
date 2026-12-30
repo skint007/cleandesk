@@ -257,8 +257,10 @@ impl App {
         let nameless = name.is_empty() && kind == Some(Kind::Code);
         if nameless {
             ui.label("Enter your name to use an invite code.");
+            ui.add_space(8.0);
         } else if key.is_some() && kind.is_none() {
             ui.label("An invite code has 8 characters, and an access token 32.");
+            ui.add_space(8.0);
         }
         let ready = !server.is_empty() && kind.is_some() && !nameless && self.joining.is_none();
         let enter = left && ui.input(|i| i.key_pressed(egui::Key::Enter));
