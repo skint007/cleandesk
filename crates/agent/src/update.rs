@@ -8,7 +8,7 @@
 //! package manager has replaced it.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -19,7 +19,7 @@ use cleandesk_update::{
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-use crate::{Agent, lock};
+use crate::{Agent, Config, lock};
 
 const NAME: &str = "cleandesk-agent";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
@@ -28,6 +28,8 @@ const INTERVAL: Duration = Duration::from_secs(10 * 60);
 const PROBATION: Duration = Duration::from_secs(60);
 /// How long it can take until that is achieved, before the old one comes back.
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
+/// How much longer the Windows service waits, so that it only steps in if the agent did not.
+const SERVICE_PATIENCE: Duration = Duration::from_secs(6 * 60);
 /// How often a new version may start until then. On Windows this includes the service.
 const MAX_STARTS: u32 = 8;
 /// How long to stay away from a version that did not work. Maybe the reason was something else.
@@ -45,15 +47,18 @@ struct Program {
     state: PathBuf,
 }
 
+/// Held while [`State`] is changed.
+static CHANGING: Mutex<()> = Mutex::new(());
+
 /// Survives restarts.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct State {
     /// The new version that still has to prove itself.
     #[serde(default)]
     trial: Option<Trial>,
-    /// One that did not, and when that was in Unix seconds.
+    /// One that did not.
     #[serde(default)]
-    failed: Option<(Version, u64)>,
+    failed: Option<Failed>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -62,6 +67,17 @@ struct Trial {
     /// The one before.
     old: PathBuf,
     starts: u32,
+    /// Why it is over for this version.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Failed {
+    version: Version,
+    /// In Unix seconds.
+    when: u64,
+    reason: String,
 }
 
 impl State {
@@ -73,20 +89,29 @@ impl State {
         write_private(path, &serde_json::to_vec_pretty(self)?)
     }
 
-    /// Counts a start of this version. Returns whether it is over for it.
-    fn start(&mut self, version: &Version) -> bool {
-        // Someone has installed another one in the meantime.
-        self.trial.take_if(|trial| trial.version != *version);
+    /// Notes a start of this version. Returns whether it has failed too often.
+    fn start(&mut self, version: &Version, now: u64) -> bool {
+        // Another one than the one on trial: either that has gone back to us, or someone has replaced it by hand.
+        // If it never started, we were interrupted just before replacing the program.
+        if let Some(trial) = self.trial.take_if(|trial| trial.version != *version)
+            && trial.starts > 0
+        {
+            let reason = trial.reason.unwrap_or_else(|| "someone has replaced it".into());
+            self.failed = Some(Failed { version: trial.version, when: now, reason });
+        }
         let Some(trial) = &mut self.trial else { return false };
         trial.starts += 1;
         trial.starts > MAX_STARTS
     }
 
     fn may_try(&self, version: &Version, now: u64) -> bool {
-        self.failed.as_ref().is_none_or(|(failed, when)| {
-            // Also if the clock was wrong then.
-            failed != version || now.abs_diff(*when) > PAUSE.as_secs()
-        })
+        // Still there only if the state could not be saved since. Without this, it would be tried again and again.
+        let gave_up = self.trial.as_ref().is_some_and(|trial| trial.version == *version && trial.starts > 0);
+        let paused = self.failed.as_ref().is_some_and(|failed| {
+            // Not if the clock was wrong then.
+            failed.version == *version && now.abs_diff(failed.when) <= PAUSE.as_secs()
+        });
+        !gave_up && !paused
     }
 }
 
@@ -94,26 +119,58 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-/// Turns on [`stay_current`]. To be called at the start of the program itself, and by nothing else that uses this
-/// library. `config` is the configuration file. If this version has failed too often, goes back to the one before
-/// and does not return.
-pub fn enable(config: &Path) {
-    let Ok(path) = std::env::current_exe() else { return };
+/// Turns on [`stay_current`], and makes sure that the version before comes back if this one does not work. Does not
+/// return if that is so already.
+///
+/// To be called by the program itself, before anything that could go wrong in a new version, even reading the
+/// arguments. That is why it looks for what it needs in them by itself.
+pub fn enable() {
+    let args: Vec<_> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let service = cfg!(windows) && args.iter().any(|arg| arg == "service");
+    if !service && !args.iter().any(|arg| arg == "run") {
+        return;
+    }
+    let config = config_among(&args)
+        .or_else(|| std::env::var_os("CLEANDESK_AGENT_CONFIG").map(PathBuf::from))
+        .or_else(|| Config::default_path().ok());
+    let (Some(config), Ok(path)) = (config, std::env::current_exe()) else { return };
     #[cfg(target_os = "linux")]
     replaced::remember(&path);
     let state = config.with_file_name("agent-update.json");
     let program = PROGRAM.get_or_init(|| Program { path, state });
+
     let mut state = State::load(&program.state);
     if state.trial.is_none() {
         return;
     }
-    let failed = state.start(&current());
-    if let Err(e) = state.save(&program.state) {
-        warn!("could not count the starts of this version: {e:#}");
+    let failed = state.start(&current(), now());
+    // If this does not work, there is still the time limit.
+    let _ = state.save(&program.state);
+    if state.trial.is_none() {
+        return;
     }
+    let mut reason = "it could not stay connected to the server";
     if failed {
-        go_back(program, "it did not keep running");
+        reason = "it did not keep running";
+        go_back(program, reason);
     }
+    // A thread of its own, so that it works whatever happens to the rest.
+    std::thread::spawn(move || {
+        if !failed {
+            std::thread::sleep(if service { SERVICE_PATIENCE } else { PATIENCE });
+        }
+        // Until it works, or the version has proved itself after all.
+        while go_back(program, reason) {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
+}
+
+fn config_among(args: &[String]) -> Option<PathBuf> {
+    args.iter().enumerate().find_map(|(index, arg)| match arg.strip_prefix("--config")? {
+        "" => args.get(index + 1).map(PathBuf::from),
+        rest => rest.strip_prefix('=').map(PathBuf::from),
+    })
 }
 
 /// Runs for as long as the agent does.
@@ -121,8 +178,15 @@ pub(crate) async fn stay_current(agent: Arc<Agent>) {
     let Some(program) = PROGRAM.get() else { return };
     #[cfg(target_os = "linux")]
     tokio::spawn(replaced::follow(agent.clone()));
-    if State::load(&program.state).trial.is_some() {
+    let state = State::load(&program.state);
+    if state.trial.is_some_and(|trial| trial.version == current()) {
         prove_itself(&agent, program).await;
+    } else {
+        // From going back.
+        let _ = remove(&beside(&unit(&program.path), "failed"));
+    }
+    if let Some(Failed { version, reason, .. }) = state.failed {
+        warn!("version {version} did not work on this computer: {reason}");
     }
     tokio::time::sleep(FIRST_CHECK).await;
     // What was already said about a version, so that the log does not repeat it.
@@ -139,51 +203,58 @@ pub(crate) async fn stay_current(agent: Arc<Agent>) {
     }
 }
 
-/// Gives up the old version, or goes back to it.
+/// Gives up the old version once this one works. If that takes too long, [`enable`] goes back to it.
 async fn prove_itself(agent: &Agent, program: &Program) {
     info!("this is a new version, {}", current());
     let mut status = agent.door.status();
-    let online = async {
-        loop {
-            let _ = status.wait_for(|status| status.online).await;
-            let lost = status.wait_for(|status| !status.online);
-            if tokio::time::timeout(PROBATION, lost).await.is_err() {
-                return;
-            }
-        }
-    };
-    if tokio::time::timeout(PATIENCE, online).await.is_err() {
-        // Nobody can connect in between, or else it does work after all.
-        let active = lock(&agent.active);
-        if active.is_none() {
-            go_back(program, "it could not stay connected to the server");
+    loop {
+        let _ = status.wait_for(|status| status.online).await;
+        // Somebody who got in is proof enough.
+        let change = status.wait_for(|status| !status.online || status.connected.is_some());
+        let lost = matches!(tokio::time::timeout(PROBATION, change).await, Ok(Ok(status)) if !status.online);
+        if !lost {
+            break;
         }
     }
-    let mut state = State::load(&program.state);
-    let Some(trial) = state.trial.take() else { return };
-    match state.save(&program.state) {
-        // Is still in use on Windows if the service did not start again.
-        Ok(()) => _ = remove(&trial.old),
-        Err(e) => warn!("could not note that this version works: {e:#}"),
+    while let Err(e) = keep(program) {
+        warn!("could not note that this version works: {e:#}");
+        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
-/// Puts the old version back and continues as that. Returns only if that is impossible.
-fn go_back(program: &Program, reason: &str) {
-    error!("going back to the version before {}, because {reason}", current());
+fn keep(program: &Program) -> Result<()> {
+    let _changing = lock(&CHANGING);
     let mut state = State::load(&program.state);
-    let Some(trial) = state.trial.take() else { return };
-    state.failed = Some((trial.version, now()));
+    let Some(trial) = state.trial.take() else { return Ok(()) };
+    state.save(&program.state)?;
+    if let Err(e) = remove(&trial.old) {
+        // On Windows, if the service did not start again.
+        warn!("could not remove the version before, which will hold up the next update: {e}");
+    }
+    Ok(())
+}
+
+/// Puts the old version back and continues as that. If it returns, that was impossible, and the result says whether
+/// it should be tried again.
+fn go_back(program: &Program, reason: &str) -> bool {
+    let _changing = lock(&CHANGING);
+    let mut state = State::load(&program.state);
+    let Some(trial) = state.trial.as_mut().filter(|trial| trial.version == current()) else { return false };
+    error!("going back to the version before {}, because {reason}", current());
+    let old = trial.old.clone();
+    // The old version makes sense of this when it starts. It still has to come back if this cannot be saved.
+    trial.reason = Some(reason.into());
+    let _ = state.save(&program.state);
     let unit = unit(&program.path);
-    let result = swap(&unit, &trial.old, &beside(&unit, "failed")).and_then(|()| state.save(&program.state));
-    match result {
+    match swap(&unit, &old, &beside(&unit, "failed")) {
         Ok(()) => restart(program),
         Err(e) => error!("could not go back: {e:#}"),
     }
+    true
 }
 
 /// Continues as the program that is there now.
-fn restart(program: &Program) {
+fn restart(program: &Program) -> ! {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -228,7 +299,23 @@ async fn install(
     nobody_connected(agent).await;
     let version = &release.version;
     info!("downloading version {version}");
-    let new = prepare(&unit, source, file, version).await.inspect_err(|_| _ = remove(&staged(&unit)))?;
+    let new = staged(&unit);
+    let ready = match prepare(&unit, &new, source, file, version).await {
+        Ok(()) => match try_out(&program_in(&unit, &new, program), NAME, version).await {
+            Err(e) => {
+                // It would be the same the next time, so do not download it every ten minutes.
+                let _changing = lock(&CHANGING);
+                let mut state = State::load(&program.state);
+                state.failed =
+                    Some(Failed { version: version.clone(), when: now(), reason: format!("{e:#}") });
+                let _ = state.save(&program.state);
+                Err(e)
+            }
+            ready => ready,
+        },
+        failed => failed,
+    };
+    ready.inspect_err(|_| _ = remove(&new))?;
     while !take_over(agent, program, &unit, &new, version)? {
         nobody_connected(agent).await;
         // Someone may just be asked whether to let them in.
@@ -237,22 +324,26 @@ async fn install(
     Ok(true)
 }
 
-/// Returns `false` if someone is connected.
+/// Returns `false` if someone is connected, or about to be.
 fn take_over(agent: &Agent, program: &Program, unit: &Path, new: &Path, version: &Version) -> Result<bool> {
     let active = lock(&agent.active);
-    if active.is_some() {
+    if active.is_some() || agent.is_expecting() {
         return Ok(false);
     }
+    let _changing = lock(&CHANGING);
     info!("updating to version {version}");
     let old = beside(unit, "old");
     let mut state = State::load(&program.state);
-    state.trial = Some(Trial { version: version.clone(), old: old.clone(), starts: 0 });
+    state.trial = Some(Trial { version: version.clone(), old: old.clone(), starts: 0, reason: None });
     // First, because without it nothing would go back.
     state.save(&program.state)?;
     if let Err(e) = swap(unit, new, &old) {
         state.trial = None;
         let _ = state.save(&program.state);
-        let _ = remove(new);
+        // Unless nothing else is left.
+        if unit.exists() {
+            let _ = remove(new);
+        }
         return Err(e);
     }
     // Until we are gone.
@@ -281,18 +372,23 @@ fn staged(unit: &Path) -> PathBuf {
     beside(unit, "new")
 }
 
+/// Where the program is in another version of the unit.
+fn program_in(unit: &Path, other: &Path, program: &Program) -> PathBuf {
+    match program.path.strip_prefix(unit) {
+        Ok(inside) if !inside.as_os_str().is_empty() => other.join(inside),
+        _ => other.to_owned(),
+    }
+}
+
 /// Downloads the new version, so that it only has to be moved to its place.
-async fn prepare(unit: &Path, source: &Source, file: &File, version: &Version) -> Result<PathBuf> {
-    let new = staged(unit);
+async fn prepare(unit: &Path, new: &Path, source: &Source, file: &File, version: &Version) -> Result<()> {
+    remove(new)?;
     #[cfg(target_os = "macos")]
     if unit.is_dir() {
-        macos::prepare(unit, &new, source, file, version).await?;
-        return Ok(new);
+        return macos::prepare(unit, new, source, file, version).await;
     }
-    remove(&new)?;
-    source.download(file, &new).await?;
-    try_out(&new, NAME, version).await?;
-    Ok(new)
+    let _ = (unit, version);
+    source.download(file, new).await
 }
 
 /// If the viewer lies next to the agent, only administrators can change it, so it cannot update itself.
@@ -326,12 +422,9 @@ mod macos {
         file: &File,
         version: &Version,
     ) -> Result<()> {
-        remove(new)?;
         run("/bin/cp", &["-R".as_ref(), app.as_ref(), new.as_ref()]).await?;
         let program = new.join("Contents/MacOS").join(NAME);
         source.download(file, &program).await?;
-        try_out(&program, NAME, version).await?;
-
         let plist = new.join("Contents/Info.plist");
         for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
             let set = format!("Set :{key} {version}");
@@ -368,7 +461,9 @@ mod macos {
             &["--verify".as_ref(), "--strict".as_ref(), format!("-R={requirement}").as_ref(), new.as_ref()],
         )
         .await
-        .context("the new version would lose its permissions")
+        .context("the new version would lose its permissions")?;
+        // Or a power failure right after the swap could leave half of it.
+        run("/bin/sync", &[]).await
     }
 
     async fn requirement(app: &Path) -> Result<String> {
@@ -452,31 +547,48 @@ mod tests {
     use super::*;
 
     fn trial(version: Version) -> State {
-        State { trial: Some(Trial { version, old: "old".into(), starts: 0 }), failed: None }
+        State { trial: Some(Trial { version, old: "old".into(), starts: 0, reason: None }), failed: None }
     }
 
     #[test]
     fn a_new_version_may_not_start_too_often() {
         let version = Version::new(1, 0, 0);
         let mut state = trial(version.clone());
+        assert!(state.may_try(&version, 0));
         for _ in 0..MAX_STARTS {
-            assert!(!state.start(&version));
+            assert!(!state.start(&version, 0));
         }
-        assert!(state.start(&version));
-        // Someone has installed another one by hand.
-        let mut state = trial(version);
-        assert!(!state.start(&Version::new(1, 0, 1)));
-        assert_eq!(state, State::default());
+        assert!(state.start(&version, 0));
+        // Also if nothing can be saved any more.
+        assert!(!state.may_try(&version, 0));
     }
 
     #[test]
-    fn a_failed_version_gets_a_break() {
-        let version = Version::new(1, 0, 0);
-        let state = State { trial: None, failed: Some((version.clone(), 1_000_000)) };
-        assert!(!state.may_try(&version, 1_000_600));
-        assert!(state.may_try(&version, 1_000_000 + PAUSE.as_secs() + 1));
-        assert!(state.may_try(&Version::new(1, 0, 1), 1_000_600));
-        assert!(State::default().may_try(&version, 0));
+    fn a_version_that_was_replaced_gets_a_break() {
+        let (new, old) = (Version::new(1, 0, 1), Version::new(1, 0, 0));
+        let mut state = trial(new.clone());
+        state.start(&new, 1_000_000);
+        // The version before is back.
+        assert!(!state.start(&old, 1_000_000));
+        assert!(state.trial.is_none());
+        assert!(!state.may_try(&new, 1_000_600));
+        assert!(state.may_try(&new, 1_000_000 + PAUSE.as_secs() + 1));
+        assert!(state.may_try(&Version::new(1, 0, 2), 1_000_600));
+
+        // Interrupted before the new version was in place.
+        let mut state = trial(new.clone());
+        assert!(!state.start(&old, 1_000_000));
+        assert_eq!(state, State::default());
+        assert!(state.may_try(&new, 1_000_000));
+    }
+
+    #[test]
+    fn finds_the_configuration() {
+        let find = |args: &[&str]| config_among(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(find(&["run", "--config", "/a/b"]), Some("/a/b".into()));
+        assert_eq!(find(&["--config=/a/b", "run"]), Some("/a/b".into()));
+        assert_eq!(find(&["run", "--log-file", "x"]), None);
+        assert_eq!(find(&["run", "--config"]), None);
     }
 
     #[test]
@@ -497,5 +609,9 @@ mod tests {
         let app = if cfg!(target_os = "macos") { Path::new("/Applications/A.app") } else { program };
         assert_eq!(unit(program), app);
         assert_eq!(unit(Path::new("/x/cleandesk-agent")), Path::new("/x/cleandesk-agent"));
+        let at = |path: &str| Program { path: path.into(), state: PathBuf::new() };
+        let (app, new) = (Path::new("/A.app"), Path::new("/new"));
+        assert_eq!(program_in(app, new, &at("/A.app/Contents/MacOS/x")), Path::new("/new/Contents/MacOS/x"));
+        assert_eq!(program_in(Path::new("/x"), new, &at("/x")), new);
     }
 }

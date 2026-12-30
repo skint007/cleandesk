@@ -187,15 +187,34 @@ pub async fn try_out(program: &Path, name: &str, version: &Version) -> Result<()
 }
 
 /// Puts a new file or folder in the place of another one, which is kept as `old`. That one may be a running
-/// program.
+/// program. Except on Windows, there is always one of the two in that place, even if the power fails.
 pub fn swap(current: &Path, new: &Path, old: &Path) -> Result<()> {
     remove(old).with_context(|| format!("removing {}", old.display()))?;
+    #[cfg(unix)]
+    if exchange(current, new, old).is_ok() {
+        return Ok(());
+    }
+    // Not every file system can do that.
     std::fs::rename(current, old).with_context(|| format!("moving {} away", current.display()))?;
     if let Err(e) = std::fs::rename(new, current) {
         std::fs::rename(old, current).with_context(|| format!("putting {} back", current.display()))?;
         return Err(e).with_context(|| format!("replacing {}", current.display()));
     }
     Ok(())
+}
+
+/// If it fails, everything is as before.
+#[cfg(unix)]
+fn exchange(current: &Path, new: &Path, old: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    if !current.is_dir() {
+        std::fs::hard_link(current, old)?;
+        return std::fs::rename(new, current).inspect_err(|_| _ = std::fs::remove_file(old));
+    }
+    let exchange = || renameat_with(CWD, current, CWD, new, RenameFlags::EXCHANGE);
+    exchange()?;
+    std::fs::rename(new, old).inspect_err(|_| _ = exchange())
 }
 
 /// Like [`swap`], for a program that can stay open for days. What was there before gets a name that is free, and is
@@ -209,14 +228,21 @@ pub fn retire(current: &Path, new: &Path) -> Result<()> {
 
 const RETIRED: &str = "retired-";
 
-/// Removes what [`retire`] has left of this program.
+/// Removes what [`retire`] has left of this program, and old downloads that were interrupted.
 pub fn clean_up(program: &Path) {
-    let start = beside(program, RETIRED);
-    let start = start.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let start = start.strip_suffix(".exe").unwrap_or(&start);
+    let start = |what| {
+        let name = beside(program, what).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        name.strip_suffix(".exe").map(str::to_owned).unwrap_or(name)
+    };
+    let (retired, new) = (start(RETIRED), start("new-"));
     let Some(entries) = program.parent().and_then(|folder| std::fs::read_dir(folder).ok()) else { return };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(start) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let age = || entry.metadata().ok()?.modified().ok()?.elapsed().ok();
+        // Another window can be downloading right now.
+        let interrupted = || age().is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+        if name.starts_with(&retired) || name.starts_with(&new) && interrupted() {
             // Fails on Windows while it is open.
             let _ = std::fs::remove_file(entry.path());
         }
@@ -303,6 +329,19 @@ mod tests {
         // Nothing to replace it with.
         assert!(swap(&current, &new, &old).is_err());
         assert_eq!(read(&current), "2");
+        assert!(!old.exists());
+
+        // The same with folders, such as the apps of a Mac.
+        for (path, contents) in [(&current, "1"), (&new, "2"), (&old, "0")] {
+            remove(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("file"), contents).unwrap();
+        }
+        swap(&current, &new, &old).unwrap();
+        assert_eq!((read(&current.join("file")), read(&old.join("file"))), ("2".into(), "1".into()));
+        assert!(!new.exists());
+        assert!(swap(&current, &new, &old).is_err());
+        assert_eq!(read(&current.join("file")), "2");
     }
 
     #[test]

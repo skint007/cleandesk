@@ -63,8 +63,10 @@ impl Updates {
         let task = tokio::spawn(async move {
             let Some((program, identity)) = PROGRAM.get() else { return };
             tokio::time::sleep(FIRST_CHECK).await;
+            // One that does not run here. It would be the same the next time.
+            let mut useless = None;
             loop {
-                match check(&source, program, identity).await {
+                match check(&source, program, identity, &mut useless).await {
                     Ok(news) => {
                         if tx.send_if_modified(|last| std::mem::replace(last, news.clone()) != news) {
                             wake();
@@ -90,7 +92,12 @@ impl Drop for Updates {
     }
 }
 
-async fn check(source: &Source, program: &Path, running: &Identity) -> Result<Option<News>> {
+async fn check(
+    source: &Source,
+    program: &Path,
+    running: &Identity,
+    useless: &mut Option<Version>,
+) -> Result<Option<News>> {
     // By another window, the agent or a package manager.
     let replaced = || identity(program).is_some_and(|now| now != *running);
     if replaced() {
@@ -100,7 +107,9 @@ async fn check(source: &Source, program: &Path, running: &Identity) -> Result<Op
     let Some(release) = source.latest().await?.filter(|release| release.version > current()) else {
         return Ok(None);
     };
-    let Some(file) = release.program(NAME).filter(|_| may_change(program)) else {
+    let Some(file) =
+        release.program(NAME).filter(|_| useless.as_ref() != Some(&release.version) && may_change(program))
+    else {
         return Ok(Some(News::Available(release.version)));
     };
     // Another window can be doing the same.
@@ -109,7 +118,10 @@ async fn check(source: &Source, program: &Path, running: &Identity) -> Result<Op
     let installed = match try_out(&new, NAME, &release.version).await {
         Ok(()) if replaced() => Ok(()),
         Ok(()) => retire(program, &new),
-        Err(e) => Err(e),
+        Err(e) => {
+            *useless = Some(release.version);
+            Err(e)
+        }
     };
     let _ = std::fs::remove_file(&new);
     installed.map(|()| Some(News::Installed))

@@ -64,6 +64,11 @@ impl Agent {
         offers.push(offer);
     }
 
+    /// Whether a viewer was told to connect and has not done so yet.
+    fn is_expecting(&self) -> bool {
+        lock(&self.offers).iter().any(|offer| offer.expires > Instant::now())
+    }
+
     /// Does what someone at the computer has chosen.
     fn choose(&self, choice: Choice) {
         match choice {

@@ -127,6 +127,10 @@ into the server cannot use it to take over the others. To set this up, once:
 
 To publish a version, change it in `Cargo.toml`, commit, and run `packaging/release.sh`. The file says what it needs.
 
+If a version turns out to be bad although it stays connected, remove the file `latest` from that folder, so that no
+more computers install it, and publish a fixed one with a higher number. Computers never go back to a lower one by
+themselves.
+
 ## Access
 
 - **Ask first** (the default): someone at the computer has to allow each connection within 30 seconds. They
