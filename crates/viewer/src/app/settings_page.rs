@@ -162,8 +162,9 @@ impl App {
         if submit && let Some(key) = key {
             self.notice = None;
             if kind == Some(Kind::Code) {
-                if self.updates.is_none() {
-                    // Already now, because a newer version may be what is missing.
+                if self.settings.is_none() {
+                    // Already now, because a newer version may be what is missing. Each time, because the address may
+                    // have been wrong before.
                     self.updates = Some(Updates::follow(&server, self.wake.clone()));
                 }
                 let (tx, answer) = oneshot::channel();
@@ -374,7 +375,7 @@ impl App {
             ("Linux, from the package", format!("cleandesk-agent setup {options}")),
             (
                 "Windows, as an administrator",
-                format!("cleandesk-agent.exe enroll {options}\ncleandesk-agent.exe install"),
+                format!(".\\cleandesk-agent.exe enroll {options}\n.\\cleandesk-agent.exe install"),
             ),
             (
                 "Mac, from a copy of the source code",

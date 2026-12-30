@@ -83,8 +83,8 @@ agent runs from the packaged service, because KDE identifies it by the service n
 
 On each Windows computer, as an administrator:
 
-    cleandesk-agent.exe enroll --server SERVER --code CODE
-    cleandesk-agent.exe install
+    .\cleandesk-agent.exe enroll --server SERVER --code CODE
+    .\cleandesk-agent.exe install
 
 This installs a service that runs as SYSTEM, which it needs to show the login screen. It accepts
 connections only from Tailscale addresses. Its key and logs are in `C:\ProgramData\CleanDesk`. If

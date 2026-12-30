@@ -149,9 +149,14 @@ fn enroll_help(server: Option<SocketAddr>, code: &str) -> String {
         None => "SERVER".into(),
     };
     let options = format!("--server {server} --code {code}");
+    // PowerShell needs the start to find a program in the current folder.
     format!(
-        "\nOn the computer, run:\n  Linux:       cleandesk-agent setup {options}\n  Windows:     \
-         cleandesk-agent.exe enroll {options}\n  Mac:         cleandesk-agent enroll {options}"
+        "\nTo add a computer, run this on it.\n\
+         Linux, from the package:\n  cleandesk-agent setup {options}\n\
+         Windows, as an administrator, where the program is:\n  .\\cleandesk-agent.exe enroll {options}\n  \
+         .\\cleandesk-agent.exe install\n\
+         Mac, in a copy of the source code:\n  cargo run --release -p cleandesk-agent -- enroll {options}\n  \
+         packaging/macos/install.sh"
     )
 }
 
