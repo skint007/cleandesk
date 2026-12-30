@@ -12,7 +12,7 @@ mod wire;
 
 pub use files::write_private;
 pub use messages::*;
-pub use secret::Secret;
+pub use secret::{Kind, Secret};
 pub use wire::{CONTROL_LIMIT, SESSION_LIMIT, VIDEO_LIMIT, read_msg, write_msg};
 
 /// Version of the messages to and from the server. Bump it when they change; peers with different

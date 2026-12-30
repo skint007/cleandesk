@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 const CODE_CHARS: usize = 8;
+const TOKEN_CHARS: usize = 32;
 
 /// A random token. `Debug` hides the value so it cannot end up in logs.
 #[derive(Clone, Serialize, Deserialize)]
@@ -11,7 +12,7 @@ pub struct Secret(String);
 impl Secret {
     /// 160 random bits, in characters that are easy to read out and type.
     pub fn generate() -> Self {
-        Self(random::<32>())
+        Self(random::<TOKEN_CHARS>())
     }
 
     /// 40 random bits, such as `7k3m-9p2x`. Only for something that works once, for a short time, and where
@@ -28,14 +29,27 @@ impl Secret {
         Self(typed.map(|c| c.to_ascii_lowercase()).collect())
     }
 
-    /// Whether this looks like something from [`Self::generate_code`], and not from [`Self::generate`].
-    pub fn is_code(&self) -> bool {
-        self.normalized().0.chars().count() == CODE_CHARS
+    /// `None` if it can be neither, for example because a character is missing.
+    pub fn kind(&self) -> Option<Kind> {
+        match self.normalized().0.chars().count() {
+            CODE_CHARS => Some(Kind::Code),
+            TOKEN_CHARS => Some(Kind::Token),
+            _ => None,
+        }
     }
 
     pub fn expose(&self) -> &str {
         &self.0
     }
+}
+
+/// What someone has typed to get access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// From [`Secret::generate_code`].
+    Code,
+    /// From [`Secret::generate`].
+    Token,
 }
 
 fn random<const CHARS: usize>() -> String {
@@ -83,7 +97,11 @@ mod tests {
         let code = Secret::generate_code();
         assert_eq!(code.expose().len(), 9);
         let typed = Secret::from(format!(" {} ", code.expose().to_uppercase().replace('-', " ")));
-        assert!(code.is_code() && typed.is_code() && !Secret::generate().is_code());
+        assert_eq!((code.kind(), typed.kind()), (Some(Kind::Code), Some(Kind::Code)));
+        assert_eq!(Secret::generate().kind(), Some(Kind::Token));
+        let mut short = code.expose().to_owned();
+        short.pop();
+        assert_eq!(Secret::from(short).kind(), None);
         assert_eq!(typed.normalized(), code.normalized());
     }
 

@@ -1,7 +1,7 @@
 //! The settings: everyone's own, and what admins can manage on the server.
 
 use cleandesk_proto::{
-    Device, Person, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings, ViewerToServer, You,
+    Device, Kind, Person, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings, ViewerToServer, You,
 };
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 use tokio::sync::oneshot;
@@ -146,18 +146,21 @@ impl App {
             key => Some(Secret::from(key.to_owned())),
         };
         let (server, name) = (self.form.server.trim().to_owned(), self.form.name.trim().to_owned());
-        let nameless = name.is_empty() && key.as_ref().is_some_and(Secret::is_code);
+        let kind = key.as_ref().and_then(Secret::kind);
+        let nameless = name.is_empty() && kind == Some(Kind::Code);
         if nameless {
             ui.label("Enter your name to use an invite code.");
+        } else if key.is_some() && kind.is_none() {
+            ui.label("An invite code has 8 characters, and an access token 32.");
         }
-        let ready = !server.is_empty() && key.is_some() && !nameless && self.joining.is_none();
+        let ready = !server.is_empty() && kind.is_some() && !nameless && self.joining.is_none();
         let submit = ui.add_enabled(ready, primary_button(action)).clicked() || (ready && enter);
         if self.joining.is_some() {
             ui.spinner();
         }
         if submit && let Some(key) = key {
             self.notice = None;
-            if key.is_code() {
+            if kind == Some(Kind::Code) {
                 let (tx, answer) = oneshot::channel();
                 let (to, wake) = (server.clone(), self.wake.clone());
                 self.joining = Some(Joining { server, name: name.clone(), answer });

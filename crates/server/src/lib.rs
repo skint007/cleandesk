@@ -346,6 +346,8 @@ impl Server {
                 let (code, minutes) = self.db.create_code(purpose)?;
                 reply = Some(ServerToViewer::Code { purpose, code, minutes });
             }
+            // They are one already. The command line could be taking that away right now, and must not lose.
+            ViewerToServer::SetAdmin { person, admin: true } if person == viewer.id => {}
             ViewerToServer::SetAdmin { person, admin } => {
                 if !self.db.set_admin(&person, admin)? {
                     return rejected(LAST_ADMIN);
