@@ -1,0 +1,39 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # For a recent PipeWire.
+    container: archlinux:latest
+    steps:
+      # The keys first, because the image can be older than the packages.
+      - run: pacman -Sy --noconfirm archlinux-keyring
+      - run: pacman -Su --noconfirm base-devel clang git libpipewire libxkbcommon nasm rust wayland
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+
+  # What only runs there. The viewer's tests use a fake desktop, which is the same everywhere.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          choco install nasm --yes --no-progress
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+      - run: cargo test --locked --workspace --exclude cleandesk-viewer
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --workspace --exclude cleandesk-viewer
