@@ -367,6 +367,12 @@ fn show_access(ui: &mut Ui, device: &Device) {
         return;
     }
     let dim = Palette::of(ui).dim;
+    if device.access == Access::Ask && device.always_allowed {
+        widgets::icon(ui, icons::OPEN, dim);
+        ui.label(RichText::new("Always allowed").small().weak())
+            .on_hover_text("Someone at that computer chose to always let you in. It asks about others.");
+        return;
+    }
     let icon = match device.access {
         Access::Ask => icons::ASK,
         Access::Unattended => icons::OPEN,
@@ -424,6 +430,7 @@ mod tests {
             version: None,
             owner: None,
             address: None,
+            always_allowed: false,
         }
     }
 

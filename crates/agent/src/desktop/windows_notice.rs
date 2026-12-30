@@ -19,11 +19,17 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::Answer;
 use super::native::{check, wide};
 use crate::service::UserToken;
 
 const ASK_TIME: Duration = Duration::from_secs(30);
 const TIMER: usize = 1;
+/// The button for [`Answer::Always`]. Not one of the numbers that Windows uses itself.
+const IDALWAYS: i32 = 100;
+/// From right to left, with their widths. The keyboard goes through them in the same order.
+const BUTTONS: [(i32, &str, i32); 3] =
+    [(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)];
 
 /// Takes a window away when dropped.
 pub(super) struct Shown {
@@ -53,11 +59,11 @@ impl Drop for Shown {
     }
 }
 
-/// Returns whether the answer was yes. No answer in time means no, and so does taking the window away.
-pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u32>) -> io::Result<bool> {
+/// No answer in time means no, and so does taking the window away.
+pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u32>) -> io::Result<Answer> {
     let mut notice = Notice::new(question, origin.unwrap_or_default(), Some(Instant::now() + ASK_TIME));
     let (width, padding, gap) = (notice.scale(440), notice.scale(22), notice.scale(8));
-    let (button_width, button_height) = (notice.scale(104), notice.scale(34));
+    let button_height = notice.scale(34);
     let text = notice.measure(width - 2 * padding);
     let height = padding + text + notice.scale(20) + button_height + padding;
     unsafe {
@@ -69,8 +75,11 @@ pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u
                 (left, area.top + (area.bottom - area.top - frame.1) * 2 / 5)
             })?;
         let top = height - padding - button_height;
-        for (index, (id, label)) in [(IDNO, "No"), (IDYES, "Yes")].into_iter().enumerate() {
-            let left = width - padding - button_width - index as i32 * (button_width + gap);
+        let mut right = width - padding;
+        for (id, label, button_width) in BUTTONS {
+            let button_width = notice.scale(button_width);
+            let left = right - button_width;
+            right = left - gap;
             let button = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
@@ -95,7 +104,7 @@ pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u
         MessageBeep(MB_ICONQUESTION);
         run(&window, ready);
     }
-    Ok(notice.answer == Some(true))
+    Ok(notice.answer.unwrap_or(Answer::No))
 }
 
 /// Shows a line above the taskbar until it is taken away.
@@ -177,7 +186,7 @@ struct Notice {
     origin: String,
     /// `None` if this is not a question.
     deadline: Option<Instant>,
-    answer: Option<bool>,
+    answer: Option<Answer>,
     font: HFONT,
     small_font: HFONT,
 }
@@ -356,7 +365,9 @@ impl Notice {
             RoundRect(dc, area.left, area.top, area.right, area.bottom, corner, corner);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, colors.text);
-            let label = wide(if item.CtlID == IDYES as u32 { "Yes" } else { "No" });
+            let label =
+                BUTTONS.iter().find(|(id, ..)| *id as u32 == item.CtlID).map_or("", |(_, label, _)| label);
+            let label = wide(label);
             DrawTextW(dc, label.as_ptr(), -1, &mut area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             for object in [before.0, before.1, before.2] {
                 SelectObject(dc, object);
@@ -366,10 +377,10 @@ impl Notice {
         }
     }
 
-    fn settle(&mut self, answer: bool) {
+    fn settle(&mut self, answer: Answer) {
         // Only the first one counts. A yes can come too late, if the computer was too busy to take the question
         // away in time.
-        let answer = answer && !self.time_left().is_zero();
+        let answer = if self.time_left().is_zero() { Answer::No } else { answer };
         self.answer.get_or_insert(answer);
         unsafe { PostQuitMessage(0) };
     }
@@ -409,16 +420,27 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_SETFOCUS => _ = SetFocus(GetDlgItem(window, IDNO)),
             WM_TIMER => {
                 if (*notice).time_left().is_zero() {
-                    (*notice).settle(false);
+                    (*notice).settle(Answer::No);
                 }
                 InvalidateRect(window, null(), FALSE);
             }
-            WM_CLOSE => (*notice).settle(false),
+            WM_CLOSE => (*notice).settle(Answer::No),
             WM_COMMAND => match (wparam & 0xffff) as i32 {
-                IDYES => (*notice).settle(true),
-                IDNO | IDCANCEL => (*notice).settle(false),
+                IDYES => (*notice).settle(Answer::Once),
+                IDALWAYS => (*notice).settle(Answer::Always),
+                IDNO | IDCANCEL => (*notice).settle(Answer::No),
                 // The Enter key, which is for the button that has the focus.
-                IDOK => (*notice).settle(GetFocus() == GetDlgItem(window, IDYES)),
+                IDOK => {
+                    let focus = GetFocus();
+                    let answer = if focus == GetDlgItem(window, IDYES) {
+                        Answer::Once
+                    } else if focus == GetDlgItem(window, IDALWAYS) {
+                        Answer::Always
+                    } else {
+                        Answer::No
+                    };
+                    (*notice).settle(answer);
+                }
                 _ => {}
             },
             _ => return DefWindowProcW(window, msg, wparam, lparam),

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cleandesk_agent::desktop::Backend;
 use cleandesk_agent::desktop::tray::{Choice, Tray};
+use cleandesk_agent::desktop::{Answer, Backend};
 use cleandesk_proto::net;
 use cleandesk_proto::{
     Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, FileRequest,
@@ -34,7 +34,7 @@ struct World {
     config: tempfile::TempDir,
 }
 
-async fn world(access: Access, approve: bool) -> World {
+async fn world(access: Access, answer: Answer) -> World {
     let config_dir = tempfile::tempdir().unwrap();
     let db_path = config_dir.path().join("server.db");
     let db = Db::open(&db_path).unwrap();
@@ -50,7 +50,7 @@ async fn world(access: Access, approve: bool) -> World {
     db.share("guest", "test pc", true).unwrap();
     let (input_tx, input) = mpsc::unbounded_channel();
     let (tray_tx, mut trays) = mpsc::unbounded_channel();
-    let backend = Backend::TestPattern { approve, input: input_tx, tray: tray_tx };
+    let backend = Backend::TestPattern { answer, input: input_tx, tray: tray_tx };
     let path = config_dir.path().join("agent.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
@@ -114,7 +114,7 @@ async fn ended(session: &Session) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn control_an_unattended_computer() {
-    let mut world = world(Access::Unattended, false).await;
+    let mut world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
@@ -146,13 +146,13 @@ async fn control_an_unattended_computer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn asking_first() {
-    for approve in [true, false] {
-        let world = world(Access::Ask, approve).await;
+    for answer in [Answer::Once, Answer::No] {
+        let world = world(Access::Ask, answer).await;
         let mut directory = viewer(&world, &world.guest);
         let device = device_where(&mut directory, |d| d.online).await;
         let (address, ticket) = ticket(&mut directory, &device).await;
         let session = Session::open(address, ticket, String::new(), wake());
-        if approve {
+        if answer == Answer::Once {
             until("a frame", || session.frames() > 0).await;
         } else {
             assert!(ended(&session).await.contains("declined"));
@@ -163,7 +163,7 @@ async fn asking_first() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tickets_and_sessions_are_exclusive() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, used) = ticket(&mut directory, &device).await;
@@ -193,7 +193,7 @@ async fn stay_open<T>(connections: Vec<anyhow::Result<(T, net::Halves)>>) -> usi
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_can_use_up_all_connections() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     // One viewer with many connections. Others are not affected.
     let login = Login::Viewer { token: world.guest.clone() };
     let mut connections = Vec::new();
@@ -219,7 +219,7 @@ async fn nobody_can_use_up_all_connections() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn directory_follows_the_computer() {
-    let world = world(Access::Ask, false).await;
+    let world = world(Access::Ask, Answer::No).await;
     let mut directory = viewer(&world, &world.admin);
     let device = device_where(&mut directory, |d| d.online).await;
     assert_eq!((device.name.as_str(), device.access), ("test pc", Access::Ask));
@@ -250,7 +250,7 @@ async fn directory_follows_the_computer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guests_only_reach_what_is_shared_with_them() {
-    let world = world(Access::Unattended, true).await;
+    let world = world(Access::Unattended, Answer::Once).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
 
@@ -278,7 +278,7 @@ async fn guests_only_reach_what_is_shared_with_them() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unsharing_stops_a_connection_that_is_being_prepared() {
-    let world = world(Access::Ask, false).await;
+    let world = world(Access::Ask, Answer::No).await;
     let code = world.db.create_code(Purpose::Computer).unwrap().0;
     let config = cleandesk_agent::enroll(&world.server, code, "slow pc".into(), Access::Ask).await.unwrap();
     world.db.share("guest", "slow pc", true).unwrap();
@@ -310,7 +310,7 @@ async fn unsharing_stops_a_connection_that_is_being_prepared() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guests_cannot_change_the_directory() {
-    let world = world(Access::Ask, false).await;
+    let world = world(Access::Ask, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     directory.send(ViewerToServer::SetAccess { device: device.id, access: Access::Unattended });
@@ -330,7 +330,7 @@ async fn guests_cannot_change_the_directory() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn clipboard_goes_both_ways_only_while_shared() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
@@ -368,7 +368,7 @@ async fn clipboard_goes_both_ways_only_while_shared() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_screens() {
-    let mut world = world(Access::Unattended, false).await;
+    let mut world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
@@ -407,7 +407,7 @@ async fn finished(files: &Files) -> Vec<Status> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn copying_files() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
@@ -455,7 +455,7 @@ async fn copying_files() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn drawing_on_the_screen() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
@@ -479,7 +479,7 @@ async fn drawing_on_the_screen() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_person_at_the_computer_decides() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     let status = || world.tray.status.borrow().clone();
     let choose = |choice| world.tray.choices.send(choice).unwrap();
     let mut directory = viewer(&world, &world.admin);
@@ -543,7 +543,7 @@ async fn the_person_at_the_computer_decides() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_is_connected_cannot_be_let_in_for_good() {
-    let world = world(Access::Unattended, true).await;
+    let world = world(Access::Unattended, Answer::Once).await;
     let status = || world.tray.status.borrow().clone();
     let choose = |choice| world.tray.choices.send(choice).unwrap();
     let mut directory = viewer(&world, &world.guest);
@@ -566,6 +566,104 @@ async fn whoever_is_connected_cannot_be_let_in_for_good() {
     until("the confirmation", || !status().locked).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn always_allowing_someone() {
+    let mut world = world(Access::Ask, Answer::Always).await;
+    let guest_id = world.db.viewer(&world.guest).unwrap().unwrap().id;
+    let allowed = |world: &World| world.tray.status.borrow().always_allowed.clone();
+    let mut admin = viewer(&world, &world.admin);
+    let mut guest = viewer(&world, &world.guest);
+    let device = device_where(&mut guest, |d| d.online && !d.always_allowed).await;
+    /// Connects, sees something and leaves.
+    async fn visit(world: &World, directory: &mut Directory, device: &Device) {
+        let (address, ticket) = ticket(directory, device).await;
+        // A name that they chose themselves, which must not end up in the list.
+        let session = Session::open(address, ticket, "The boss".into(), wake());
+        until("a frame", || session.frames() > 0).await;
+        drop(session);
+        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    }
+    visit(&world, &mut guest, &device).await;
+    assert_eq!(allowed(&world).iter().map(|person| person.name.as_str()).collect::<Vec<_>>(), ["guest"]);
+    device_where(&mut guest, |d| d.always_allowed && d.access == Access::Ask).await;
+    // It is about that person only.
+    let shown = device_where(&mut admin, |d| d.online).await;
+    assert!(!shown.always_allowed);
+
+    // From here on, the computer says no to everyone it has to ask about.
+    let restart = |world: &mut World, answer| {
+        world.agent.abort();
+        let path = world.config.path().join("agent.json");
+        let config = cleandesk_agent::Config::load(&path).unwrap();
+        async move {
+            let (tray_tx, mut trays) = mpsc::unbounded_channel();
+            let backend = Backend::TestPattern { answer, input: mpsc::unbounded_channel().0, tray: tray_tx };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
+            (agent, trays.recv().await.unwrap())
+        }
+    };
+    let restarted = restart(&mut world, Answer::No);
+    device_where(&mut guest, |d| !d.online).await;
+    (world.agent, world.tray) = restarted.await;
+    device_where(&mut guest, |d| d.online).await;
+    visit(&world, &mut guest, &device).await;
+    // Also if someone there chose to be asked about everyone else.
+    world.tray.choices.send(Choice::Access(Access::Ask)).unwrap();
+    device_where(&mut guest, |d| d.locked).await;
+    visit(&world, &mut guest, &device).await;
+    device_where(&mut admin, |d| d.online && d.locked).await;
+    let (address, other) = ticket(&mut admin, &device).await;
+    assert!(ended(&Session::open(address, other, "guest".into(), wake())).await.contains("declined"));
+
+    // Only those who can share the computer can take it back from afar, also while it is offline.
+    let ask_again = ViewerToServer::AskAgain { device: device.id.clone(), person: guest_id.clone() };
+    guest.send(ask_again.clone());
+    rejected(&mut guest).await;
+    let restarted = restart(&mut world, Answer::No);
+    device_where(&mut admin, |d| !d.online).await;
+    admin.send(ask_again);
+    device_where(&mut guest, |d| !d.online && !d.always_allowed).await;
+    (world.agent, world.tray) = restarted.await;
+    until("the computer to hear of it", || allowed(&world).is_empty()).await;
+    device_where(&mut guest, |d| d.online && !d.always_allowed).await;
+    let (address, asked) = ticket(&mut guest, &device).await;
+    assert!(ended(&Session::open(address, asked, String::new(), wake())).await.contains("declined"));
+    let saved = cleandesk_agent::Config::load(&world.config.path().join("agent.json")).unwrap();
+    assert_eq!((saved.ask_first, saved.always_allowed), (true, vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_again_is_chosen_in_the_tray() {
+    let world = world(Access::Ask, Answer::Always).await;
+    let status = || world.tray.status.borrow().clone();
+    let mut guest = viewer(&world, &world.guest);
+    let device = device_where(&mut guest, |d| d.online).await;
+    let (address, first) = ticket(&mut guest, &device).await;
+    let session = Session::open(address, first, String::new(), wake());
+    until("a frame", || session.frames() > 0).await;
+    device_where(&mut guest, |d| d.always_allowed).await;
+    // Takes effect the next time, also if they had a ticket already.
+    let (address, second) = ticket(&mut guest, &device).await;
+    world.tray.choices.send(Choice::AskAgain(status().always_allowed[0].number)).unwrap();
+    device_where(&mut guest, |d| !d.always_allowed).await;
+    assert!(!matches!(session.phase(), Phase::Ended(_)));
+    drop(session);
+    until("nobody", || status().connected.is_none()).await;
+    let session = Session::open(address, second, String::new(), wake());
+    until("a frame", || session.frames() > 0).await;
+    // It was asked, because the answer was "always" again.
+    until("the answer", || status().always_allowed.len() == 1).await;
+
+    // Whoever is removed from the server is gone from the menu too.
+    let mut admin = viewer(&world, &world.admin);
+    device_where(&mut admin, |d| d.online).await;
+    let person = world.db.viewer(&world.guest).unwrap().unwrap().id;
+    device_where(&mut guest, |d| d.always_allowed).await;
+    admin.send(ViewerToServer::RemovePerson { person });
+    until("the menu", || status().always_allowed.is_empty()).await;
+}
+
 /// Waits for a message from the server that `pick` accepts.
 async fn message<T>(directory: &mut Directory, mut pick: impl FnMut(ServerToViewer) -> Option<T>) -> T {
     next(directory, |event| match event {
@@ -585,7 +683,7 @@ async fn rejected(directory: &mut Directory) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inviting_someone_and_making_them_an_admin() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     let mut admin = viewer(&world, &world.admin);
     admin.send(ViewerToServer::CreateCode(Purpose::Person));
     let code = message(&mut admin, |message| match message {
@@ -651,7 +749,7 @@ async fn inviting_someone_and_making_them_an_admin() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn owners_share_their_computer() {
-    let world = world(Access::Unattended, false).await;
+    let world = world(Access::Unattended, Answer::No).await;
     let token = world.db.add_viewer("Anna", false).unwrap();
     let anna_id = world.db.viewer(&token).unwrap().unwrap().id;
     let guest_id = world.db.viewer(&world.guest).unwrap().unwrap().id;
@@ -684,7 +782,7 @@ async fn owners_share_their_computer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn codes_cannot_be_guessed() {
-    let world = world(Access::Ask, false).await;
+    let world = world(Access::Ask, Answer::No).await;
     for _ in 0..10 {
         let wrong = join(&world.server, Secret::generate_code(), "Anna".into()).await.unwrap_err();
         assert!(wrong.to_string().contains("wrong, used"), "{wrong}");

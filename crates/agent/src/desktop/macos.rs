@@ -33,7 +33,9 @@ use tracing::{info, warn};
 
 use super::macos_overlay::Overlay;
 use super::tray::Tray;
-use super::{Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, marks, polled_clipboard};
+use super::{
+    Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, marks, polled_clipboard,
+};
 use crate::video::frame_channel;
 
 const FPS: i32 = 30;
@@ -144,7 +146,7 @@ pub fn show_tray(tray: Tray) {
     super::macos_tray::show(tray);
 }
 
-pub async fn ask(caller: &Caller) -> Result<bool> {
+pub async fn ask(caller: &Caller) -> Result<Answer> {
     let message = match caller.origin() {
         Some(origin) => format!("{}\n\n{origin}", caller.question()),
         None => caller.question(),
@@ -159,8 +161,9 @@ pub async fn ask(caller: &Caller) -> Result<bool> {
 
 /// Waits for an answer, and takes the question away if `cancelled` says it no longer matters. `None`
 /// if it could not be shown.
-fn show_question(message: &str, cancelled: impl Fn() -> bool) -> Option<bool> {
+fn show_question(message: &str, cancelled: impl Fn() -> bool) -> Option<Answer> {
     const ALTERNATE_BUTTON: usize = 1;
+    const OTHER_BUTTON: usize = 2;
     // SAFETY: the dictionary has the documented key and value types, and the pointers are valid.
     unsafe {
         // The default button declines, so that pressing Return by accident does not let anyone in.
@@ -170,12 +173,14 @@ fn show_question(message: &str, cancelled: impl Fn() -> bool) -> Option<bool> {
                 kCFUserNotificationAlertMessageKey?,
                 kCFUserNotificationDefaultButtonTitleKey?,
                 kCFUserNotificationAlternateButtonTitleKey?,
+                kCFUserNotificationOtherButtonTitleKey?,
             ],
             &[
                 &CFString::from_str("CleanDesk"),
                 &CFString::from_str(message),
                 &CFString::from_str("Decline"),
                 &CFString::from_str("Allow"),
+                &CFString::from_str("Always allow"),
             ],
         );
         let mut error = 0;
@@ -186,10 +191,14 @@ fn show_question(message: &str, cancelled: impl Fn() -> bool) -> Option<bool> {
             // The question has a time limit of its own. This is in case its answer gets lost.
             if cancelled() || asked.elapsed().as_secs_f64() > ASK_SECONDS + 2.0 {
                 question.cancel();
-                return Some(false);
+                return Some(Answer::No);
             }
         }
-        Some(response & 0b11 == ALTERNATE_BUTTON)
+        Some(match response & 0b11 {
+            ALTERNATE_BUTTON => Answer::Once,
+            OTHER_BUTTON => Answer::Always,
+            _ => Answer::No,
+        })
     }
 }
 

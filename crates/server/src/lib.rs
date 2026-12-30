@@ -212,6 +212,17 @@ impl Server {
                             tokio::time::sleep(CHOICE_INTERVAL).await;
                         }
                     }
+                    AgentToServer::AlwaysAllowed(people) => {
+                        let (changed, ask_again) = self.db.set_always_allowed(&id, &people)?;
+                        if !ask_again.is_empty() {
+                            let _ = confirm.try_send(ServerToAgent::AskAgain(ask_again));
+                        }
+                        if changed {
+                            info!(id, ?people, "always allowed at the computer");
+                            self.changed.send_replace(());
+                            tokio::time::sleep(CHOICE_INTERVAL).await;
+                        }
+                    }
                     AgentToServer::OfferReady { offer } => {
                         let mut offers = lock(&self.offers);
                         if offers.get(&offer).is_some_and(|(device, _)| *device == id)
@@ -308,7 +319,9 @@ impl Server {
         let _order = lock(&self.order);
         let viewer = self.viewer(token)?;
         let allowed = match &change {
-            ViewerToServer::Share { device, .. } => self.db.may_share(&viewer, device)?,
+            ViewerToServer::Share { device, .. } | ViewerToServer::AskAgain { device, .. } => {
+                self.db.may_share(&viewer, device)?
+            }
             _ => viewer.admin,
         };
         if !allowed {
@@ -322,6 +335,13 @@ impl Server {
             ViewerToServer::Ping | ViewerToServer::Connect { .. } => unreachable!("not a change"),
             ViewerToServer::Share { device, person, shared } => {
                 self.db.set_shared(&person, &device, shared)?;
+            }
+            ViewerToServer::AskAgain { device, person } => {
+                self.db.ask_again(&device, &person)?;
+                // If it is offline, it hears of this when it comes back.
+                if let Some(agent) = lock(&self.agents).get(&device) {
+                    let _ = agent.tx.try_send(ServerToAgent::AskAgain(vec![person]));
+                }
             }
             ViewerToServer::SetAccess { device, access } => {
                 let refused =
@@ -356,6 +376,10 @@ impl Server {
             ViewerToServer::RemovePerson { person } => {
                 if !self.db.remove_person(&person)? {
                     return rejected(LAST_ADMIN);
+                }
+                // Would do no harm, because nobody gets the same ID. But it is still in their menus.
+                for agent in lock(&self.agents).values() {
+                    let _ = agent.tx.try_send(ServerToAgent::AskAgain(vec![person.clone()]));
                 }
             }
             ViewerToServer::ChangeSetting(ServerSetting::CodeMinutes(minutes))
@@ -394,7 +418,7 @@ impl Server {
         };
         // Does not say whether it exists.
         let access = access.context("this computer is no longer in the directory")?;
-        let viewer = viewer.name;
+        let Viewer { id: person, name: viewer, .. } = viewer;
         let (address, agent) = lock(&self.agents)
             .get(device)
             .map(|agent| (agent.address.clone(), agent.tx.clone()))
@@ -407,7 +431,8 @@ impl Server {
         lock(&self.offers).insert(offer, (device.to_owned(), ready_tx));
         let _pending = PendingOffer { server: self, offer };
         let delivered = tokio::time::timeout(OFFER_TIMEOUT, async {
-            agent.send(ServerToAgent::Offer { offer, ticket: ticket.clone(), viewer, access }).await.ok()?;
+            let ticket = ticket.clone();
+            agent.send(ServerToAgent::Offer { offer, ticket, person, viewer, access }).await.ok()?;
             ready_rx.await.ok()
         })
         .await;

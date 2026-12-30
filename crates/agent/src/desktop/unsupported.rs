@@ -2,7 +2,7 @@ use std::any::Any;
 
 use anyhow::{Result, bail};
 
-use super::{Caller, Desktop};
+use super::{Answer, Caller, Desktop};
 
 pub async fn open(_caller: &Caller) -> Result<Desktop> {
     bail!("controlling this operating system is not supported yet")
@@ -10,7 +10,7 @@ pub async fn open(_caller: &Caller) -> Result<Desktop> {
 
 pub fn show_tray(_tray: super::tray::Tray) {}
 
-pub async fn ask(_caller: &Caller) -> Result<bool> {
+pub async fn ask(_caller: &Caller) -> Result<Answer> {
     bail!("controlling this operating system is not supported yet")
 }
 

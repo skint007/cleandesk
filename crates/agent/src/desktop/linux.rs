@@ -22,7 +22,7 @@ use tracing::{info, warn};
 use super::linux_overlay::Overlay;
 use super::marks;
 use super::tray::Tray;
-use super::{Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend};
+use super::{Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -783,7 +783,7 @@ pub fn show_tray(tray: Tray) {
     tokio::spawn(super::linux_tray::show(tray));
 }
 
-pub async fn ask(caller: &Caller) -> Result<bool> {
+pub async fn ask(caller: &Caller) -> Result<Answer> {
     let connection = zbus::Connection::session().await?;
     let proxy = NotificationsProxy::new(&connection).await?;
     let mut actions = proxy.receive_action_invoked().await?;
@@ -792,7 +792,7 @@ pub async fn ask(caller: &Caller) -> Result<bool> {
     if let Some(origin) = caller.origin() {
         body = format!("{body}\n{}", escape(&origin));
     }
-    let id = notify(&proxy, &body, &["allow", "Allow", "deny", "Decline"])
+    let id = notify(&proxy, &body, &["allow", "Allow", "always", "Always allow", "deny", "Decline"])
         .await
         .context("could not ask for permission at the computer")?;
     // Takes the question away when we are done, or when the viewer gives up and drops us.
@@ -805,19 +805,23 @@ pub async fn ask(caller: &Caller) -> Result<bool> {
                 // First, because a click also closes the question.
                 Some(signal) = actions.next() => {
                     if let Ok(args) = signal.args() && args.id == id {
-                        return args.action == "allow";
+                        return match args.action.as_str() {
+                            "allow" => Answer::Once,
+                            "always" => Answer::Always,
+                            _ => Answer::No,
+                        };
                     }
                 }
                 Some(signal) = closures.next() => {
                     if let Ok(args) = signal.args() && args.id == id {
-                        return false;
+                        return Answer::No;
                     }
                 }
-                else => return false,
+                else => return Answer::No,
             }
         }
     };
-    Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(false))
+    Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(Answer::No))
 }
 
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {

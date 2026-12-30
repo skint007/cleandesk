@@ -71,6 +71,12 @@ impl Db {
                  viewer TEXT NOT NULL,
                  device TEXT NOT NULL,
                  PRIMARY KEY (viewer, device)
+             );
+             CREATE TABLE IF NOT EXISTS always_allowed (
+                 device TEXT NOT NULL,
+                 person TEXT NOT NULL,
+                 revoked INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (device, person)
              );",
         )?;
         // Added later.
@@ -211,6 +217,10 @@ impl Db {
     /// with them.
     pub fn devices_for(&self, viewer: &Viewer) -> Result<Vec<Device>> {
         let mut devices = self.devices()?;
+        let always_allowed = self.always_allowed(&viewer.id)?;
+        for device in &mut devices {
+            device.always_allowed = always_allowed.contains(&device.id);
+        }
         if !viewer.admin {
             let shared = self.shared_with(&viewer.name)?;
             devices.retain_mut(|device| {
@@ -227,6 +237,53 @@ impl Db {
         let mut query = conn.prepare("SELECT device FROM shares WHERE viewer = ?1")?;
         let rows = query.query_map([viewer], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The devices that let someone in without asking, because a person there chose that.
+    fn always_allowed(&self, person: &str) -> Result<HashSet<DeviceId>> {
+        let conn = self.conn();
+        let mut query =
+            conn.prepare("SELECT device FROM always_allowed WHERE person = ?1 AND NOT revoked")?;
+        let rows = query.query_map([person], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Notes whom a device always lets in, as it says itself. Returns whether that is new, and whom it has to ask
+    /// about again: people who are gone, or for whom [`Self::ask_again`] was called.
+    pub fn set_always_allowed(&self, device: &str, people: &[PersonId]) -> Result<(bool, Vec<PersonId>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before: Vec<PersonId> = tx
+            .prepare("SELECT person FROM always_allowed WHERE device = ?1")?
+            .query_map([device], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut changed = 0;
+        for person in before.iter().filter(|person| !people.contains(person)) {
+            let change = "DELETE FROM always_allowed WHERE device = ?1 AND person = ?2";
+            changed += tx.execute(change, [device, person])?;
+        }
+        let mut ask_again = Vec::new();
+        for person in people {
+            // Only if both are still there.
+            changed += tx.execute(
+                "INSERT OR IGNORE INTO always_allowed (device, person)
+                 SELECT devices.id, viewers.id FROM devices, viewers WHERE devices.id = ?1 AND viewers.id = ?2",
+                [device, person],
+            )?;
+            let counts = "SELECT 1 FROM always_allowed WHERE device = ?1 AND person = ?2 AND NOT revoked";
+            if !tx.prepare_cached(counts)?.exists([device, person])? {
+                ask_again.push(person.clone());
+            }
+        }
+        tx.commit()?;
+        Ok((changed > 0, ask_again))
+    }
+
+    /// Takes back that a device always lets someone in. Kept until the device has confirmed it, which can be offline.
+    pub fn ask_again(&self, device: &str, person: &str) -> Result<()> {
+        let change = "UPDATE always_allowed SET revoked = 1 WHERE device = ?1 AND person = ?2";
+        self.conn().execute(change, [device, person])?;
+        Ok(())
     }
 
     pub fn may_connect(&self, viewer: &Viewer, device: &str) -> Result<bool> {
@@ -265,7 +322,10 @@ impl Db {
             let mut shared: Vec<_> = self.shared_with(&name)?.into_iter().collect();
             shared.retain(|device| viewer.admin || own.contains(device));
             shared.sort();
-            people.push(Person { id, name, admin, shared });
+            let mut always_allowed: Vec<_> = self.always_allowed(&id)?.into_iter().collect();
+            always_allowed.retain(|device| viewer.admin || own.contains(device));
+            always_allowed.sort();
+            people.push(Person { id, name, admin, shared, always_allowed });
         }
         Ok(people)
     }
@@ -335,6 +395,7 @@ impl Db {
     }
 
     /// All devices by name. `online` is always false and `address` missing here; only the running server knows.
+    /// So is `always_allowed`, which depends on who is asking.
     pub fn devices(&self) -> Result<Vec<Device>> {
         let conn = self.conn();
         let mut query = conn.prepare(
@@ -353,6 +414,7 @@ impl Db {
                 version: row.get(6)?,
                 owner: row.get(7)?,
                 address: None,
+                always_allowed: false,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -397,6 +459,7 @@ impl Db {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM devices WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM shares WHERE device = ?1", [id])?;
+        tx.execute("DELETE FROM always_allowed WHERE device = ?1", [id])?;
         Ok(tx.commit()?)
     }
 
@@ -522,6 +585,10 @@ fn insert_viewer(conn: &Connection, name: &str, admin: bool) -> Result<Option<Se
 fn delete_viewer(conn: &Connection, name: &str) -> Result<bool> {
     conn.execute(
         "UPDATE devices SET owner = NULL WHERE owner = (SELECT id FROM viewers WHERE name = ?1)",
+        [name],
+    )?;
+    conn.execute(
+        "DELETE FROM always_allowed WHERE person = (SELECT id FROM viewers WHERE name = ?1)",
         [name],
     )?;
     // Someone else can get the same name later.
@@ -757,6 +824,56 @@ mod tests {
         assert!(db.may_connect(&ben, &pc).unwrap() && db.may_connect(&anna, &pc).unwrap());
         db.remove_viewer("Anna").unwrap();
         assert!(db.devices().unwrap().iter().all(|device| device.owner.is_none()));
+    }
+
+    #[test]
+    fn only_the_computer_adds_someone_who_is_always_allowed() {
+        let db = Db::in_memory().unwrap();
+        let [pc, den] = ["pc", "den"].map(|name| {
+            let (code, _) = db.create_code(Purpose::Computer).unwrap();
+            db.enroll(&code, name, "Linux", Access::Ask).unwrap().unwrap().0
+        });
+        let admin = add_viewer(&db, "me", true);
+        let [anna, ben] = ["Anna", "Ben"].map(|name| add_viewer(&db, name, false));
+        db.set_owner(&pc, Some(&anna.id)).unwrap();
+        db.set_shared(&ben.id, &pc, true).unwrap();
+        let of = |viewer: &Viewer, person: &Viewer| {
+            let people = db.people_for(viewer).unwrap().into_iter();
+            people.filter(|other| other.id == person.id).flat_map(|person| person.always_allowed).count()
+        };
+        let shown = |viewer: &Viewer| {
+            db.devices_for(viewer).unwrap().iter().filter(|device| device.always_allowed).count()
+        };
+
+        let both = [ben.id.clone(), admin.id.clone()];
+        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (true, vec![]));
+        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (false, vec![]));
+        db.set_always_allowed(&den, &both[..1]).unwrap();
+        assert_eq!((shown(&ben), shown(&admin), shown(&anna)), (1, 1, 0));
+        // Owners only learn about their own.
+        assert_eq!((of(&admin, &ben), of(&anna, &ben), of(&anna, &admin)), (2, 1, 1));
+
+        // Counts here at once, and until the computer has done it too.
+        db.ask_again(&pc, &ben.id).unwrap();
+        assert_eq!((shown(&ben), of(&anna, &ben)), (0, 0));
+        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (false, vec![ben.id.clone()]));
+        assert_eq!(db.set_always_allowed(&pc, &both[1..]).unwrap(), (true, vec![]));
+        // This does not add anyone.
+        db.ask_again(&pc, &ben.id).unwrap();
+        assert_eq!(shown(&ben), 0);
+        // Chosen again at the computer.
+        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (true, vec![]));
+        assert_eq!(shown(&ben), 1);
+
+        // Gone, also if someone else gets the name.
+        db.remove_viewer("Ben").unwrap();
+        let new_ben = add_viewer(&db, "Ben", false);
+        db.set_shared(&new_ben.id, &pc, true).unwrap();
+        assert_eq!(db.set_always_allowed(&pc, &both).unwrap(), (false, vec![ben.id]));
+        assert_eq!((shown(&new_ben), of(&admin, &new_ben)), (0, 0));
+        db.remove_device(&pc).unwrap();
+        assert_eq!(db.set_always_allowed(&pc, &both[1..]).unwrap(), (false, vec![admin.id.clone()]));
+        assert_eq!(of(&admin, &admin), 0);
     }
 
     #[test]

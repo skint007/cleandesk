@@ -432,7 +432,7 @@ impl App {
         }
         ui.weak(
             "Choose who can see your computer and connect to it. Admins always can. If it asks first, you still \
-             decide each time.",
+             decide each time, unless you chose \"Always allow\" for someone there.",
         );
         for device in own {
             settings_start(ui, &device.name);
@@ -443,21 +443,43 @@ impl App {
     /// Everyone who may or may not connect to a computer.
     pub(super) fn show_shares(&self, ui: &mut Ui, device: &Device) {
         // The owner always can, like admins.
-        let others = |person: &&Person| !person.admin && Some(&person.id) != device.owner.as_ref();
-        let others: Vec<&Person> = self.people.iter().filter(others).collect();
-        if others.is_empty() {
+        let other = |person: &Person| !person.admin && Some(&person.id) != device.owner.as_ref();
+        if !self.people.iter().any(other) {
             ui.add_space(8.0);
             ui.weak("There is nobody else to share it with.");
         }
-        for person in others {
-            setting(ui, &person.name, "", 38.0, |ui| {
+        for person in &self.people {
+            let always_allowed = person.always_allowed.contains(&device.id);
+            if !always_allowed && !other(person) {
+                continue;
+            }
+            let explanation = if always_allowed { "Does not have to ask" } else { "" };
+            let room = if always_allowed { 134.0 } else { 38.0 };
+            setting(ui, &person.name, explanation, room, |ui| {
                 ui.push_id((&device.id, &person.id), |ui| {
+                    if !other(person) {
+                        // Below the other buttons, where there would be a switch.
+                        ui.add_space(38.0 + ui.spacing().item_spacing.x);
+                        self.show_ask_again(ui, device, person);
+                        return;
+                    }
                     let mut shared = person.shared.contains(&device.id);
                     if switch(ui, &mut shared, &format!("{} can connect to {}", person.name, device.name)) {
                         self.share(device, person, shared);
                     }
+                    if always_allowed {
+                        self.show_ask_again(ui, device, person);
+                    }
                 });
             });
+        }
+    }
+
+    fn show_ask_again(&self, ui: &mut Ui, device: &Device, person: &Person) {
+        let explanation =
+            "They were always allowed by someone at this computer. After this, it asks about them again.";
+        if ui.button("Ask again").on_hover_text(explanation).clicked() {
+            self.send(ViewerToServer::AskAgain { device: device.id.clone(), person: person.id.clone() });
         }
     }
 

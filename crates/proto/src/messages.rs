@@ -61,6 +61,8 @@ pub struct Device {
     pub owner: Option<PersonId>,
     /// Where it accepts sessions, as `ip:port`. `None` while it is offline.
     pub address: Option<String>,
+    /// Someone at the computer chose to always allow the receiver of this, even with [`Access::Ask`].
+    pub always_allowed: bool,
 }
 
 /// Someone who uses the viewer, as the server describes them to themselves.
@@ -82,6 +84,8 @@ pub struct Person {
     pub admin: bool,
     /// Which computers were shared with them, among those that the receiver of this can share.
     pub shared: Vec<DeviceId>,
+    /// Which of the same computers let them in without asking, because someone there chose that.
+    pub always_allowed: Vec<DeviceId>,
 }
 
 /// What admins can change about the server while it is running.
@@ -194,11 +198,16 @@ pub enum ServerToAgent {
     Offer {
         offer: u64,
         ticket: Secret,
+        person: PersonId,
+        /// Their name.
         viewer: String,
         access: Access,
     },
     /// What is set now. Sent at login and after every change.
     Access(Access),
+    /// These are no longer always allowed. Answered with [`AgentToServer::AlwaysAllowed`] if some of them were.
+    /// There is no message for the opposite: only someone at the computer can choose that.
+    AskAgain(Vec<PersonId>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -210,6 +219,9 @@ pub enum AgentToServer {
     },
     /// Someone at the computer chose this.
     SetAccess(Access),
+    /// Everyone who gets in without asking, by the choice of someone at the computer. Sent at login and after every
+    /// change.
+    AlwaysAllowed(Vec<PersonId>),
 }
 
 // ---- Viewer <-> server ----
@@ -225,6 +237,12 @@ pub enum ViewerToServer {
         device: DeviceId,
         person: PersonId,
         shared: bool,
+    },
+    /// No longer lets someone in just because a person at the computer once chose to always allow them. For the
+    /// same people as [`Self::Share`].
+    AskAgain {
+        device: DeviceId,
+        person: PersonId,
     },
     // The rest need an admin viewer.
     SetAccess {

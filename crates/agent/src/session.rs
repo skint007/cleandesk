@@ -6,12 +6,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
 use cleandesk_proto::{
-    Access, AgentToViewer, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys, write_msg,
+    AgentToViewer, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys, write_msg,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
-use crate::desktop::Caller;
+use crate::desktop::{Answer, Caller};
 use crate::flow::Flow;
 use crate::{Agent, Offer, lock, video};
 
@@ -80,11 +80,16 @@ async fn session(
     tx: &mpsc::Sender<AgentToViewer>,
     incoming: &mut mpsc::Receiver<ViewerToAgent>,
 ) -> Result<&'static str> {
+    // Looked up now, because someone can have chosen something else after the offer came.
+    let asks = || agent.door.asks(offer.access, &offer.person);
+    let asked = asks();
     let prepare = async {
-        if offer.access == Access::Ask {
+        if asked {
             tx.send(AgentToViewer::AwaitingApproval).await?;
-            if !agent.backend.ask(caller).await? {
-                bail!("the request was declined or nobody answered");
+            match agent.backend.ask(caller).await? {
+                Answer::No => bail!("the request was declined or nobody answered"),
+                Answer::Once => {}
+                Answer::Always => agent.door.always_allow(&offer.person, &offer.viewer),
             }
         }
         tokio::time::timeout(OPEN_TIMEOUT, agent.backend.open(caller))
@@ -96,7 +101,7 @@ async fn session(
         () = disconnected(incoming) => return Ok("the viewer left"),
     };
     // Someone may have changed their mind while it was opening.
-    if agent.door.access(offer.access) != offer.access {
+    if !asked && asks() {
         bail!("someone at the computer now wants to be asked first");
     }
     let mut ended = agent.ended.subscribe();

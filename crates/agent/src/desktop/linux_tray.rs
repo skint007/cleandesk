@@ -77,11 +77,12 @@ impl ksni::Tray for TrayIcon {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut menu = Vec::new();
+        let mut menu: Vec<MenuItem<Self>> = Vec::new();
         // Those that exclude each other have to be one group. As single items with a tick, KDE takes the tick
         // away when the user clicks on the one that has it.
         let mut group: Vec<(RadioItem, Option<Choice>)> = Vec::new();
         let mut selected = usize::MAX;
+        let mut place = 0;
         for entry in self.status.menu() {
             // A single underscore would mark the letter after it.
             match entry.map_label(|label| label.replace('_', "__")) {
@@ -95,6 +96,9 @@ impl ksni::Tray for TrayIcon {
                     menu.push(StandardItem { label, enabled, activate, ..StandardItem::default() }.into());
                 }
                 Entry::Action { label, chosen: Some(chosen), choice } => {
+                    if group.is_empty() {
+                        place = menu.len();
+                    }
                     if chosen {
                         selected = group.len();
                     }
@@ -107,7 +111,7 @@ impl ksni::Tray for TrayIcon {
         let select = Box::new(move |icon: &mut Self, index: usize, token| {
             icon.choose(choices.get(index).copied().flatten(), token);
         });
-        menu.push(RadioGroup { selected, select, options }.into());
+        menu.insert(place, RadioGroup { selected, select, options }.into());
         menu
     }
 }
