@@ -188,7 +188,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
     update::OTHER_PROTOCOL.store(false, Ordering::Relaxed);
     loop {
         match read_live(&mut reader, CONTROL_LIMIT).await? {
-            ServerToAgent::Ping => {}
+            ServerToAgent::Ping => agent.door.try_again(),
             ServerToAgent::Access(access) => agent.door.server_says(access),
             ServerToAgent::AskAgain(people) => {
                 agent.door.ask_again(|person| people.contains(&person.id));

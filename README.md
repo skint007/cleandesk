@@ -150,7 +150,8 @@ and asks no matter what the server says, except about those whom someone there a
 
 "Always allow" can only be chosen in the question at that computer. To take it back, use "Stop always allowing" in
 the icon's menu there. Admins and the computer's owner can also do it in the viewer, with "Ask again" where they
-share the computer. That works while the computer is offline too: it then hears of it when it comes back. Someone who
+share the computer. That works while the computer is offline too: it then hears of it when it comes back. A session that is open goes on,
+and someone who was just about to connect can still do so for up to 30 seconds. Someone who
 was removed from the server and invited again has to ask again, also with the same name. The computer relies on the
 server to say who is connecting, so whoever breaks into the server could pass for someone who is always allowed.
 

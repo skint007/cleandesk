@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cleandesk_proto::{Access, AgentToServer, PersonId};
 use tokio::sync::{mpsc, watch};
@@ -24,6 +24,8 @@ pub(crate) struct Door {
     server: Mutex<Option<mpsc::Sender<AgentToServer>>>,
     /// Counts those who were ever always allowed.
     numbers: AtomicU64,
+    /// The server could not be told who is always allowed, although it is connected.
+    unsaid: AtomicBool,
 }
 
 impl Door {
@@ -41,6 +43,7 @@ impl Door {
             config_path,
             server: Mutex::default(),
             numbers,
+            unsaid: AtomicBool::new(false),
         }
     }
 
@@ -85,10 +88,17 @@ impl Door {
     fn change_allowed(&self, change: impl FnOnce(&mut Vec<Allowed>) -> bool) {
         // First, because saving can take a while, and nobody may slip in meanwhile.
         self.status.send_if_modified(|status| change(&mut status.always_allowed));
+        self.try_again();
+    }
+
+    /// Saves who is always allowed and tells the server, unless that was done already. To be called from time to time,
+    /// in case it did not work before.
+    pub fn try_again(&self) {
         let mut config = lock(&self.config);
-        // Also if it could not be saved the last time.
         if config.always_allowed != self.always_allowed() {
             self.save(&mut config);
+        } else if self.unsaid.load(Ordering::Relaxed) {
+            self.say(&config);
         }
     }
 
@@ -102,8 +112,8 @@ impl Door {
     fn say(&self, config: &Config) {
         if let Some(server) = &*lock(&self.server) {
             let people = config.always_allowed.iter().map(|person| person.id.clone()).collect();
-            // If this fails, the connection is about to end. The next login says it again.
-            let _ = server.try_send(AgentToServer::AlwaysAllowed(people));
+            let failed = server.try_send(AgentToServer::AlwaysAllowed(people)).is_err();
+            self.unsaid.store(failed, Ordering::Relaxed);
         }
     }
 
@@ -459,7 +469,7 @@ mod tests {
         let home = Home::new(false);
         let (tx, mut server) = mpsc::channel(8);
         let _online = home.door.online(tx);
-        let mut told = || {
+        let mut told = move || {
             std::iter::from_fn(|| server.try_recv().ok()).map(|msg| format!("{msg:?}")).collect::<Vec<_>>()
         };
         home.door.always_allow(&"a".into(), "Anna");
@@ -476,8 +486,20 @@ mod tests {
             ([false, false], vec!["AlwaysAllowed([\"a\"])".into()])
         );
         std::fs::remove_dir(&path).unwrap();
-        home.door.ask_again(|_| true);
+        home.door.try_again();
         assert_eq!((told(), home.saved().always_allowed), (vec!["AlwaysAllowed([])".into()], vec![]));
+        home.door.try_again();
+        assert!(told().is_empty());
+
+        // The connection was busy.
+        let (tx, mut server) = mpsc::channel(1);
+        let _online = home.door.online(tx);
+        home.door.always_allow(&"b".into(), "Ben");
+        let mut heard = || server.try_recv().map(|msg| format!("{msg:?}"));
+        assert_eq!(heard().unwrap(), "AlwaysAllowed([])");
+        assert!(heard().is_err());
+        home.door.try_again();
+        assert_eq!(heard().unwrap(), "AlwaysAllowed([\"b\"])");
     }
 
     #[test]
