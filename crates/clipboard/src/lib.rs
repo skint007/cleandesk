@@ -18,12 +18,12 @@ pub struct Filter {
 impl Filter {
     /// What to send to the other computer after `text` was copied on this one.
     pub fn copied(&mut self, text: String) -> Option<String> {
-        self.check(text).filter(|text| self.last.as_ref() != Some(text)).inspect(|text| self.remember(text))
+        usable(text).filter(|text| self.last.as_ref() != Some(text)).inspect(|text| self.remember(text))
     }
 
     /// What to put on this computer's clipboard after `text` came from the other one.
     pub fn received(&mut self, text: String) -> Option<String> {
-        self.check(text).inspect(|text| self.remember(text))
+        usable(text).inspect(|text| self.remember(text))
     }
 
     /// Any text is new from now on.
@@ -34,16 +34,17 @@ impl Filter {
     fn remember(&mut self, text: &str) {
         self.last = Some(text.to_owned());
     }
+}
 
-    /// Uses the same line endings everywhere. Otherwise text would look new after a round trip.
-    fn check(&self, text: String) -> Option<String> {
-        let text = if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text };
-        if text.len() > CLIPBOARD_LIMIT {
-            info!("not sharing {} bytes of copied text, which is over the limit", text.len());
-            return None;
-        }
-        (!text.is_empty()).then_some(text)
+/// The text as it is shared, or `None` if it is empty or too long. Uses the same line endings everywhere.
+/// Otherwise text would look new after a round trip.
+pub fn usable(text: String) -> Option<String> {
+    let text = if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text };
+    if text.len() > CLIPBOARD_LIMIT {
+        info!("not sharing {} bytes of copied text, which is over the limit", text.len());
+        return None;
     }
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]

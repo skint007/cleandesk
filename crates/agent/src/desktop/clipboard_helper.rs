@@ -80,7 +80,12 @@ async fn serve(backend: &ClipboardBackend) -> Result<()> {
                 Some(text) => tell(&mut to_helper, ToHelper::Set(text)).await?,
                 None => return Ok(()),
             },
-            text = copied.recv() => backend.copied(text.context("the clipboard helper stopped")?),
+            text = copied.recv() => {
+                let text = text.context("the clipboard helper stopped")?;
+                if let Some(period) = backend.period() {
+                    backend.copied(period, text);
+                }
+            }
         }
     }
 }

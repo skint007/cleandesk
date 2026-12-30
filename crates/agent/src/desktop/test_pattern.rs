@@ -61,7 +61,9 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
         let mut count = 0;
         while let Some(text) = backend.received().await {
             count += 1;
-            backend.copied(format!("remote {count} {text}"));
+            if let Some(period) = backend.period() {
+                backend.copied(period, format!("remote {count} {text}"));
+            }
         }
     });
     Desktop { frames, input, clipboard, screens: screens_side, marks }

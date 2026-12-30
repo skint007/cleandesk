@@ -22,7 +22,7 @@ pub fn start(backend: ClipboardBackend) {
             // What was copied before does not count.
             let mut seen = change_count();
             let mut latest = seen;
-            while backend.is_shared() {
+            while let Some(period) = backend.period() {
                 let next = async { tokio::time::timeout(INTERVAL, backend.received()).await };
                 match runtime.block_on(next) {
                     Ok(Some(text)) => {
@@ -39,10 +39,10 @@ pub fn start(backend: ClipboardBackend) {
                         let settled = std::mem::replace(&mut latest, count) == count;
                         let changed = settled && std::mem::replace(&mut seen, count) != count;
                         if changed
-                            && backend.is_shared()
+                            && backend.period() == Some(period)
                             && let Some(text) = clipboard.read()
                         {
-                            backend.copied(text);
+                            backend.copied(period, text);
                         }
                     }
                 }

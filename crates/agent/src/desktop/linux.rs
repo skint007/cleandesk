@@ -384,18 +384,19 @@ mod clipboard {
                     // Reading gives us whatever is there by then. If something else was copied in the
                     // meantime, its change has arrived too, and only that says whether it is a secret.
                     let text = loop {
-                        let text = if backend.is_shared() {
-                            read_change(portal, session, &change).await
-                        } else {
-                            None
+                        let text = match backend.period() {
+                            Some(period) => {
+                                read_change(portal, session, &change).await.map(|text| (period, text))
+                            }
+                            None => None,
                         };
                         match changes.next().now_or_never() {
                             Some(Some(newer)) => change = parse(&newer)?,
                             _ => break text,
                         }
                     };
-                    if let Some(text) = text {
-                        backend.copied(text);
+                    if let Some((period, text)) = text {
+                        backend.copied(period, text);
                     }
                 }
             }
