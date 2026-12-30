@@ -53,9 +53,12 @@ pub fn open(token: Option<String>) {
 #[cfg(windows)]
 pub fn open(_: Option<String>) {
     let Some(viewer) = find() else { return warn!("the viewer is not installed any more") };
-    if let Err(e) = crate::service::open_as_user(&viewer, "--show") {
-        warn!("could not open the viewer: {e}");
-    }
+    // Windows can take a moment, for example to check the program for viruses.
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = crate::service::open_as_user(&viewer, "--show") {
+            warn!("could not open the viewer: {e}");
+        }
+    });
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

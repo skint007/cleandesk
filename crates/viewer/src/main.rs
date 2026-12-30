@@ -34,7 +34,7 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let _guard = runtime.enter();
     if cli.show {
-        let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+        let token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|token| !token.is_empty());
         if runtime.block_on(window::show_existing(&settings, token)) {
             return Ok(());
         }

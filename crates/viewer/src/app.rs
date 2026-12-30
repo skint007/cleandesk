@@ -49,7 +49,8 @@ pub struct App {
     /// `None` once the window is closing.
     shortcuts: Option<Shortcuts>,
     /// From later starts that want to see this window.
-    requests: window::Requests,
+    /// `None` once the window is closing.
+    requests: Option<window::Requests>,
 }
 
 enum Link {
@@ -114,7 +115,7 @@ impl App {
         grab.on_change(wake.clone());
         let mut app = Self {
             shortcuts: Some(Shortcuts::new(cc)),
-            requests: window::listen(settings_path.clone(), wake.clone()),
+            requests: Some(window::listen(&settings_path, wake.clone())),
             clipboard: LocalClipboard::start(wake.clone()),
             wake,
             grab,
@@ -448,7 +449,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if let Some(token) = self.requests.take() {
+        if let Some(token) = self.requests.as_ref().and_then(window::Requests::take) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             if let (Some(shortcuts), Some(token)) = (&mut self.shortcuts, token) {
@@ -517,6 +518,8 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // It uses the window's connection to the desktop, which is about to close.
         self.shortcuts = None;
+        // From here on, a new start needs a window of its own.
+        self.requests = None;
     }
 }
 

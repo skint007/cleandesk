@@ -61,20 +61,22 @@ pub fn install() -> Result<()> {
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
     .context("run this as an administrator")?;
-    remove(&manager)?;
-
     // SYSTEM will run this file, so it has to be somewhere only administrators can change.
     let program = program_path()?;
     let current = std::env::current_exe()?;
     if current != program {
         std::fs::create_dir_all(program.parent().context("no program directory")?)?;
-        std::fs::copy(&current, &program).with_context(|| format!("copying to {}", program.display()))?;
-        // If it came together with the viewer, the tray can open that.
+        // If it came together with the viewer, the tray can open that. First, because this fails while the viewer
+        // is open, and the service should still be there then.
         let (viewer, installed) = (current.with_file_name(VIEWER), program.with_file_name(VIEWER));
-        if viewer.exists() {
+        if viewer.is_file() {
             std::fs::copy(&viewer, &installed)
                 .with_context(|| format!("copying to {}; is the viewer still open?", installed.display()))?;
         }
+    }
+    remove(&manager)?;
+    if current != program {
+        std::fs::copy(&current, &program).with_context(|| format!("copying to {}", program.display()))?;
     }
 
     let info = ServiceInfo {

@@ -127,10 +127,20 @@ mod wayland {
         }
 
         pub fn raise(&self, token: String) {
+            // Would end the program.
+            if token.contains('\0') {
+                return;
+            }
             self.activation.activate(token, &self.surface);
             if let Err(e) = self.connection.flush() {
                 warn!("could not bring the window to the front: {e}");
             }
+        }
+    }
+
+    impl Drop for Raise {
+        fn drop(&mut self) {
+            self.activation.destroy();
         }
     }
 
