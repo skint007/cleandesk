@@ -6,6 +6,8 @@ mod clipboard;
 #[cfg(windows)]
 pub mod clipboard_helper;
 #[cfg(target_os = "linux")]
+mod linux_awake;
+#[cfg(target_os = "linux")]
 mod linux_overlay;
 #[cfg(target_os = "linux")]
 mod linux_tray;
@@ -25,6 +27,8 @@ mod screens;
 mod test_pattern;
 pub mod tray;
 pub(crate) mod viewer;
+#[cfg(windows)]
+mod windows_awake;
 #[cfg(windows)]
 mod windows_notice;
 #[cfg(windows)]

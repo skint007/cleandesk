@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::tray::Tray;
+use super::windows_awake::Awake;
 use super::windows_notice::{self, Shown};
 use super::windows_overlay::Overlay;
 use super::{
@@ -46,7 +47,11 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         let screens = backend.clone();
         move || Ok(Overlay::new(move || screens.pick(&screen_areas()).map(|(_, area)| area)))
     });
-    std::thread::Builder::new().name("capture".into()).spawn(move || capture(&frame_tx, &backend))?;
+    let awake = Awake::start();
+    std::thread::Builder::new().name("capture".into()).spawn(move || {
+        let _awake = awake;
+        capture(&frame_tx, &backend);
+    })?;
     let (input, mut events) = mpsc::channel(256);
     std::thread::Builder::new().name("input".into()).spawn(move || {
         let mut desktop = InputDesktop::default();

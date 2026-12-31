@@ -272,18 +272,19 @@ fn show_banner(main: MainThreadMarker, text: &str) -> Option<Retained<NSPanel>> 
     Some(panel)
 }
 
-/// Wakes the display and keeps it on until dropped.
+/// Wakes the display, and keeps it and the Mac from going to sleep by themselves until dropped.
 struct Awake(Option<Child>);
 
 impl Awake {
     fn start() -> Self {
         let child = Command::new("/usr/bin/caffeinate")
-            // Counts as user activity once, then prevents display sleep. Ends with us even if we are killed.
-            .args(["-u", "-d", "-w", &std::process::id().to_string()])
+            // Counts as user activity once, then prevents display sleep. That also keeps the Mac awake, but only
+            // while the display is on, so it needs `-i` too. Ends with us even if we are killed.
+            .args(["-u", "-d", "-i", "-w", &std::process::id().to_string()])
             .stdin(Stdio::null())
             .spawn();
         if let Err(e) = &child {
-            warn!("could not keep the display awake: {e}");
+            warn!("could not keep this Mac awake: {e}");
         }
         Self(child.ok())
     }
