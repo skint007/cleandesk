@@ -40,6 +40,8 @@ const SLACK: Duration = Duration::from_millis(250);
 const SLOWEST: Duration = Duration::from_millis(700);
 /// How often to measure that again, if packets are late.
 const MEASURE_AGAIN: Duration = Duration::from_secs(5);
+/// A packet that takes longer than this was lost, or its confirmation. Both can happen where a queue is full.
+const LOST: Duration = Duration::from_secs(5);
 /// Quieter than anyone can hear.
 const SILENCE: f32 = 1e-5;
 /// How many silent packets still go out. Longer silence is not sent.
@@ -171,6 +173,12 @@ impl Outgoing {
 
     fn has_room(&mut self) -> bool {
         let Some(oldest) = self.sent.front() else { return true };
+        if oldest.elapsed() > LOST {
+            // Waiting for it would mean silence for good.
+            self.sent.clear();
+            (self.measuring, self.measured) = (Measuring::No, Instant::now());
+            return true;
+        }
         if self.measuring != Measuring::No {
             return false;
         }
@@ -202,5 +210,9 @@ mod tests {
         std::thread::sleep(outgoing.fastest + SLACK);
         outgoing.add(&second, |_| packets += 1).unwrap();
         assert_eq!(packets, MAX_IN_FLIGHT + 1, "the last one is late");
+        // It never arrives.
+        outgoing.sent[0] -= LOST;
+        outgoing.add(&second[..PACKET], |_| packets += 1).unwrap();
+        assert_eq!(packets, MAX_IN_FLIGHT + 2);
     }
 }

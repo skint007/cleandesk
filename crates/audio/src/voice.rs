@@ -1,4 +1,5 @@
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,9 @@ pub enum News {
 /// One side of a call, until dropped: plays the voice of the other one and records from the microphone.
 pub struct Voice {
     incoming: Arc<Mutex<Incoming>>,
-    work: SyncSender<Work>,
+    /// How many packets the other side has got that [`Outgoing`] has not heard of yet. Not in the queue with the rest,
+    /// which leaves something out when it is full.
+    confirmed: Arc<AtomicUsize>,
     switch: Switch,
     /// These are last, because both use the thread that the work goes to.
     _recorder: Recorder,
@@ -37,7 +40,6 @@ pub struct Voice {
 enum Work {
     Played(Vec<Sample>, u32),
     Recorded(Vec<f32>),
-    Confirmed,
 }
 
 impl Voice {
@@ -50,10 +52,11 @@ impl Voice {
         let incoming = Arc::new(Mutex::new(Incoming::new()?));
         let outgoing = Outgoing::new(Kind::Voice)?;
         let (work, todo) = sync_channel(WAITING);
+        let confirmed = Arc::new(AtomicUsize::new(0));
         // On its own, because devices must not have to wait for it.
         std::thread::Builder::new().name("voice".into()).spawn({
-            let (tell, switch) = (tell.clone(), switch.clone());
-            move || run(&todo, outgoing, &switch, |send| tell(News::Send(send)))
+            let (tell, switch, confirmed) = (tell.clone(), switch.clone(), confirmed.clone());
+            move || run(&todo, outgoing, &confirmed, &switch, |send| tell(News::Send(send)))
         })?;
         let recorder = Recorder::start(
             switch.clone(),
@@ -72,7 +75,7 @@ impl Voice {
         });
         let failed = move |e| tell(News::Failed(e));
         let player = Player::start_with(incoming.clone(), volume, Some(listener), failed)?;
-        Ok(Self { incoming, work, switch, _recorder: recorder, _player: player })
+        Ok(Self { incoming, confirmed, switch, _recorder: recorder, _player: player })
     }
 
     /// Something that the other side has sent.
@@ -87,7 +90,7 @@ impl Voice {
 
     /// The other side has got one more packet.
     pub fn confirmed(&self) {
-        let _ = self.work.try_send(Work::Confirmed);
+        self.confirmed.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -99,7 +102,13 @@ impl Drop for Voice {
 }
 
 /// Until nobody has any work for it.
-fn run(todo: &Receiver<Work>, mut outgoing: Outgoing, switch: &Switch, tell: impl Fn(Send)) {
+fn run(
+    todo: &Receiver<Work>,
+    mut outgoing: Outgoing,
+    confirmed: &AtomicUsize,
+    switch: &Switch,
+    tell: impl Fn(Send),
+) {
     let mut echo = Echo::new();
     let mut played = Resampler::default();
     let mut heard = Instant::now();
@@ -109,6 +118,7 @@ fn run(todo: &Receiver<Work>, mut outgoing: Outgoing, switch: &Switch, tell: imp
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        (0..confirmed.swap(0, Ordering::Relaxed)).for_each(|_| outgoing.confirmed());
         // An error of the encoder leaves out a packet, which is what the other side has to live with anyway.
         let _ = match work {
             Some(Work::Played(samples, rate)) => {
@@ -124,10 +134,6 @@ fn run(todo: &Receiver<Work>, mut outgoing: Outgoing, switch: &Switch, tell: imp
                 let clean: Vec<_> = echo.recorded(&samples).into_iter().map(|value| [value; 2]).collect();
                 // What was recorded before it was turned off can still be waiting here.
                 if switch.is_on() { outgoing.add(&clean, &tell) } else { Ok(()) }
-            }
-            Some(Work::Confirmed) => {
-                outgoing.confirmed();
-                Ok(())
             }
             None => Ok(()),
         };
