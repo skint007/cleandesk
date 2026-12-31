@@ -148,20 +148,28 @@ fn opened<T>(window: Result<T>) -> Result<T, Missing> {
     })
 }
 
-/// Sends everything that the window says to the agent, until all senders are gone.
+/// Sends what the window says to the agent, until all senders are gone. The second one is for what there can be a lot of.
+/// It has a limit, and everything else goes first.
 pub(crate) fn spawn_writer<T: Serialize + Send + Sync + 'static>(
     runtime: &Runtime,
-) -> (mpsc::UnboundedSender<T>, JoinHandle<()>) {
+) -> (mpsc::UnboundedSender<T>, mpsc::Sender<T>, JoinHandle<()>) {
     let (said, mut queue) = mpsc::unbounded_channel();
+    let (many, mut many_queued) = mpsc::channel(WAITING);
     let writer = runtime.spawn(async move {
         let mut output = tokio::io::stdout();
-        while let Some(msg) = queue.recv().await {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                Some(msg) = queue.recv() => msg,
+                Some(msg) = many_queued.recv() => msg,
+                else => return,
+            };
             if write_msg::<T>(&mut output, &msg).await.is_err() {
                 return;
             }
         }
     });
-    (said, writer)
+    (said, many, writer)
 }
 
 /// Calls `hear` with everything that the agent says, until the agent is gone.

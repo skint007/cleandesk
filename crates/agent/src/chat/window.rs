@@ -52,7 +52,7 @@ pub(crate) type Window = window::Window<ToWindow, FromWindow>;
 pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
     let mut input = tokio::io::stdin();
     let start: Start = runtime.block_on(read_msg(&mut input, START_LIMIT))?;
-    let (said, writer) = window::spawn_writer(runtime);
+    let (said, _, writer) = window::spawn_writer(runtime);
     let (inbox_tx, inbox) = std::sync::mpsc::channel();
     let context = Arc::new(OnceLock::new());
     // Before there is a window, because the agent can end while that is still being made.

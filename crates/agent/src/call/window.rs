@@ -78,6 +78,10 @@ struct Guard {
     /// Someone at the computer has agreed to it, and has not turned it off since.
     allowed: bool,
     muted: bool,
+    /// Someone here has hung up. Nothing turns it on any more.
+    is_over: bool,
+    /// The window says that it is on. It has to do that first.
+    announced: bool,
     /// When the window could last be seen.
     seen: Option<Instant>,
     /// Whether it works, if that is known yet.
@@ -87,24 +91,33 @@ struct Guard {
 impl Guard {
     /// There is someone to hear it. That does not turn it on again after someone here has turned it off.
     fn connected(&mut self) {
-        self.allowed = !self.muted;
+        self.allowed = !self.muted && !self.is_over;
     }
 
     /// Only after someone here has said yes to that.
     fn turn_on(&mut self) {
-        (self.allowed, self.muted) = (true, false);
+        if !self.is_over {
+            (self.allowed, self.muted) = (true, false);
+        }
     }
 
     fn mute(&mut self) {
-        (self.allowed, self.muted) = (false, true);
+        (self.allowed, self.muted, self.announced) = (false, true, false);
         self.switch.set(false);
+    }
+
+    fn hang_up(&mut self) {
+        self.is_over = true;
+        self.mute();
     }
 
     /// Turns the microphone on or off. Has to be called often, because it only stays on for a moment.
     fn update(&mut self) -> Microphone {
         let is_shown = self.seen.is_some_and(|seen| seen.elapsed() < HIDDEN);
         if self.allowed && is_shown {
-            self.switch.keep_on(HIDDEN);
+            if self.announced {
+                self.switch.keep_on(HIDDEN);
+            }
             return match &self.works {
                 None => Microphone::Starting,
                 Some(Ok(())) => Microphone::On,
@@ -126,7 +139,7 @@ impl Guard {
 pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
     let mut input = tokio::io::stdin();
     let start: Start = runtime.block_on(read_msg(&mut input, START_LIMIT))?;
-    let (said, writer) = window::spawn_writer(runtime);
+    let (said, sound, writer) = window::spawn_writer(runtime);
     let context = Arc::new(OnceLock::new());
     let shared = Arc::new(Mutex::new(Shared::default()));
     // Before there is a window, because the agent can end while that is still being made. The microphone goes off with
@@ -135,7 +148,7 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
         let (shared, said) = (shared.clone(), said.clone());
         async move {
             // Not in the window, because voices cannot wait until it is drawn.
-            window::pass_on(input, |msg| hear(msg, &shared, &said)).await;
+            window::pass_on(input, |msg| hear(msg, &shared, &said, &sound)).await;
             std::process::exit(0);
         }
     });
@@ -177,6 +190,7 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
                 shared,
                 said: said.clone(),
                 was_shown: false,
+                says_on: false,
                 height: SIZE.y,
             };
             Ok(Box::new(app) as Box<dyn eframe::App>)
@@ -226,24 +240,29 @@ struct Shared {
 }
 
 /// Does what the agent says.
-fn hear(msg: ToWindow, all: &Arc<Mutex<Shared>>, said: &mpsc::UnboundedSender<FromWindow>) {
+fn hear(
+    msg: ToWindow,
+    all: &Arc<Mutex<Shared>>,
+    said: &mpsc::UnboundedSender<FromWindow>,
+    sound: &mpsc::Sender<FromWindow>,
+) {
+    // If there is no room, it gets lost. Both sides get over that.
+    let send = |sound: &mpsc::Sender<FromWindow>, msg| _ = sound.try_send(FromWindow::Sound(msg));
     let mut shared = lock(all);
     match msg {
         ToWindow::Accepted => {
             let tell = {
-                let (said, all) = (said.clone(), all.clone());
-                move |news| {
-                    _ = said.send(match news {
-                        News::Send(Send::Packet(packet)) => FromWindow::Sound(SoundMsg::Packet(packet)),
-                        News::Send(Send::Quiet) => FromWindow::Sound(SoundMsg::Quiet),
-                        News::Microphone(result) => {
-                            lock(&all).guard.works = Some(result.map_err(|e| format!("{e:#}")));
-                            return;
-                        }
-                        News::Failed(e) => {
-                            FromWindow::Failed(format!("your voice cannot be played there: {e:#}"))
-                        }
-                    });
+                let (said, sound, all) = (said.clone(), sound.clone(), all.clone());
+                move |news| match news {
+                    News::Send(Send::Packet(packet)) => send(&sound, SoundMsg::Packet(packet)),
+                    News::Send(Send::Quiet) => send(&sound, SoundMsg::Quiet),
+                    News::Microphone(result) => {
+                        lock(&all).guard.works = Some(result.map_err(|e| format!("{e:#}")));
+                    }
+                    News::Failed(e) => {
+                        let reason = format!("your voice cannot be played there: {e:#}");
+                        let _ = said.send(FromWindow::Failed(reason));
+                    }
                 }
             };
             match Voice::start(Volume::new(1.0), shared.guard.switch.clone(), tell) {
@@ -260,7 +279,7 @@ fn hear(msg: ToWindow, all: &Arc<Mutex<Shared>>, said: &mpsc::UnboundedSender<Fr
                 SoundMsg::Packet(packet) => {
                     // One that is broken is left out. Not confirming it would count as a slow connection.
                     let _ = voice.packet(&packet);
-                    let _ = said.send(FromWindow::Sound(SoundMsg::Ack));
+                    send(sound, SoundMsg::Ack);
                 }
                 SoundMsg::Quiet => voice.quiet(),
                 SoundMsg::Ack => voice.confirmed(),
@@ -276,13 +295,20 @@ struct App {
     shared: Arc<Mutex<Shared>>,
     said: mpsc::UnboundedSender<FromWindow>,
     was_shown: bool,
+    /// Whether the last picture says that the microphone is on.
+    says_on: bool,
     height: f32,
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         if self.corner.hold(frame) {
-            lock(&self.shared).guard.seen = Some(Instant::now());
+            {
+                let guard = &mut lock(&self.shared).guard;
+                guard.seen = Some(Instant::now());
+                // It can have been turned off since.
+                guard.announced = self.says_on && guard.allowed;
+            }
             if !std::mem::replace(&mut self.was_shown, true) {
                 let _ = self.said.send(FromWindow::Shown);
             }
@@ -292,17 +318,20 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let viewer = &self.viewer;
-        let (is_calling, microphone, theirs) = {
-            let mut shared = lock(&self.shared);
-            (shared.voice.is_none(), shared.guard.update(), shared.theirs.clone())
+        let (is_calling, is_on, is_muted, problem, theirs) = {
+            let shared = lock(&self.shared);
+            let guard = &shared.guard;
+            let problem = guard.works.clone().and_then(Result::err);
+            (shared.voice.is_none(), guard.allowed, guard.muted, problem, shared.theirs.clone())
         };
-        let is_on = !is_calling && microphone == Microphone::On;
-        let text = match &microphone {
+        // Before it is, and also while it does not work, because it can start to at any time.
+        self.says_on = is_on;
+        let text = match problem {
+            Some(why) if is_on => format!("Your microphone is on, but {viewer} cannot hear you: {why}."),
+            _ if is_on => format!("Your microphone is on. {viewer} can hear you."),
             _ if is_calling => format!("Calling {viewer}. Your microphone is still off."),
-            Microphone::Starting => "Turning on your microphone".into(),
-            Microphone::On => format!("Your microphone is on. {viewer} can hear you."),
-            Microphone::Muted => "Your microphone is off.".into(),
-            Microphone::Broken(why) => format!("{viewer} cannot hear you: {why}."),
+            _ if is_muted => "Your microphone is off.".into(),
+            _ => "Connecting. Your microphone is still off.".into(),
         };
         let theirs = match &theirs {
             Microphone::Muted => Some(format!("{viewer} has turned off their microphone.")),
@@ -331,7 +360,7 @@ impl eframe::App for App {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if microphone == Microphone::Muted {
+                if is_muted {
                     if ui.button("Turn on microphone").clicked() {
                         let _ = self.said.send(FromWindow::TurnOn);
                     }
@@ -342,7 +371,7 @@ impl eframe::App for App {
                 let button = egui::Button::new(label.color(Color32::WHITE)).fill(HANG_UP);
                 if ui.add(button).clicked() {
                     // The microphone first, whatever happens to the rest.
-                    lock(&self.shared).guard.mute();
+                    lock(&self.shared).guard.hang_up();
                     ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                 }
             });
@@ -363,7 +392,7 @@ mod tests {
 
     #[test]
     fn the_microphone_is_only_on_while_that_shows() {
-        let mut guard = Guard { seen: Some(Instant::now()), ..Guard::default() };
+        let mut guard = Guard { seen: Some(Instant::now()), announced: true, ..Guard::default() };
         guard.works = Some(Ok(()));
         let is_on = |guard: &mut Guard| {
             let microphone = guard.update();
@@ -377,10 +406,15 @@ mod tests {
         guard.connected();
         assert!(!is_on(&mut guard));
         guard.turn_on();
+        // The window has to say so first.
+        guard.update();
+        assert!(!guard.switch.is_on());
+        guard.announced = true;
         assert!(is_on(&mut guard));
         guard.mute();
         assert!(!guard.switch.is_on() && !is_on(&mut guard));
         guard.turn_on();
+        guard.announced = true;
         assert!(is_on(&mut guard));
 
         // Nobody can see the window for a while.
@@ -391,5 +425,14 @@ mod tests {
         // Whatever turns it on and off is stuck.
         std::thread::sleep(HIDDEN);
         assert!(!guard.switch.is_on());
+
+        // Someone has hung up. What was on its way until then does not count.
+        guard.seen = Some(Instant::now());
+        assert!(is_on(&mut guard));
+        guard.hang_up();
+        guard.turn_on();
+        guard.connected();
+        guard.announced = true;
+        assert!(!guard.switch.is_on() && !is_on(&mut guard));
     }
 }
