@@ -89,8 +89,13 @@ impl Pointer {
                     }
                 }
                 Event::PointerGone => self.position = None,
-                // Lets go of everything there, see `keyboard`. We may not hear of it when that happens here.
-                Event::WindowFocused(false) => self.held.clear(),
+                // We may not hear of it when they are let go now. What `keyboard` sends then can be too early for a
+                // press in the same frame.
+                Event::WindowFocused(false) => {
+                    for button in self.held.drain(..) {
+                        send(InputEvent::PointerButton { button: remote(button), pressed: false });
+                    }
+                }
                 Event::PointerButton { pos, button, pressed, .. } => {
                     self.position = Some(*pos);
                     // A release belongs to its press, wherever it happens. One from a click on the
@@ -281,7 +286,9 @@ mod tests {
         frame(&mut pointer, &[button(LEFT, false, 5, 50)]);
         assert!(!pointer.is_there(free));
 
-        frame(&mut pointer, &[button(LEFT, true, 5, 500), moved(5, 50), Event::WindowFocused(false)]);
+        // Also lets go there.
+        let events = [button(LEFT, true, 5, 500), moved(5, 50), Event::WindowFocused(false)];
+        assert_eq!(frame(&mut pointer, &events), ["5,500", "Left down", "5,50", "Left up"]);
         assert!(!pointer.is_there(free));
     }
 
