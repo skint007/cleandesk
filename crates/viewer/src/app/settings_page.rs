@@ -337,6 +337,14 @@ impl App {
         self.connect();
     }
 
+    /// Whether something in the form is different from what is saved.
+    pub(super) fn has_unsaved(&self) -> bool {
+        let saved = self.settings.as_ref();
+        saved.is_none_or(|saved| {
+            saved.server != self.form.server.trim() || saved.name != self.form.name.trim()
+        }) || !self.form.key.trim().is_empty()
+    }
+
     fn save_settings(&mut self) {
         if let Some(settings) = &self.settings
             && let Err(e) = settings.save(&self.settings_path)
@@ -384,11 +392,7 @@ impl App {
                 }
             });
         }
-        let saved = self.settings.as_ref();
-        let changed = saved.is_none_or(|saved| {
-            saved.server != self.form.server.trim() || saved.name != self.form.name.trim()
-        }) || !self.form.key.trim().is_empty();
-        if changed {
+        if self.has_unsaved() {
             ui.add_space(12.0);
             self.show_submit(ui, "Save and reconnect", left);
         }

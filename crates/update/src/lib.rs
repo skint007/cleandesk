@@ -176,6 +176,15 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Makes sure that a downloaded program runs on this computer, by asking it for its version.
 pub async fn try_out(program: &Path, name: &str, version: &Version) -> Result<()> {
+    let said = ask_version(program).await?;
+    if said != format!("{name} {version}") {
+        bail!("the new program does not run on this computer: {said}");
+    }
+    Ok(())
+}
+
+/// What the program says to `--version`. Fails if it does not run.
+pub async fn ask_version(program: &Path) -> Result<String> {
     let mut command = tokio::process::Command::new(program);
     command.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
@@ -184,11 +193,11 @@ pub async fn try_out(program: &Path, name: &str, version: &Version) -> Result<()
         .await
         .context("the new program does not answer")?
         .context("the new program does not run on this computer")?;
-    let said = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || said.trim() != format!("{name} {version}") {
-        bail!("the new program does not run on this computer: {} {}", output.status, said.trim());
+    let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() {
+        bail!("the new program does not run on this computer: {} {said}", output.status);
     }
-    Ok(())
+    Ok(said)
 }
 
 /// Puts a new file or folder in the place of another one, which is kept as `old`. That one may be a running

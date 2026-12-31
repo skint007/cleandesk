@@ -26,8 +26,11 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).init();
     let cli = Cli::parse();
     updates::enable();
-    // Someone who opens CleanDesk wants this computer to be reachable too, if it is set up for that.
-    let mut agent = std::thread::spawn(cleandesk_service::start);
+    let before = updates::Window::before();
+    // Someone who opens CleanDesk wants this computer to be reachable too, if it is set up for that. But an update
+    // must not bring back an agent that they have quit.
+    let updated = before.is_some();
+    let mut agent = std::thread::spawn(move || if updated { Ok(false) } else { cleandesk_service::start() });
     let settings = match cli.config {
         Some(path) => path,
         None => Settings::default_path()?,
@@ -48,13 +51,20 @@ fn main() -> Result<()> {
         }
     }
 
-    let options = NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("cleandesk")
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([680.0, 420.0]),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("cleandesk")
+        .with_inner_size([960.0, 640.0])
+        .with_min_inner_size([680.0, 420.0]);
+    if let Some(before) = &before {
+        viewport = viewport.with_active(before.focused).with_maximized(before.maximized);
+        if let Some(size) = before.size {
+            viewport = viewport.with_inner_size(size);
+        }
+        if let Some(position) = before.position {
+            viewport = viewport.with_position(position);
+        }
+    }
+    let options = NativeOptions { viewport, ..Default::default() };
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let grab = Grab::default();
     let app = eframe::create_native(
@@ -62,10 +72,10 @@ fn main() -> Result<()> {
         options,
         Box::new({
             let grab = grab.clone();
-            move |cc| Ok(Box::new(App::new(cc, settings, grab, agent)))
+            move |cc| Ok(Box::new(App::new(cc, settings, grab, agent, before)))
         }),
         &event_loop,
     );
     event_loop.run_app(&mut WithKeyboard::new(app, grab))?;
-    Ok(())
+    updates::start_again()
 }

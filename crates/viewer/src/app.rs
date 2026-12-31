@@ -4,6 +4,7 @@
 mod main_page;
 mod settings_page;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -34,6 +35,8 @@ use settings_page::{Code, Form, Joining, Page, State};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
+/// How long a request to the server can take until it is on its way.
+const SEND_TIME: Duration = Duration::from_secs(2);
 /// How long the bar is there at first.
 const INTRODUCTION: Duration = Duration::from_secs(4);
 
@@ -66,6 +69,12 @@ pub struct App {
     /// The computer we asked the server to connect us to.
     requested: Option<Device>,
     notice: Option<String>,
+    /// Where the window is, for when it starts again as a new version.
+    place: updates::Window,
+    /// When the server was last asked for something.
+    sent: Cell<Option<Instant>>,
+    /// Whether the window was drawn since the last time that we looked.
+    drawn: bool,
     /// Why the agent on this computer could not be started, if that is so.
     agent_problem: Receiver<String>,
     dialog: Option<Dialog>,
@@ -141,12 +150,14 @@ struct Fps {
 }
 
 impl App {
-    /// `agent` starts the one on this computer.
+    /// `agent` starts the one on this computer. `before` is the window of the version before, if this one takes its
+    /// place.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         settings_path: PathBuf,
         grab: Grab,
         agent: JoinHandle<anyhow::Result<bool>>,
+        before: Option<updates::Window>,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
@@ -178,12 +189,18 @@ impl App {
             searched: String::new(),
             filter: String::new(),
             requested: None,
-            notice: None,
+            notice: before.as_ref().and_then(|before| before.notice.clone()),
+            place: before.clone().unwrap_or_default(),
+            sent: Cell::default(),
+            drawn: true,
             agent_problem: problem_of(agent, wake),
             dialog: None,
             remote: None,
         };
         app.connect();
+        if before.is_some_and(|before| before.minimized) {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         app
     }
 
@@ -202,6 +219,7 @@ impl App {
     fn send(&self, request: ViewerToServer) {
         if let Some(directory) = &self.directory {
             directory.send(request);
+            self.sent.set(Some(Instant::now()));
         }
     }
 
@@ -417,20 +435,77 @@ impl App {
                         ui.add(primary("Restart now")).clicked()
                     });
                     if restart.inner {
-                        match updates::start_again() {
-                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                            Err(e) => self.notice = Some(format!("Could not start it: {e:#}")),
-                        }
+                        self.restart(ui.ctx());
                     }
                 });
             }
         }
     }
 
+    /// Remembers where the window is. While it is minimized, the desktop does not say that.
+    fn note_place(&mut self, ctx: &egui::Context) {
+        // The new window starts without it.
+        let zoom = ctx.zoom_factor();
+        ctx.input(|input| {
+            let (viewport, place) = (input.viewport(), &mut self.place);
+            place.minimized = viewport.minimized == Some(true);
+            place.focused = viewport.focused == Some(true);
+            if place.minimized {
+                return;
+            }
+            place.maximized = viewport.maximized == Some(true);
+            if place.maximized || viewport.fullscreen == Some(true) {
+                return;
+            }
+            if let Some(outer) = viewport.outer_rect {
+                place.position = Some((outer.min.x * zoom, outer.min.y * zoom));
+            }
+            // Wayland does not even say how large the window is.
+            let size = input.content_rect().size() * zoom;
+            place.size = Some((size.x, size.y));
+        });
+    }
+
+    /// Whether another version is installed by now.
+    fn is_updated(&self) -> bool {
+        self.updates.as_ref().and_then(Updates::news) == Some(News::Installed)
+    }
+
+    /// Whether starting again would interrupt nothing: no session, nothing that is typed, and nothing to read, such as
+    /// a code for someone else.
+    fn is_idle(&self, ctx: &egui::Context) -> bool {
+        self.remote.is_none()
+            && self.requested.is_none()
+            && self.joining.is_none()
+            && self.dialog.is_none()
+            && self.page.is_none()
+            && (self.filter.is_empty() || !self.place.focused)
+            && !egui::Popup::is_any_open(ctx)
+            && (self.directory.is_some() || !self.has_unsaved())
+            && !(self.place.focused && ctx.text_edit_focused())
+            && self.sent.get().is_none_or(|sent| sent.elapsed() > SEND_TIME)
+            && !ctx.input(|input| input.viewport().close_requested())
+    }
+
+    /// Continues as the version that is installed now.
+    fn restart(&self, ctx: &egui::Context) {
+        updates::plan_start(updates::Window { notice: self.notice.clone(), ..self.place.clone() });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn capture_shortcuts(&mut self, on: bool) {
         if let Some(shortcuts) = &mut self.shortcuts {
             shortcuts.capture(on);
         }
+    }
+
+    /// Says why the session has ended, if it has. Returns whether that is so.
+    fn leave_ended(&mut self, ctx: &egui::Context) -> bool {
+        let Some(remote) = &self.remote else { return false };
+        let Phase::Ended(reason) = remote.session.phase() else { return false };
+        self.notice = Some(format!("Disconnected from {}: {reason}", remote.name));
+        self.leave_session(ctx);
+        true
     }
 
     fn leave_session(&mut self, ctx: &egui::Context) {
@@ -453,9 +528,23 @@ impl eframe::App for App {
         }
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
+        self.leave_ended(ctx);
+        self.note_place(ctx);
+        // Nothing is drawn while nobody can see the window. On Wayland, that is the only sign of it.
+        // With the focus, it is just coming back.
+        let hidden = !std::mem::replace(&mut self.drawn, false) && !self.place.focused;
+        if self.is_updated() {
+            if hidden && self.is_idle(ctx) {
+                // Must not come up now.
+                self.place.minimized = true;
+                self.restart(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.drawn = true;
         let ctx = ui.ctx().clone();
         if let Some(remote) = &mut self.remote {
             let phase = remote.session.phase();
@@ -493,11 +582,7 @@ impl eframe::App for App {
                     tracing::warn!("settings were not saved: {e:#}");
                 }
             }
-            if let Phase::Ended(reason) = phase {
-                let name = self.remote.as_ref().map(|remote| remote.name.as_str()).unwrap_or_default();
-                self.notice = Some(format!("Disconnected from {name}: {reason}"));
-                self.leave_session(&ctx);
-            } else if leave {
+            if !self.leave_ended(&ctx) && leave {
                 self.leave_session(&ctx);
             }
             return;
@@ -511,6 +596,10 @@ impl eframe::App for App {
             None => self.show_computers(ui),
         }
         self.show_dialog(&ctx);
+        // Last, so that a click has done what it does.
+        if self.is_updated() && !ctx.input(|input| input.pointer.any_down()) && self.is_idle(&ctx) {
+            self.restart(&ctx);
+        }
         // Keeps "last seen" current.
         ctx.request_repaint_after(Duration::from_secs(30));
     }

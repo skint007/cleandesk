@@ -1,0 +1,12 @@
+# For pacman. Install as /usr/share/libalpm/hooks/cleandesk.hook
+# Tells running agents that the update is complete, so that they switch to the new version once nobody is connected.
+# Versions that do not know this signal ignore it, unlike most others.
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = cleandesk
+
+[Action]
+Description = Telling CleanDesk about the new version...
+When = PostTransaction
+Exec = /usr/bin/sh -c 'pkill -WINCH -x cleandesk-agent || true'

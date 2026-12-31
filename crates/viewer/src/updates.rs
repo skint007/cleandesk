@@ -1,14 +1,17 @@
 //! Keeps the viewer up to date. The new version comes from the server and has to be signed by the publisher, see
-//! `cleandesk_update`. It is used the next time that the viewer starts, because someone may be using it now.
+//! `cleandesk_update`. The window then starts again as the new version once nobody is using it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use cleandesk_proto::net::server_address;
-use cleandesk_update::{Source, Version, beside, clean_up, current, may_change, retire, try_out};
+use cleandesk_update::{
+    Source, Version, ask_version, beside, clean_up, current, may_change, retire, try_out,
+};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tracing::info;
@@ -18,6 +21,10 @@ use crate::Wake;
 const NAME: &str = "cleandesk-viewer";
 const FIRST_CHECK: Duration = Duration::from_secs(5);
 const INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How often to look whether something else has replaced the program, such as a package manager.
+const LOOK: Duration = Duration::from_secs(30);
+/// Has a [`Window`] for the new version.
+const WINDOW: &str = "CLEANDESK_WINDOW";
 
 /// This program, as it was when we started.
 static PROGRAM: OnceLock<(PathBuf, Identity)> = OnceLock::new();
@@ -47,13 +54,47 @@ pub fn enable() {
     }
 }
 
-/// Starts the program that is there now, like this one was started.
-pub fn start_again() -> Result<()> {
-    if let Some((program, _)) = PROGRAM.get() {
-        // With `--show` it would only bring this window to the front.
-        Command::new(program).args(std::env::args_os().skip(1).filter(|arg| arg != "--show")).spawn()?;
+/// What stays the same when the window starts again as a new version.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Window {
+    /// Where it was, if the desktop says that.
+    pub position: Option<(f32, f32)>,
+    pub size: Option<(f32, f32)>,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub focused: bool,
+    pub notice: Option<String>,
+}
+
+impl Window {
+    /// From the version before, if that is how we were started.
+    pub fn before() -> Option<Self> {
+        serde_json::from_str(&std::env::var(WINDOW).ok()?).ok()
     }
-    Ok(())
+}
+
+/// Set once the window should start again.
+static AGAIN: Mutex<Option<Window>> = Mutex::new(None);
+
+/// To be called before closing the window. [`start_again`] does the rest.
+pub fn plan_start(window: Window) {
+    *AGAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(window);
+}
+
+/// Continues as the program that is there now, started like this one was, if that is planned. To be called at the end.
+pub fn start_again() -> Result<()> {
+    let window = AGAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let (Some(window), Some((program, _))) = (window, PROGRAM.get()) else { return Ok(()) };
+    let mut command = Command::new(program);
+    // With `--show` it would bring another window to the front instead, if there is one.
+    command.args(std::env::args_os().skip(1).filter(|arg| arg != "--show"));
+    command.env(WINDOW, serde_json::to_string(&window)?);
+    // In our place. If we were started as a systemd unit, a new process would end together with us.
+    #[cfg(unix)]
+    return Err(std::os::unix::process::CommandExt::exec(&mut command).into());
+    #[cfg(not(unix))]
+    Ok(command.spawn().map(drop)?)
 }
 
 /// Of this program, even if a newer one is installed by now.
@@ -80,7 +121,14 @@ impl Updates {
                     // Not worth a message. The next time is soon.
                     Err(e) => info!("no update: {e:#}"),
                 }
-                tokio::time::sleep(INTERVAL).await;
+                // Asking the server takes more than looking at a file.
+                let next = Instant::now() + INTERVAL;
+                while Instant::now() < next {
+                    tokio::time::sleep(LOOK).await;
+                    if tx.borrow().as_ref() != Some(&News::Installed) && is_replaced(program, identity) {
+                        break;
+                    }
+                }
             }
         });
         Self { news, task: task.abort_handle() }
@@ -104,8 +152,10 @@ async fn check(
     useless: &mut Option<Version>,
 ) -> Result<Option<News>> {
     // By another window, the agent or a package manager.
-    let replaced = || identity(program).is_some_and(|now| now != *running);
+    let replaced = || is_replaced(program, running);
     if replaced() {
+        // A package manager may still be busy with what the program needs.
+        ask_version(program).await?;
         return Ok(Some(News::Installed));
     }
     clean_up(program);
@@ -137,7 +187,25 @@ async fn check(
     installed.map(|()| Some(News::Installed))
 }
 
+fn is_replaced(program: &Path, running: &Identity) -> bool {
+    identity(program).is_some_and(|now| now != *running)
+}
+
 fn identity(program: &Path) -> Option<Identity> {
     let file = program.metadata().ok()?;
     Some((file.len(), file.modified().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_from_other_versions_are_understood() {
+        let window = Window { size: Some((800.0, 600.0)), notice: Some("Bye".into()), ..Window::default() };
+        let text = serde_json::to_string(&window).unwrap();
+        assert_eq!(serde_json::from_str::<Window>(&text).unwrap(), window);
+        let other: Window = serde_json::from_str(r#"{"size":[800.0,600.0],"new":1}"#).unwrap();
+        assert_eq!(other.size, window.size);
+    }
 }
