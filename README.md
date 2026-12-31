@@ -204,6 +204,8 @@ Codes work once. After ten wrong ones, the server accepts no more from that addr
 Every session starts with only viewing: you see the screen, but nothing you do reaches the other computer, so
 you do not get in the way of someone who is using it. Click the arrow in the session's bar to take control,
 and the eye to only watch again. While viewing, you also see the other computer's pointer.
+While controlling a Windows computer, your own pointer takes the shape that it has there, such as the arrows for
+resizing a window.
 
 Between the two is pointing: the other person sees your pointer with your name on it and keeps their own mouse.
 A click makes a ripple there, to say "here", and with the other tools you can draw on their screen. Drawings

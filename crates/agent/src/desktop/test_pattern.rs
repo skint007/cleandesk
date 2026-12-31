@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use cleandesk_proto::{InputEvent, Screen};
+use cleandesk_proto::{Cursor, InputEvent, Screen};
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc;
 
@@ -9,9 +9,10 @@ use super::{Caller, Clipboard, Desktop, Frame, Screens};
 use crate::video::frame_channel;
 
 const SIZES: [(usize, usize); 2] = [(1280, 720), (800, 600)];
+const CURSORS: [Cursor; 2] = [Cursor::ResizeHorizontal, Cursor::Text];
 
-/// Two screens that show colour bars with a moving white square, and a pointer that follows it. Input goes
-/// to `observer`. Marks become part of the picture. Setting the clipboard makes it look as if someone there
+/// Two screens that show colour bars with a moving white square, and a pointer that follows it and has
+/// another shape on each. Input goes to `observer`. Marks become part of the picture. Setting the clipboard makes it look as if someone there
 /// then copied the same text with "remote" and a number in front.
 pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Desktop {
     let (frame_tx, frames) = frame_channel();
@@ -47,6 +48,7 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
                     screens.publish(&frame_tx, screen, frame);
                     let pointer = (square(width, step) as f64, 300.0);
                     screens.report_pointer(screen, Some(pointer), (width as f64, height as f64));
+                    screens.report_cursor(CURSORS[screen as usize]);
                     step += 1;
                 }
                 event = input_rx.recv() => match event {

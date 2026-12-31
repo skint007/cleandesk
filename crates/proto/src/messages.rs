@@ -361,8 +361,31 @@ pub enum AgentToViewer {
     /// Where the pointer is on the shown screen, on the same scale as [`InputEvent::PointerMove`]. `None`
     /// if it is on another screen or hidden.
     Pointer(Option<(u16, u16)>),
+    /// What the pointer looks like, after every change. It starts as [`Cursor::Arrow`].
+    Cursor(Cursor),
     /// The session is over; the connection closes after this.
     Ended(String),
+}
+
+/// Shapes of the pointer that every system has. Any other one counts as the arrow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cursor {
+    #[default]
+    Arrow,
+    Text,
+    Hand,
+    Wait,
+    /// Busy, but usable.
+    Progress,
+    Cross,
+    Help,
+    NotAllowed,
+    Move,
+    ResizeHorizontal,
+    ResizeVertical,
+    /// Between the top left and the bottom right.
+    ResizeNwSe,
+    ResizeNeSw,
 }
 
 /// One of the computer's screens. The list goes from left to right.
