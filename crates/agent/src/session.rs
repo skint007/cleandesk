@@ -104,6 +104,7 @@ async fn session(
         () = agent.door.closed() => return Ok(CLOSED),
     };
     let mut ended = agent.ended.subscribe();
+    let mut open_chat = agent.chat.subscribe();
     let (number, _connected) = agent.show_connected(caller.who());
     let _notice = agent.backend.announce(caller).await;
     // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
@@ -112,7 +113,6 @@ async fn session(
     }
     let (files, _allowed) = agent.files.allow();
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
-    let mut open_chat = agent.chat.subscribe();
     tx.send(AgentToViewer::Started { files }).await?;
 
     let mut pointer = desktop.screens.pointer.clone();

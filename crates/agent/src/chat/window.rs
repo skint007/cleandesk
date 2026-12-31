@@ -8,9 +8,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use cleandesk_chat::{History, Message, Panel};
 use cleandesk_proto::{CONTROL_LIMIT, ChatProblem, ChatText, read_msg, write_msg};
-use eframe::egui::{
-    self, Context, IconData, UserAttentionType, ViewportBuilder, ViewportCommand, WindowLevel,
-};
+use eframe::egui::{self, Context, IconData, UserAttentionType, ViewportBuilder, ViewportCommand};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, Stdin};
 use tokio::process::{Child, Command};
@@ -320,6 +318,27 @@ fn style(ctx: &Context) {
     }
 }
 
+/// Puts the window above all others, or back among them. Never gives it the keyboard.
+#[cfg(not(windows))]
+fn raise(ctx: &Context, _: &eframe::Frame, above: bool) {
+    let level = if above { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+}
+
+/// The same command would also show the window again on Windows, which can give it the keyboard.
+#[cfg(windows)]
+fn raise(_: &Context, frame: &eframe::Frame, above: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::Win32(window) = handle.as_raw() else { return };
+    let place = if above { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let keep = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE;
+    // SAFETY: the window belongs to this thread and is there for as long as the frame.
+    unsafe { SetWindowPos(window.hwnd.get() as _, place, 0, 0, 0, 0, keep) };
+}
+
 struct App {
     viewer: String,
     history: History,
@@ -341,7 +360,7 @@ impl App {
 
 impl eframe::App for App {
     /// Here, because it also has to happen while the window is hidden.
-    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         let focused = ctx.input(|input| input.viewport().focused == Some(true));
         let mut new = false;
         while let Ok(msg) = self.inbox.try_recv() {
@@ -358,12 +377,12 @@ impl eframe::App for App {
         }
         if focused {
             if std::mem::take(&mut self.raised) {
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+                raise(ctx, frame, false);
             }
         } else if new {
             // Visible, but without the keyboard.
             self.raised = true;
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+            raise(ctx, frame, true);
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         }
     }
