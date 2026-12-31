@@ -65,7 +65,7 @@ fn run(
 fn open(samples: &Samples, errors: Sender<cpal::Error>) -> Result<(Output, cpal::Stream)> {
     let output = Output::find().context("could not find what the computer plays on")?;
     // Windows only gives us the format that it mixes in, which is always this kind of number.
-    let format = output.device.default_output_config().context("could not ask for the sound format")?;
+    let format = output.device().default_output_config().context("could not ask for the sound format")?;
     if format.sample_format() != SampleFormat::F32 {
         bail!("the sound output has an unknown format: {:?}", format.sample_format());
     }
@@ -78,7 +78,7 @@ fn open(samples: &Samples, errors: Sender<cpal::Error>) -> Result<(Output, cpal:
         samples.send(std::iter::from_fn(|| resampler.next(step)).collect());
     };
     let stream = output
-        .device
+        .device()
         .build_input_stream(config, hear, move |e| _ = errors.send(e), None)
         .context("could not capture the sound output")?;
     stream.play().context("could not capture the sound output")?;
