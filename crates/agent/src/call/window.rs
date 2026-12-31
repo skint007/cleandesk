@@ -304,10 +304,10 @@ struct App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        if self.corner.hold(frame) {
+        if let Some(seen) = self.corner.hold(frame) {
             {
                 let guard = &mut lock(&self.shared).guard;
-                guard.seen = Some(Instant::now());
+                guard.seen = Some(seen);
                 // It can have been turned off since.
                 guard.announced = self.says_on && guard.allowed;
             }

@@ -1,5 +1,7 @@
 //! Keeps the window of a call where everyone sees it.
 
+use std::time::Instant;
+
 use anyhow::Result;
 use tokio::runtime::Handle;
 use windows_sys::Win32::Foundation::*;
@@ -23,9 +25,14 @@ impl Corner {
         Ok(Self)
     }
 
-    /// Puts the window where it has to be, above all others. Returns whether someone can see it. To be called again and
-    /// again.
-    pub fn hold(&self, window: &impl HasWindowHandle) -> bool {
+    /// Puts the window where it has to be, above all others. Returns when someone could last see it, if they still can. To
+    /// be called again and again.
+    pub fn hold(&self, window: &impl HasWindowHandle) -> Option<Instant> {
+        let now = Instant::now();
+        Self::is_seen(window).then_some(now)
+    }
+
+    fn is_seen(window: &impl HasWindowHandle) -> bool {
         let Ok(handle) = window.window_handle() else { return false };
         let RawWindowHandle::Win32(handle) = handle.as_raw() else { return false };
         let window = handle.hwnd.get() as HWND;

@@ -1,5 +1,7 @@
 //! Keeps the window of a call where everyone sees it.
 
+use std::time::Instant;
+
 use anyhow::Result;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSScreen, NSStatusWindowLevel, NSWindowOcclusionState};
@@ -17,9 +19,14 @@ impl Corner {
         Ok(Self)
     }
 
-    /// Puts the window where it has to be, above all others. Returns whether someone can see it. To be called again and
-    /// again.
-    pub fn hold(&self, window: &impl HasWindowHandle) -> bool {
+    /// Puts the window where it has to be, above all others. Returns when someone could last see it, if they still can. To
+    /// be called again and again.
+    pub fn hold(&self, window: &impl HasWindowHandle) -> Option<Instant> {
+        let now = Instant::now();
+        Self::is_seen(window).then_some(now)
+    }
+
+    fn is_seen(window: &impl HasWindowHandle) -> bool {
         let Some(main) = MainThreadMarker::new() else { return false };
         // Each time, in case something else has changed it.
         let Some(window) = crate::window::show_everywhere(window) else { return false };

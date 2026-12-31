@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleandesk_audio::Volume;
 use cleandesk_proto::{
-    Access, CallState, Device, DeviceId, Person, PersonId, ServerInfo, ServerToViewer, ViewerToServer, You,
-    net,
+    Access, CallState, Device, DeviceId, NO_SOUND_IN_CALL, Person, PersonId, ServerInfo, ServerToViewer,
+    ViewerToServer, You, net,
 };
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -153,9 +153,6 @@ struct Remote {
     call_failed: Option<Instant>,
     call_panel: CallPanel,
 }
-
-/// Why there is no sound during a call.
-const IN_CALL: &str = "it is off during a call, because you would hear yourself";
 
 /// What to say if the agent on this computer could not be started.
 fn agent_problem(error: &anyhow::Error) -> String {
@@ -696,7 +693,7 @@ impl Remote {
                 // What the computer plays includes the user's own voice from now on.
                 if self.sound.take().is_some() {
                     self.sound_waits = true;
-                    self.sound_problem = Some((IN_CALL.into(), Instant::now()));
+                    self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
                 }
                 self.call = self.session.talk(self.volume.clone(), self.wake.clone());
             }
@@ -740,9 +737,9 @@ impl Remote {
         self.fps.update(self.session.frames());
         if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
             self.sound = None;
+            // The other computer can be the first to turn it off for a call, also for one that the user has just cancelled.
+            self.sound_waits |= self.has_call() || problem.contains(NO_SOUND_IN_CALL);
             self.sound_problem = Some((problem, Instant::now()));
-            // The other computer can be the first to turn it off for a call.
-            self.sound_waits |= self.has_call();
         }
 
         if self.show_files
@@ -874,7 +871,7 @@ impl Remote {
             }
             Some(Action::ToggleSound) if self.call.is_some() => {
                 self.sound_waits = !self.sound_waits;
-                self.sound_problem = Some((IN_CALL.into(), Instant::now()));
+                self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
             }
             Some(Action::ToggleSound) if self.sound.is_some() => {
                 (self.sound, self.sound_problem) = (None, None);

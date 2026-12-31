@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use cleandesk_audio::{Kind, MAX_IN_FLIGHT, Outgoing, Send};
 use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
-use cleandesk_proto::{SOUND_LIMIT, Secret, SoundMsg, shortened, write_msg};
+use cleandesk_proto::{NO_SOUND_IN_CALL, SOUND_LIMIT, Secret, SoundMsg, shortened, write_msg};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::sleep;
@@ -57,7 +57,7 @@ pub(crate) async fn serve(
         _ = newest.wait_for(|newest| *newest != number) => Ok(()),
         // What the computer plays includes the voice of the viewer then.
         _ = call.wait_for(|is_on| *is_on) => {
-            Err(anyhow!("it is off during a call, because you would hear yourself"))
+            Err(anyhow!(NO_SOUND_IN_CALL))
         }
         result = work => result,
     };

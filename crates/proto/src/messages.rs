@@ -571,6 +571,9 @@ impl MarkColor {
     }
 }
 
+/// In [`SoundMsg::Failed`], for what the computer plays.
+pub const NO_SOUND_IN_CALL: &str = "it is off during a call, because you would hear yourself";
+
 /// What a computer plays, or the voices of a call. Has a connection of its own, so that large pictures do not hold it
 /// up. In a call, both sides send all of these.
 #[derive(Debug, Serialize, Deserialize)]

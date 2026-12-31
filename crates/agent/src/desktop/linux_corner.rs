@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::runtime::Handle;
@@ -22,15 +22,15 @@ use crate::lock;
 /// From the edges of the screen.
 const MARGIN: i32 = 16;
 /// How often to ask whether the desktop hides all windows.
-const LOOK: Duration = Duration::from_millis(400);
+const LOOK: Duration = Duration::from_millis(300);
 /// How long the desktop can take to answer that.
 const PATIENCE: Duration = Duration::from_secs(2);
 
 pub(crate) struct Corner {
     connection: RustConnection,
     root: Window,
-    /// Whether the desktop hides all windows. `None` if nobody knows, which counts as yes.
-    is_hidden: Arc<Mutex<Option<bool>>>,
+    /// When we last asked the desktop and it did not hide all windows. `None` if it does by now, or if nobody knows.
+    shown: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Corner {
@@ -39,17 +39,17 @@ impl Corner {
         let (connection, screen) =
             x11rb::connect(None).ok().context("it needs XWayland, which does not run there")?;
         let root = connection.setup().roots[screen].root;
-        let is_hidden = Arc::new(Mutex::new(None));
-        runtime.spawn(follow_hidden(is_hidden.clone()));
-        Ok(Self { connection, root, is_hidden })
+        let shown = Arc::new(Mutex::new(None));
+        runtime.spawn(follow(shown.clone()));
+        Ok(Self { connection, root, shown })
     }
 
-    /// Puts the window where it has to be, above all others. Returns whether someone can see it. To be called again and
-    /// again.
-    pub fn hold(&self, window: &impl HasWindowHandle) -> bool {
-        let Ok(handle) = window.window_handle() else { return false };
-        let RawWindowHandle::Xlib(handle) = handle.as_raw() else { return false };
-        self.place(handle.window as Window).unwrap_or(false) && *lock(&self.is_hidden) == Some(false)
+    /// Puts the window where it has to be, above all others. Returns when someone could last see it, if they still can. To
+    /// be called again and again.
+    pub fn hold(&self, window: &impl HasWindowHandle) -> Option<Instant> {
+        let RawWindowHandle::Xlib(handle) = window.window_handle().ok()?.as_raw() else { return None };
+        let is_placed = self.place(handle.window as Window).unwrap_or(false);
+        lock(&self.shown).filter(|_| is_placed)
     }
 
     fn place(&self, window: Window) -> Result<bool> {
@@ -82,12 +82,14 @@ impl Corner {
     }
 }
 
-/// Notes whether the desktop hides all windows, because the screen is locked or belongs to somebody else.
-async fn follow_hidden(is_hidden: Arc<Mutex<Option<bool>>>) {
+/// Notes when the desktop did not hide all windows, as it does while the screen is locked or belongs to somebody else.
+async fn follow(shown: Arc<Mutex<Option<Instant>>>) {
     let buses = tokio::join!(zbus::Connection::session(), zbus::Connection::system());
     let (session, system) = (buses.0.ok(), buses.1.ok());
     let mut had_logind = false;
     loop {
+        // Not when it answers, because it can change while we wait for that.
+        let asked = Instant::now();
         let answers = async {
             tokio::join!(
                 async {
@@ -109,7 +111,7 @@ async fn follow_hidden(is_hidden: Arc<Mutex<Option<bool>>>) {
         let answers = tokio::time::timeout(PATIENCE, answers).await.unwrap_or_default();
         // Not every desktop knows all of them. One that says yes is enough.
         let known: Vec<_> = <[_; 3]>::from(answers).into_iter().flatten().collect();
-        *lock(&is_hidden) = (!known.is_empty()).then(|| known.contains(&true));
+        *lock(&shown) = (!known.is_empty() && !known.contains(&true)).then_some(asked);
         tokio::time::sleep(LOOK).await;
     }
 }
