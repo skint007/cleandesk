@@ -11,6 +11,7 @@
     <key>NSDesktopFolderUsageDescription</key><string>Lets the person who is connected copy files.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>Lets the person who is connected copy files.</string>
     <key>NSDownloadsFolderUsageDescription</key><string>Lets the person who is connected copy files.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Lets the person who is connected hear you during a call. It asks you before each one.</string>
     <key>NSNetworkVolumesUsageDescription</key><string>Lets the person who is connected copy files.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>Lets the person who is connected copy files.</string>
     <key>LSUIElement</key><true/>

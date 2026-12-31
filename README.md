@@ -70,7 +70,8 @@ If CleanDesk was installed by hand before, remove `~/.local/bin/cleandesk-*`,
 `cleandesk-agent setup` without options. The computer keeps its place in the directory.
 
 On any other Linux computer to control, copy the program and `packaging/cleandesk` to `~/.local/bin`, and the files
-in `packaging` to where their comments say. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,
+in `packaging` to where their comments say. The program needs PipeWire and the ALSA library (`libasound.so.2`), which
+desktops usually have. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,
 or do it step by step:
 
     cleandesk-agent enroll --server SERVER --code CODE   # add --unattended to skip approval
@@ -282,11 +283,42 @@ The speaker in the session's bar lets you hear what the other computer plays, in
 volume, which changes nothing on the other computer. It keeps playing the sound itself. The sound is off at the start of
 every session, and nothing is captured until you turn it on.
 
-This never includes a microphone. But it is everything that plays there, also the voices of others in a call.
+This never includes a microphone. But it is everything that plays there, also the voices of others in a call. While you
+[talk to the other person](#talk-to-each-other) in CleanDesk, the sound is off, because you would hear yourself. It comes
+back after that.
 
 If someone there changes the output, for example by plugging in headphones, the sound goes on. On a slow connection there
 are short gaps, so that it does not fall behind the picture. If there is no sound, the viewer says why. On Linux, the
 other computer has to play its sound through PipeWire, as most desktops do.
+
+## Talk to each other
+
+The phone in the session's bar starts a call with whoever is at the other computer. They can also call you, with "Call"
+in the menu of the CleanDesk icon. It is voice only, always with the microphone and the speakers that each system uses by
+default. Nothing is recorded. Headphones are not needed: CleanDesk takes out what the microphone hears from the speakers.
+
+The microphone at the computer only goes on after someone there has said yes to that call. It asks each time, also if
+the computer lets people in without asking, or if you are always allowed. No answer within 30 seconds means no.
+
+- While the question is open, your mouse and keyboard do nothing there, so you cannot answer it yourself. If
+  their keyboard and mouse were [locked](#lock-the-other-keyboard-and-mouse), that ends, and they stay unlocked during the
+  call.
+- "Call" in the menu there asks the same question first, because you could have clicked on it. Then you are asked too.
+- During the call, a small window in the corner of their screen shows that the microphone is on. There they can turn it
+  off or hang up. To turn it on again, they have to answer the question again.
+- If that window cannot be seen, for example because the screen is locked or Windows asks for an administrator, the
+  microphone is off until it can. After a minute like that, the call ends.
+- The call ends with the session. If the connection is lost, that can take half a minute to notice.
+
+You see for the whole call whether your own microphone is on, and can turn it off or hang up as well. If one side has no
+microphone, or the system does not let CleanDesk use it, both are told, and the other direction still works.
+
+Whoever controls a computer can also start other programs there, including one that records. CleanDesk cannot prevent
+that.
+
+- **Windows**: the microphone has to be allowed for desktop apps in Settings, under Privacy & security.
+- **Mac**: macOS asks once whether CleanDesk Agent may use the microphone.
+- **Linux**: the desktop needs XWayland, as KDE and GNOME have. Without it, no program can keep a window visible.
 
 ## Lock the other keyboard and mouse
 
