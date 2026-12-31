@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -26,6 +27,7 @@ use super::input_lock::{Locker, Over, Report};
 use super::lock_note;
 use super::macos_overlay::{cover, to_image};
 use super::native::controls_input;
+use crate::lock;
 
 /// In [`CGEventField::EventSourceUserData`] of everything that we send for the viewer.
 pub(super) const OURS: i64 = 0x436c_6561_6e44_736b;
@@ -40,6 +42,8 @@ const TICK: f64 = 0.05;
 const LOOK: Duration = Duration::from_millis(500);
 /// The main thread normally shows the note within a few milliseconds.
 const SHOW_TIME: Duration = Duration::from_secs(2);
+/// How long the note may be missing.
+const MISSING: Duration = Duration::from_secs(3);
 /// How long to wait for the release of the Esc that has unlocked them.
 const LET_GO: Duration = Duration::from_secs(2);
 
@@ -58,6 +62,9 @@ impl Locker for MacLocker {
     fn hold(&self, report: &Report, over: &Over) -> Result<()> {
         ensure!(!is_input_secure(), SECURE);
         let note = Note::show(&self.who)?;
+        if over.is_over() {
+            return Ok(());
+        }
         let watcher =
             Watcher { filter: RefCell::new(Filter::new(ESC, keys_down())), is_off: Cell::new(false) };
         let tap = Tap::new(&watcher)?;
@@ -89,6 +96,7 @@ impl Locker for MacLocker {
                 looked = Instant::now();
                 ensure!(controls_input(false), NOT_ALLOWED);
                 note.update();
+                ensure!(note.is_shown(), "the screen there does not show how to unlock them any more");
             }
         }
     }
@@ -132,9 +140,9 @@ impl<'a> Tap<'a> {
         let kinds = (1..=7).chain(10..=12).chain([14]).chain(22..=27).chain(29..=34);
         let mask = kinds.fold(0, |mask, kind| mask | 1 << kind);
         // SAFETY: the watcher outlives the tap, and the callback uses it as what it is.
-        let port = unsafe {
+        let create = |location| unsafe {
             CGEvent::tap_create(
-                CGEventTapLocation::HIDEventTap,
+                location,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::Default,
                 mask,
@@ -142,6 +150,9 @@ impl<'a> Tap<'a> {
                 (&raw const *watcher).cast_mut().cast(),
             )
         };
+        // Apple says that the first one is only for root. In practice, the permission is enough, but not for sure.
+        let port =
+            create(CGEventTapLocation::HIDEventTap).or_else(|| create(CGEventTapLocation::SessionEventTap));
         let tap = Self { port: port.context("macOS does not allow it")?, _watcher: watcher };
         let source = CFMachPort::new_run_loop_source(None, Some(&tap.port), 0);
         let source = source.context("macOS does not allow it")?;
@@ -218,11 +229,13 @@ thread_local! {
 /// Says on every screen who has locked the keyboard and how to unlock it, until this is dropped.
 struct Note {
     who: String,
+    /// When the main thread last had it on a screen.
+    seen: Arc<Mutex<Instant>>,
 }
 
 impl Note {
     fn show(who: &str) -> Result<Self> {
-        let note = Self { who: who.to_owned() };
+        let note = Self { who: who.to_owned(), seen: Arc::new(Mutex::new(Instant::now())) };
         let (shown_tx, shown) = channel();
         let who = note.who.clone();
         DispatchQueue::main().exec_async(move || _ = shown_tx.send(put(&who)));
@@ -233,8 +246,16 @@ impl Note {
 
     /// Follows changes of the screens.
     fn update(&self) {
-        let who = self.who.clone();
-        DispatchQueue::main().exec_async(move || _ = put(&who));
+        let (who, seen) = (self.who.clone(), self.seen.clone());
+        DispatchQueue::main().exec_async(move || {
+            if put(&who) > 0 {
+                *lock(&seen) = Instant::now();
+            }
+        });
+    }
+
+    fn is_shown(&self) -> bool {
+        lock(&self.seen).elapsed() < MISSING
     }
 
     fn hide(&self) {

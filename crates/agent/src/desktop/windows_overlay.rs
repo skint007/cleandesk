@@ -47,6 +47,11 @@ impl<F: FnMut() -> Option<RECT>> Overlay<F> {
             unsafe { SetWindowPos(window.handle, HWND_TOPMOST, 0, 0, 0, 0, keep) };
         }
     }
+
+    /// Whether Windows shows everything that it got from us.
+    pub fn is_presented(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| window.owed.is_none())
+    }
 }
 
 impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {

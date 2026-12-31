@@ -262,7 +262,7 @@ folders.
 
 While you control a computer, the padlock in the session's bar makes its own keyboard and mouse do nothing, so
 that nobody there gets in your way. Yours keep working. It is off at the start of every session. Leaving
-control or the session turns it off again, and so does a lost connection, though that can take 20 seconds to
+control or the session turns it off again, and so does a lost connection, though that can take half a minute to
 notice.
 
 Every screen there says who has locked them and how to unlock them. Whoever sits there holds Esc for 3

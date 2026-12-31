@@ -22,6 +22,8 @@ const HOLD: Duration = Duration::from_secs(3);
 /// How long the viewer cannot lock them again after that. Without this, it could do so at once, and nobody would get to
 /// the icon in the tray to end the session.
 const REST: Duration = Duration::from_secs(15);
+/// When someone at the computer last unlocked them. For all sessions, or the viewer could just connect again.
+static UNLOCKED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Unlocking normally takes a tenth of a second.
 const UNLOCK_TIME: Duration = Duration::from_secs(2);
 
@@ -49,8 +51,6 @@ impl Over {
 /// Tells the viewer how things are.
 pub(crate) struct Report {
     state: watch::Sender<Option<State>>,
-    /// When someone at the computer last unlocked them.
-    unlocked: Arc<Mutex<Option<Instant>>>,
     can: Lockable,
     /// Whether it worked at all.
     was_locked: AtomicBool,
@@ -70,7 +70,7 @@ impl Report {
     /// Someone at the computer did it.
     pub fn unlocked_here(&self) {
         info!("someone at the computer has unlocked the keyboard and mouse");
-        *lock(&self.unlocked) = Some(Instant::now());
+        *lock(&UNLOCKED) = Some(Instant::now());
         self.say(false, Some("someone at the computer has unlocked its keyboard and mouse".into()));
     }
 }
@@ -92,7 +92,6 @@ pub struct InputLock {
     locker: Arc<dyn Locker>,
     state: watch::Sender<Option<State>>,
     changes: watch::Receiver<Option<State>>,
-    unlocked: Arc<Mutex<Option<Instant>>>,
     /// Dropping it ends the lock.
     wanted: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -107,7 +106,7 @@ impl InputLock {
             // On a thread, because a session does not wait for this.
             move || _ = state.send_replace(Some(State { can: locker.can(), locked: false, reason: None }))
         });
-        Self { locker, state, changes, unlocked: Arc::default(), wanted: None, thread: Some(thread) }
+        Self { locker, state, changes, wanted: None, thread: Some(thread) }
     }
 
     /// Does what the viewer wants, if possible. Does not wait for it.
@@ -123,13 +122,13 @@ impl InputLock {
         let (sender, over) = channel();
         self.wanted = Some(sender);
         let before = self.thread.take();
-        let (locker, state, unlocked) = (self.locker.clone(), self.state.clone(), self.unlocked.clone());
+        let (locker, state) = (self.locker.clone(), self.state.clone());
         self.thread = Some(std::thread::spawn(move || {
             // It may not be done yet.
             if let Some(before) = before {
                 let _ = before.join();
             }
-            run(&*locker, state, unlocked, &Over(over));
+            run(&*locker, state, &Over(over));
         }));
     }
 
@@ -158,21 +157,16 @@ impl InputLock {
     }
 }
 
-fn run(
-    locker: &dyn Locker,
-    state: watch::Sender<Option<State>>,
-    unlocked: Arc<Mutex<Option<Instant>>>,
-    over: &Over,
-) {
+fn run(locker: &dyn Locker, state: watch::Sender<Option<State>>, over: &Over) {
     if over.is_over() {
         return;
     }
     let was_locked = AtomicBool::new(false);
-    let report = Report { state, unlocked, can: locker.can(), was_locked };
+    let report = Report { state, can: locker.can(), was_locked };
     if let Lockable::Nothing(reason) = &report.can {
         return report.say(false, Some(format!("the keyboard and mouse there cannot be locked: {reason}")));
     }
-    if lock(&report.unlocked).is_some_and(|at| at.elapsed() < REST) {
+    if lock(&UNLOCKED).is_some_and(|at| at.elapsed() < REST) {
         let reason = "someone at the computer has just unlocked its keyboard and mouse. Wait a moment before you lock \
                       them again";
         return report.say(false, Some(reason.into()));
@@ -256,7 +250,12 @@ pub(crate) mod filter {
                         self.hold.update(true, now);
                     }
                     if self.unlocked {
-                        return key != self.esc || !self.swallowed.contains(&key);
+                        if key == self.esc {
+                            return !self.swallowed.contains(&key);
+                        }
+                        // Held since before that, and repeated. Now that programs hear of it, they need the release too.
+                        self.swallowed.remove(&key);
+                        return true;
                     }
                     if !self.before.contains(&key) {
                         self.swallowed.insert(key);
@@ -300,6 +299,7 @@ pub(crate) mod filter {
 
         const ESC: u32 = 27;
         const A: u32 = 65;
+        const B: u32 = 66;
 
         #[test]
         fn only_the_computers_own_esc_unlocks() {
@@ -337,12 +337,17 @@ pub(crate) mod filter {
             assert!(!filter.lets_through(false, Release(A), now));
             assert!(!filter.lets_through(false, Other, now));
 
+            assert!(!filter.lets_through(false, Press(B), now));
             assert!(!filter.lets_through(false, Press(ESC), now));
             let later = now + HOLD;
             assert!(filter.unlock(later) && !filter.is_done());
             // The rest of that Esc must not close anything.
             assert!(!filter.lets_through(false, Press(ESC), later));
             assert!(filter.lets_through(false, Press(A), later) && filter.lets_through(false, Other, later));
+            // This one was held all the time, and programs only hear of it now.
+            assert!(
+                filter.lets_through(false, Press(B), later) && filter.lets_through(false, Release(B), later)
+            );
             assert!(!filter.lets_through(false, Release(ESC), later));
             assert!(filter.is_done());
             assert!(filter.lets_through(false, Press(ESC), later));

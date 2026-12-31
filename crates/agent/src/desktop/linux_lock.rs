@@ -83,6 +83,9 @@ fn hold_devices(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    if over.is_over() {
+        return Ok(());
+    }
     report.locked();
     let mut searched = Instant::now();
     loop {
@@ -195,11 +198,16 @@ fn take(device: &Device) -> Result<Attempt> {
             // Normal for a moment after it was connected.
             return Ok(Attempt::Later("a device was connected that this user may not read"));
         }
-        // No such file, or no such device any more.
-        Err(_) => return Ok(Attempt::Gone),
+        Err(e) if is_gone(Errno::from_io_error(&e)) => return Ok(Attempt::Gone),
+        // It could still work for the desktop.
+        Err(e) => return Err(e).context(UNREADABLE),
     };
     const HELD: Attempt = Attempt::Later("a key or mouse button is held down there");
-    let Ok(down) = keys_down(&file) else { return Ok(Attempt::Gone) };
+    let down = match keys_down(&file) {
+        Ok(down) => down,
+        Err(e) if is_gone(Some(e)) => return Ok(Attempt::Gone),
+        Err(e) => return Err(e).context(UNREADABLE),
+    };
     if down != [0; _] {
         return Ok(HELD);
     }
@@ -207,15 +215,23 @@ fn take(device: &Device) -> Result<Attempt> {
     match unsafe { ioctl(&file, IntegerSetter::<{ opcode::write::<i32>(b'E', 0x90) }>::new_usize(1)) } {
         Ok(()) => {}
         Err(Errno::BUSY) => return Ok(Attempt::Elsewhere),
-        Err(Errno::NODEV) => return Ok(Attempt::Gone),
+        Err(e) if is_gone(Some(e)) => return Ok(Attempt::Gone),
         Err(e) => return Err(e).context("a device does not let us lock it"),
     }
     // In case that something was pressed just before. It cannot have been let go again so quickly.
     match keys_down(&file) {
         Ok(down) if down == [0; _] => Ok(Attempt::Taken(file)),
         Ok(_) => Ok(HELD),
-        Err(_) => Ok(Attempt::Gone),
+        Err(e) if is_gone(Some(e)) => Ok(Attempt::Gone),
+        Err(e) => Err(e).context(UNREADABLE),
     }
+}
+
+const UNREADABLE: &str = "cannot read a keyboard or mouse there";
+
+/// Whether the error means that there is no such device any more.
+fn is_gone(error: Option<Errno>) -> bool {
+    matches!(error, Some(Errno::NOENT | Errno::NODEV | Errno::NXIO))
 }
 
 fn keys_down(file: &File) -> rustix::io::Result<Keys> {
@@ -305,9 +321,16 @@ impl Devices {
         let mut is_unlocked = false;
         for taken in self.taken.iter_mut().filter(|taken| taken.device.is_keyboard()) {
             let mut events = [0; EVENT * 64];
-            while let Ok(length) = taken.file.read(&mut events)
-                && length > 0
-            {
+            loop {
+                let length = match taken.file.read(&mut events) {
+                    Ok(0) => break,
+                    Ok(length) => length,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if is_gone(Errno::from_io_error(&e)) => break,
+                    // We would not notice Esc any more.
+                    Err(e) => return Err(e).context(UNREADABLE),
+                };
                 // It can be down again already.
                 if events[..length].as_chunks::<EVENT>().0.iter().any(is_esc_release) {
                     taken.esc.update(false, now);
@@ -315,7 +338,11 @@ impl Devices {
             }
             // Some events get lost if there are too many, but not the state. If the device is gone, nothing is held on
             // it.
-            let down = keys_down(&taken.file).is_ok_and(|down| has(&down, keys::ESC));
+            let down = match keys_down(&taken.file) {
+                Ok(down) => has(&down, keys::ESC),
+                Err(e) if is_gone(Some(e)) => false,
+                Err(e) => return Err(e).context(UNREADABLE),
+            };
             taken.esc.update(down, now);
             is_unlocked |= taken.esc.is_done(now);
         }
@@ -515,6 +542,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs access to /dev/uinput and /dev/input"]
     async fn locks_only_until_esc_is_held() {
+        // Without a keyboard to unlock it with, it does not start.
+        let mut lock = InputLock::new(Only("/nowhere".into()));
+        assert!(!lock.changed().await.locked);
+        lock.set(true);
+        assert!(lock.changed().await.reason.unwrap().contains("no keyboard"));
+
         let mut keyboard = Keyboard::new();
         let desktop = keyboard.open();
         let mut lock = InputLock::new(Only(keyboard.place.clone()));
@@ -556,12 +589,5 @@ mod tests {
         // The viewer cannot lock them again right away.
         lock.set(true);
         assert!(lock.changed().await.reason.unwrap().contains("just unlocked"));
-
-        // Without a keyboard to unlock it with, it does not start.
-        drop(keyboard);
-        let mut lock = InputLock::new(Only("/nowhere".into()));
-        assert!(!lock.changed().await.locked);
-        lock.set(true);
-        assert!(lock.changed().await.reason.unwrap().contains("no keyboard"));
     }
 }

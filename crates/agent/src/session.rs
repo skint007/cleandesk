@@ -51,6 +51,8 @@ pub(crate) async fn serve(
                 break;
             }
         }
+        // The session ends now, also if the rest takes a moment.
+        drop(incoming_tx);
         // Keep reading for a moment after the session is over. Closing a socket that has unread data
         // resets the connection, and the viewer would miss the reason it ended.
         let drain = async { while read_live::<ViewerToAgent>(&mut reader, SESSION_LIMIT).await.is_ok() {} };

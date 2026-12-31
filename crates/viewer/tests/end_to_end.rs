@@ -349,6 +349,27 @@ async fn nothing_stays_locked() {
     // That is what the user wanted.
     assert_eq!(session.take_lock_reason(), None);
 
+    // The viewer is gone, and later someone at the computer ends the session.
+    drop(session);
+    for is_lost in [true, false] {
+        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+        let (address, next) = ticket(&mut directory, &device).await;
+        let session = Session::open(address, next, String::new(), wake());
+        until("a session without a lock", || session.lock().is_some_and(|lock| !lock.locked)).await;
+        session.lock_input(true);
+        until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
+        if is_lost {
+            drop(session);
+        } else {
+            let number = world.tray.status.borrow().connected.clone().unwrap().0;
+            world.tray.choices.send(Choice::Disconnect(number)).unwrap();
+        }
+        until("the end of the lock", || !keyboard.is_locked()).await;
+    }
+    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    let (address, next) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, next, String::new(), wake());
+
     // The viewer can hold Esc, but only the one at the computer counts.
     session.lock_input(true);
     until("the lock again", || says_locked(&session)).await;
@@ -369,23 +390,14 @@ async fn nothing_stays_locked() {
     .await;
     assert!(reason.unwrap().contains("just unlocked") && !keyboard.is_locked());
 
-    // The viewer is gone, and later someone at the computer ends the session.
+    // Also not in another session.
     drop(session);
-    for is_lost in [true, false] {
-        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
-        let (address, next) = ticket(&mut directory, &device).await;
-        let session = Session::open(address, next, String::new(), wake());
-        until("a session without a lock", || session.lock().is_some_and(|lock| !lock.locked)).await;
-        session.lock_input(true);
-        until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
-        if is_lost {
-            drop(session);
-        } else {
-            let number = world.tray.status.borrow().connected.clone().unwrap().0;
-            world.tray.choices.send(Choice::Disconnect(number)).unwrap();
-        }
-        until("the end of the lock", || !keyboard.is_locked()).await;
-    }
+    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    let (address, next) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, next, String::new(), wake());
+    session.lock_input(true);
+    until("the refusal again", || session.take_lock_reason().is_some()).await;
+    assert!(!keyboard.is_locked());
 }
 
 #[tokio::test(flavor = "multi_thread")]

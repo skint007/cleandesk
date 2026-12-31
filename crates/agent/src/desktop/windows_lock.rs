@@ -61,6 +61,9 @@ impl Locker for WindowsLocker {
         ensure!(desktop.is_normal() && desktop.is_in_front(), ELSEWHERE);
         let mut notes = Notes::new(&self.who);
         ensure!(notes.update(), "the screen there cannot show how to unlock them");
+        if over.is_over() {
+            return Ok(());
+        }
         // Everything that the viewer does waits for us too.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
         let mut _hooks = Hooks::set().context("Windows does not allow it")?;
@@ -270,6 +273,6 @@ impl Note {
         }
         self.overlay.poll(&self.picture);
         self.overlay.raise();
-        true
+        self.overlay.is_presented()
     }
 }
