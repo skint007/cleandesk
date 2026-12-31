@@ -15,8 +15,9 @@ const LOOK: Duration = Duration::from_millis(50);
 /// How often to look whether the system uses another one.
 const LOOK_FOR_ANOTHER: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_millis(500);
-/// How long it can take until something comes from the microphone. A headset that has to connect needs a while.
-const FIRST_SOUND: Duration = Duration::from_secs(4);
+/// How long it can take until something comes from the microphone, also later on. A headset that has to connect needs a
+/// while. If the only microphone is gone, PipeWire does not say so, and just stops calling us.
+const NOTHING: Duration = Duration::from_secs(4);
 /// How much has to come until it counts as working, in samples. PipeWire can call us with nothing, although there is no
 /// microphone.
 const ENOUGH: usize = milliseconds(100);
@@ -62,7 +63,7 @@ impl Switch {
 enum Event {
     Stop,
     Failed(cpal::Error),
-    /// There is sound from the microphone.
+    /// There was sound from the microphone. Comes again and again.
     Works,
 }
 
@@ -96,7 +97,8 @@ impl Recorder {
                 if received.try_iter().any(|event| matches!(event, Event::Stop)) {
                     return;
                 }
-                let result = open(&switch, &hear, &events).and_then(|(input, _stream)| {
+                let result = open(&switch, &hear, &events).and_then(|opened| {
+                    let Some((input, _stream)) = opened else { return Ok(End::Off) };
                     run(&switch, &received, &input, || {
                         failing_since = None;
                         if works.replace(true) != Some(true) {
@@ -144,11 +146,11 @@ enum End {
 /// Waits until the open stream has to end, or fails with the reason why it cannot go on.
 fn run(switch: &Switch, received: &Receiver<Event>, input: &Input, mut works: impl FnMut()) -> Result<End> {
     let mut looked = Instant::now();
-    let mut waiting_since = Some(Instant::now());
+    let mut heard = Instant::now();
     while switch.is_on() {
         match received.recv_timeout(LOOK) {
             Ok(Event::Works) => {
-                waiting_since = None;
+                heard = Instant::now();
                 works();
             }
             Ok(Event::Failed(e)) if goes_on(e.kind()) => {}
@@ -158,7 +160,7 @@ fn run(switch: &Switch, received: &Receiver<Event>, input: &Input, mut works: im
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(End::Stop),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if waiting_since.is_some_and(|since| since.elapsed() > FIRST_SOUND) {
+        if heard.elapsed() > NOTHING {
             bail!("nothing comes from the microphone");
         }
         if looked.elapsed() > LOOK_FOR_ANOTHER {
@@ -171,11 +173,12 @@ fn run(switch: &Switch, received: &Receiver<Event>, input: &Input, mut works: im
     Ok(End::Off)
 }
 
+/// `None` if the microphone was turned off in the meantime.
 fn open(
     switch: &Switch,
     hear: &(impl Fn(Vec<f32>) + Clone + Send + 'static),
     events: &Sender<Event>,
-) -> Result<(Input, cpal::Stream)> {
+) -> Result<Option<(Input, cpal::Stream)>> {
     #[cfg(target_os = "macos")]
     permission::ask(switch)?;
     let input = Input::find()?;
@@ -191,11 +194,11 @@ fn open(
     };
     let step = f64::from(config.sample_rate) / f64::from(RATE);
     let channels = usize::from(config.channels.max(1));
-    let (mut resampler, mut heard) = (Resampler::default(), Some(0));
-    let (hear, switch, works) = (hear.clone(), switch.clone(), events.clone());
+    let (mut resampler, mut count) = (Resampler::default(), 0);
+    let (hear, still_on, works) = (hear.clone(), switch.clone(), events.clone());
     let record = move |data: &[Value], _: &cpal::InputCallbackInfo| {
         // Right away, because closing the stream takes a moment.
-        if !switch.is_on() {
+        if !still_on.is_on() {
             return;
         }
         // A headset can say that it has two channels and leave one empty, so an average would be too quiet.
@@ -204,22 +207,27 @@ fn open(
             [(sum / (channels as f32).sqrt()).clamp(-1.0, 1.0); 2]
         }));
         let samples: Vec<_> = std::iter::from_fn(|| resampler.next(step)).map(|[value, _]| value).collect();
-        if let Some(count) = &mut heard {
-            *count += samples.len();
-            if *count >= ENOUGH {
-                heard = None;
-                let _ = works.send(Event::Works);
-            }
+        count += samples.len();
+        if count >= ENOUGH {
+            count = 0;
+            let _ = works.send(Event::Works);
         }
         hear(samples);
     };
     let events = events.clone();
+    // All of this can take a while, and so can the next step.
+    if !switch.is_on() {
+        return Ok(None);
+    }
     let stream = input
         .device()
         .build_input_stream(config, record, move |e| _ = events.send(Event::Failed(e)), None)
         .map_err(explain)?;
+    if !switch.is_on() {
+        return Ok(None);
+    }
     stream.play().map_err(explain)?;
-    Ok((input, stream))
+    Ok(Some((input, stream)))
 }
 
 fn explain(error: cpal::Error) -> anyhow::Error {
