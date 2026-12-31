@@ -19,6 +19,7 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
+use super::linux_awake::Awake;
 use super::linux_overlay::Overlay;
 use super::marks;
 use super::tray::Tray;
@@ -68,7 +69,9 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     } else {
         info!("the desktop does not share its clipboard");
     }
+    let awake = Awake::start();
     tokio::spawn(async move {
+        let _awake = awake;
         run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });

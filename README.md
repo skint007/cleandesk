@@ -218,6 +218,10 @@ orange while controlling. Hover over an icon to see what it does.
 
 If the computer has more than one screen, the bar has a list to choose from.
 
+While someone is connected, the computer and its screen do not go to sleep by themselves, also if they only watch or
+copy files. Afterwards, the computer's own settings apply again. Someone there can still put it to sleep. On Linux,
+the desktop has to have the Inhibit portal, as KDE does.
+
 ## Files
 
 The folder in the session's bar opens a panel with the other computer's files, starting in the folder of the
