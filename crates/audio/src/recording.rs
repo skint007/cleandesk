@@ -239,11 +239,27 @@ mod permission {
     use block2::RcBlock;
     use objc2::runtime::Bool;
     use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+    use objc2_foundation::{NSBundle, ns_string};
 
     use super::*;
 
+    /// Whether macOS lets us ask at all. It ends an app that touches the microphone without saying in its `Info.plist`
+    /// what for. That of an app from before there were calls does not, also if it has updated itself since.
+    fn may_ask() -> bool {
+        let app = NSBundle::mainBundle();
+        // A program that is not in an app counts as part of the one that has started it, such as a terminal.
+        !app.bundlePath().to_string().ends_with(".app")
+            || app.objectForInfoDictionaryKey(ns_string!("NSMicrophoneUsageDescription")).is_some()
+    }
+
     /// Returns once we have it. Shows the question of the system if nobody has answered that yet.
     pub fn ask(switch: &Switch) -> Result<()> {
+        if !may_ask() {
+            bail!(
+                "this Mac's CleanDesk is from before there were calls, and an update alone does not add the \
+                 microphone. Run packaging/macos/install.sh there again"
+            );
+        }
         // SAFETY: the constant is always there, and the block takes what macOS passes.
         unsafe {
             let audio = AVMediaTypeAudio.context("macOS has no microphones")?;

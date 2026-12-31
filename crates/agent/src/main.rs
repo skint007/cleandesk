@@ -96,6 +96,10 @@ enum Command {
     /// Used by the agent, to show the chat to whoever is at the computer
     #[command(hide = true)]
     Chat,
+    /// Used by the version before when it updates itself, to print what the app has to tell macOS
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    InfoPlist,
     /// Used by the agent, to talk to whoever is at the computer
     #[command(hide = true)]
     Call,
@@ -113,6 +117,11 @@ fn main() -> Result<()> {
         Command::Start => {
             ensure!(cleandesk_service::start()?, "this computer is not set up to be controlled");
             println!("The CleanDesk agent is running.");
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        Command::InfoPlist => {
+            print!("{}", include_str!("../../../packaging/macos/Info.plist"));
             return Ok(());
         }
         #[cfg(windows)]
@@ -246,6 +255,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Files => cleandesk_agent::files::helper::run().await?,
         #[cfg(windows)]
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
+        #[cfg(target_os = "macos")]
+        Command::InfoPlist => unreachable!("handled in main"),
         Command::Start | Command::Chat | Command::Call => unreachable!("handled in main"),
     }
     Ok(())

@@ -317,7 +317,9 @@ Whoever controls a computer can also start other programs there, including one t
 that.
 
 - **Windows**: the microphone has to be allowed for desktop apps in Settings, under Privacy & security.
-- **Mac**: macOS asks once whether CleanDesk Agent may use the microphone.
+- **Mac**: macOS asks once whether CleanDesk Agent may use the microphone. If CleanDesk is older
+  than this feature there, run `packaging/macos/install.sh` once more. The first update to a version with calls does not
+  add the microphone, and a call then says so.
 - **Linux**: the desktop needs XWayland, as KDE and GNOME have. Without it, no program can keep a window visible.
 
 ## Lock the other keyboard and mouse
