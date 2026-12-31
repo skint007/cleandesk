@@ -2,6 +2,7 @@
 //! nobody can minimize it, and it is on every virtual desktop. We only have to put it in the right place. KDE and GNOME
 //! have X11 for other programs.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,12 +15,13 @@ use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, MapState, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
+use zbus::{OwnedVariant, fdo};
 
 use crate::lock;
 
 /// From the edges of the screen.
 const MARGIN: i32 = 16;
-/// How often to ask whether the screen is locked.
+/// How often to ask whether the desktop hides all windows.
 const LOOK: Duration = Duration::from_millis(400);
 /// How long the desktop can take to answer that.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -27,8 +29,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 pub(crate) struct Corner {
     connection: RustConnection,
     root: Window,
-    /// `None` if nobody knows. Then it counts as locked.
-    is_locked: Arc<Mutex<Option<bool>>>,
+    /// Whether the desktop hides all windows. `None` if nobody knows, which counts as yes.
+    is_hidden: Arc<Mutex<Option<bool>>>,
 }
 
 impl Corner {
@@ -37,9 +39,9 @@ impl Corner {
         let (connection, screen) =
             x11rb::connect(None).ok().context("it needs XWayland, which does not run there")?;
         let root = connection.setup().roots[screen].root;
-        let is_locked = Arc::new(Mutex::new(None));
-        runtime.spawn(follow_lock(is_locked.clone()));
-        Ok(Self { connection, root, is_locked })
+        let is_hidden = Arc::new(Mutex::new(None));
+        runtime.spawn(follow_hidden(is_hidden.clone()));
+        Ok(Self { connection, root, is_hidden })
     }
 
     /// Puts the window where it has to be, above all others. Returns whether someone can see it. To be called again and
@@ -47,7 +49,7 @@ impl Corner {
     pub fn hold(&self, window: &impl HasWindowHandle) -> bool {
         let Ok(handle) = window.window_handle() else { return false };
         let RawWindowHandle::Xlib(handle) = handle.as_raw() else { return false };
-        self.place(handle.window as Window).unwrap_or(false) && *lock(&self.is_locked) == Some(false)
+        self.place(handle.window as Window).unwrap_or(false) && *lock(&self.is_hidden) == Some(false)
     }
 
     fn place(&self, window: Window) -> Result<bool> {
@@ -80,10 +82,11 @@ impl Corner {
     }
 }
 
-/// Notes whether the screen is locked. The desktop hides all windows then.
-async fn follow_lock(is_locked: Arc<Mutex<Option<bool>>>) {
+/// Notes whether the desktop hides all windows, because the screen is locked or belongs to somebody else.
+async fn follow_hidden(is_hidden: Arc<Mutex<Option<bool>>>) {
     let buses = tokio::join!(zbus::Connection::session(), zbus::Connection::system());
     let (session, system) = (buses.0.ok(), buses.1.ok());
+    let mut had_logind = false;
     loop {
         let answers = async {
             tokio::join!(
@@ -96,17 +99,17 @@ async fn follow_lock(is_locked: Arc<Mutex<Option<bool>>>) {
                     ask_saver(session.as_ref()?, name, path).await
                 },
                 async {
-                    let place = "/org/freedesktop/login1/session/auto";
-                    let (service, interface) = ("org.freedesktop.login1", "org.freedesktop.login1.Session");
-                    let session = zbus::Proxy::new(system.as_ref()?, service, place, interface).await.ok()?;
-                    session.get_property::<bool>("LockedHint").await.ok()
+                    let logind = ask_logind(system.as_ref()?).await;
+                    had_logind |= logind.is_some();
+                    // One that was there and is gone does not say any more that the screen is ours.
+                    logind.or(had_logind.then_some(true))
                 },
             )
         };
         let answers = tokio::time::timeout(PATIENCE, answers).await.unwrap_or_default();
         // Not every desktop knows all of them. One that says yes is enough.
         let known: Vec<_> = <[_; 3]>::from(answers).into_iter().flatten().collect();
-        *lock(&is_locked) = (!known.is_empty()).then(|| known.contains(&true));
+        *lock(&is_hidden) = (!known.is_empty()).then(|| known.contains(&true));
         tokio::time::sleep(LOOK).await;
     }
 }
@@ -114,4 +117,29 @@ async fn follow_lock(is_locked: Arc<Mutex<Option<bool>>>) {
 async fn ask_saver(session: &zbus::Connection, name: &str, path: &str) -> Option<bool> {
     let answer = session.call_method(Some(name), path, Some(name), "GetActive", &()).await.ok()?;
     answer.body().deserialize().ok()
+}
+
+/// Whether our login session is locked, or not the one on the screen, as after switching to another user or terminal.
+/// `None` if this system has no logind. If there is one that does not say it, that counts as yes.
+async fn ask_logind(system: &zbus::Connection) -> Option<bool> {
+    const NAME: &str = "org.freedesktop.login1";
+    // Of this program, or if it belongs to none, as a service of the user, the one with their desktop.
+    let path = "/org/freedesktop/login1/session/auto";
+    let properties = Some("org.freedesktop.DBus.Properties");
+    let interface = "org.freedesktop.login1.Session";
+    let answer = system.call_method(Some(NAME), path, properties, "GetAll", &interface).await;
+    // It is not installed, or cannot run here.
+    if let Err(zbus::Error::FDO(error)) = &answer
+        && matches!(**error, fdo::Error::ServiceUnknown(_) | fdo::Error::SpawnChildExited(_))
+    {
+        return None;
+    }
+    let says = || -> Option<(bool, bool)> {
+        let body = answer.ok()?.body();
+        let mut said: HashMap<String, OwnedVariant> = body.deserialize().ok()?;
+        let mut get = |name| said.remove(name).and_then(|value| bool::try_from(value).ok());
+        // Not every logind knows whether it is locked.
+        Some((get("Active")?, get("LockedHint").unwrap_or(false)))
+    };
+    Some(says().is_none_or(|(is_active, is_locked)| !is_active || is_locked))
 }

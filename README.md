@@ -306,8 +306,8 @@ the computer lets people in without asking, or if you are always allowed. No ans
 - "Call" in the menu there asks the same question first, because you could have clicked on it. Then you are asked too.
 - During the call, a small window in the corner of their screen shows that the microphone is on. There they can turn it
   off or hang up. To turn it on again, they have to answer the question again.
-- If that window cannot be seen, for example because the screen is locked or Windows asks for an administrator, the
-  microphone is off until it can. After a minute like that, the call ends.
+- If that window cannot be seen, for example because the screen is locked, someone has switched to another user or
+  Windows asks for an administrator, the microphone is off until it can. After a minute like that, the call ends.
 - The call ends with the session. If the connection is lost, that can take half a minute to notice.
 
 You see for the whole call whether your own microphone is on, and can turn it off or hang up as well. If one side has no
