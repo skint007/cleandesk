@@ -15,7 +15,9 @@ makedepends=('clang' 'git' 'nasm' 'rust')
 optdepends=('xdg-desktop-portal-kde: let this computer be controlled on KDE Plasma')
 # The bundled video encoder is C++, which the Rust linker cannot read if it was built for LTO.
 options=('!debug' '!lto')
-source=("git+$url.git")
+# This branch only moves when `packaging/release.sh` publishes a version, so that Arch computers do not get anything that
+# the others do not have yet.
+source=("git+$url.git#branch=release")
 sha256sums=('SKIP')
 
 pkgver() {
