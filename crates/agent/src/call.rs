@@ -307,7 +307,7 @@ impl Room {
             // Both have had the same idea.
             (CallRequest::Accept | CallRequest::Start, Stage::Offered) => self.connect(),
             (CallRequest::Microphone(theirs), _) => {
-                self.tell_window(ToWindow::Theirs(theirs));
+                self.tell_window(ToWindow::Theirs(theirs.shortened()));
                 Ok(())
             }
             (CallRequest::End, Stage::Off) => Ok(()),

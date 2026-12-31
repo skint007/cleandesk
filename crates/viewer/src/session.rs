@@ -262,6 +262,9 @@ impl Session {
     }
 
     pub fn accept_call(&self) {
+        if net::is_this_computer(&self.address) {
+            return self.fail_call("this is the computer that you are using".into());
+        }
         self.wish(Wish::Talk, CallRequest::Accept);
     }
 

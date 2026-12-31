@@ -707,8 +707,8 @@ impl Remote {
             }
         } else {
             (self.call, self.call_failed) = (None, None);
-            // The other computer refuses it until it knows that the call is over.
-            if self.sound_waits && !self.session.is_hanging_up() {
+            // Not while it rings, and the other computer refuses it until it knows that the call is over.
+            if self.sound_waits && !self.has_call() && !self.session.is_hanging_up() {
                 self.sound_waits = false;
                 self.start_sound();
             }
