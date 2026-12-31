@@ -27,9 +27,26 @@ const ASK_TIME: Duration = Duration::from_secs(30);
 const TIMER: usize = 1;
 /// The button for [`Answer::Always`]. Not one of the numbers that Windows uses itself.
 const IDALWAYS: i32 = 100;
-/// From right to left, with their widths. The keyboard goes through them in the same order.
-const BUTTONS: [(i32, &str, i32); 3] =
-    [(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)];
+
+/// The part of a question that is always the same.
+pub(super) struct Form {
+    /// From right to left, with their widths. The keyboard goes through them in the same order.
+    buttons: &'static [(i32, &'static str, i32)],
+    silence: &'static str,
+}
+
+/// Whether to let someone in.
+pub(super) const ACCESS: Form = Form {
+    buttons: &[(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)],
+    silence: "Without an answer, nobody is let in.",
+};
+/// Whether to quit although someone is connected.
+pub(super) const QUIT: Form = Form {
+    buttons: &[(IDNO, "Cancel", 104), (IDYES, "Quit", 104)],
+    silence: "Without an answer, CleanDesk keeps running.",
+};
+/// Not a question.
+const NOTE: Form = Form { buttons: &[], silence: "" };
 
 /// Takes a window away when dropped.
 pub(super) struct Shown {
@@ -60,8 +77,14 @@ impl Drop for Shown {
 }
 
 /// No answer in time means no, and so does taking the window away.
-pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u32>) -> io::Result<Answer> {
-    let mut notice = Notice::new(question, origin.unwrap_or_default(), Some(Instant::now() + ASK_TIME));
+pub(super) fn ask(
+    question: &str,
+    origin: Option<&str>,
+    form: &'static Form,
+    ready: oneshot::Sender<u32>,
+) -> io::Result<Answer> {
+    let deadline = Some(Instant::now() + ASK_TIME);
+    let mut notice = Notice::new(question, origin.unwrap_or_default(), form, deadline);
     let (width, padding, gap) = (notice.scale(440), notice.scale(22), notice.scale(8));
     let button_height = notice.scale(34);
     let text = notice.measure(width - 2 * padding);
@@ -76,7 +99,7 @@ pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u
             })?;
         let top = height - padding - button_height;
         let mut right = width - padding;
-        for (id, label, button_width) in BUTTONS {
+        for &(id, label, button_width) in form.buttons {
             let button_width = notice.scale(button_width);
             let left = right - button_width;
             right = left - gap;
@@ -109,7 +132,7 @@ pub(super) fn ask(question: &str, origin: Option<&str>, ready: oneshot::Sender<u
 
 /// Shows a line above the taskbar until it is taken away.
 pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()> {
-    let mut notice = Notice::new(text, "", None);
+    let mut notice = Notice::new(text, "", &NOTE, None);
     let (size, margin) = ((notice.scale(340), notice.scale(34)), notice.scale(12));
     unsafe {
         let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -184,6 +207,7 @@ struct Notice {
     dpi: i32,
     text: Vec<u16>,
     origin: String,
+    form: &'static Form,
     /// `None` if this is not a question.
     deadline: Option<Instant>,
     answer: Option<Answer>,
@@ -192,7 +216,7 @@ struct Notice {
 }
 
 impl Notice {
-    fn new(text: &str, origin: &str, deadline: Option<Instant>) -> Self {
+    fn new(text: &str, origin: &str, form: &'static Form, deadline: Option<Instant>) -> Self {
         dpi_aware();
         let dpi = main_screen_dpi();
         let font = |percent: i32, weight: i32| unsafe {
@@ -211,6 +235,7 @@ impl Notice {
             dpi: dpi as i32,
             text: wide(text),
             origin: origin.to_owned(),
+            form,
             deadline,
             answer: None,
             font: font(percent, weight),
@@ -233,7 +258,7 @@ impl Notice {
     /// The small print.
     fn details(&self) -> Vec<u16> {
         let seconds = self.time_left().as_secs_f32().round();
-        let time = format!("Without an answer, nobody is let in. {seconds} seconds left.");
+        let time = format!("{} {seconds} seconds left.", self.form.silence);
         wide(&if self.origin.is_empty() { time } else { format!("{}\n{time}", self.origin) })
     }
 
@@ -365,8 +390,8 @@ impl Notice {
             RoundRect(dc, area.left, area.top, area.right, area.bottom, corner, corner);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, colors.text);
-            let label =
-                BUTTONS.iter().find(|(id, ..)| *id as u32 == item.CtlID).map_or("", |(_, label, _)| label);
+            let mut buttons = self.form.buttons.iter();
+            let label = buttons.find(|(id, ..)| *id as u32 == item.CtlID).map_or("", |(_, label, _)| label);
             let label = wide(label);
             DrawTextW(dc, label.as_ptr(), -1, &mut area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             for object in [before.0, before.1, before.2] {

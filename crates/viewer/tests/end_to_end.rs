@@ -544,6 +544,39 @@ async fn the_person_at_the_computer_decides() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn quitting_ends_the_session_but_asks_first() {
+    for answer in [Answer::No, Answer::Once] {
+        let mut world = world(Access::Unattended, answer).await;
+        let mut directory = viewer(&world, &world.admin);
+        let device = device_where(&mut directory, |d| d.online).await;
+        let (address, ticket) = ticket(&mut directory, &device).await;
+        let session = Session::open(address, ticket, "Anna".into(), wake());
+        until("a frame", || session.frames() > 0).await;
+        session.input().send(InputEvent::Key { code: 30, pressed: true }).unwrap();
+        until("the key", || matches!(world.input.try_recv(), Ok(InputEvent::Key { pressed: true, .. })))
+            .await;
+
+        world.tray.choices.send(Choice::Quit).unwrap();
+        if answer == Answer::No {
+            // Nothing happens. Afterwards nobody has to be asked any more.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!world.agent.is_finished() && !world.tray.status.borrow().closing);
+            drop(session);
+            until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+            world.tray.choices.send(Choice::Quit).unwrap();
+        } else {
+            assert!(ended(&session).await.contains("ended at the computer"));
+            until("the release", || {
+                matches!(world.input.try_recv(), Ok(InputEvent::Key { pressed: false, .. }))
+            })
+            .await;
+        }
+        until("the end", || world.agent.is_finished()).await;
+        assert!(world.tray.status.borrow().closing);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn whoever_is_connected_cannot_be_let_in_for_good() {
     let world = world(Access::Unattended, Answer::Once).await;
     let status = || world.tray.status.borrow().clone();

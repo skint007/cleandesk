@@ -819,6 +819,7 @@ dependencies = [
  "cleandesk-clipboard",
  "cleandesk-files",
  "cleandesk-proto",
+ "cleandesk-service",
  "cleandesk-update",
  "dirs",
  "dispatch2",
@@ -928,6 +929,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cleandesk-service"
+version = "0.4.1"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "rustix 1.1.7",
+ "windows-service",
+]
+
+[[package]]
 name = "cleandesk-update"
 version = "0.4.1"
 dependencies = [
@@ -955,6 +966,7 @@ dependencies = [
  "cleandesk-files",
  "cleandesk-proto",
  "cleandesk-server",
+ "cleandesk-service",
  "cleandesk-update",
  "dirs",
  "eframe",

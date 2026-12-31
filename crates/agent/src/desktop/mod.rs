@@ -1,6 +1,6 @@
 //! Screen capture, input injection and user prompts for each platform.
 //!
-//! To support a platform, add a module with `open`, `ask`, `announce` and `show_tray`, and select it as `native`.
+//! To support a platform, add a module with `open`, `ask`, `confirm_quit`, `announce` and `show_tray`, and select it as `native`.
 
 mod clipboard;
 #[cfg(windows)]
@@ -93,6 +93,12 @@ impl Caller {
     pub fn announcement(&self) -> String {
         format!("{} is connected to this computer", self.who())
     }
+}
+
+/// Before the agent ends together with the session of whoever is connected. They could be the one who has clicked on
+/// "Quit", by accident.
+fn quit_question(name: &str) -> String {
+    format!("{name} is connected to this computer. Quit CleanDesk and end the session?")
 }
 
 /// What someone at the computer says to [`Caller::question`].
@@ -199,6 +205,14 @@ impl Backend {
         match self {
             Self::Native => native::ask(caller).await,
             Self::TestPattern { answer, .. } => Ok(*answer),
+        }
+    }
+
+    /// Asks whether to quit although someone with this name is connected.
+    pub(crate) async fn confirm_quit(&self, name: &str) -> Result<bool> {
+        match self {
+            Self::Native => native::confirm_quit(&quit_question(name)).await,
+            Self::TestPattern { answer, .. } => Ok(*answer != Answer::No),
         }
     }
 
