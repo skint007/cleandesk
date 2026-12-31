@@ -68,6 +68,8 @@ pub struct App {
     notice: Option<String>,
     /// Where the window is, for when it starts again as a new version.
     place: updates::Window,
+    /// Whether the window was drawn since the last time that we looked.
+    drawn: bool,
     /// Why the agent on this computer could not be started, if that is so.
     agent_problem: Receiver<String>,
     dialog: Option<Dialog>,
@@ -184,6 +186,7 @@ impl App {
             requested: None,
             notice: before.as_ref().and_then(|before| before.notice.clone()),
             place: before.clone().unwrap_or_default(),
+            drawn: true,
             agent_problem: problem_of(agent, wake),
             dialog: None,
             remote: None,
@@ -448,10 +451,15 @@ impl App {
             if let Some(outer) = viewport.outer_rect {
                 place.position = Some((outer.min.x, outer.min.y));
             }
-            if let Some(inner) = viewport.inner_rect {
-                place.size = Some((inner.width(), inner.height()));
-            }
+            // Wayland does not even say how large the window is.
+            let size = input.content_rect().size();
+            place.size = Some((size.x, size.y));
         });
+    }
+
+    /// Whether another version is installed by now.
+    fn is_updated(&self) -> bool {
+        self.updates.as_ref().and_then(Updates::news) == Some(News::Installed)
     }
 
     /// Whether starting again would interrupt nothing: no session, nothing that is typed, and nothing to read, such as
@@ -465,8 +473,6 @@ impl App {
             && self.filter.is_empty()
             && (self.directory.is_some() || !self.has_unsaved())
             && !ctx.egui_wants_keyboard_input()
-            // A click that is about to do something.
-            && ctx.input(|input| input.events.is_empty() && !input.pointer.any_down())
     }
 
     /// Continues as the version that is installed now.
@@ -502,12 +508,20 @@ impl eframe::App for App {
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
         self.note_place(ctx);
-        if self.updates.as_ref().and_then(Updates::news) == Some(News::Installed) && self.is_idle(ctx) {
-            self.restart(ctx);
+        // Nothing is drawn while nobody can see the window. On Wayland, that is the only sign of it.
+        let hidden = !std::mem::replace(&mut self.drawn, false);
+        if self.is_updated() {
+            if hidden && self.is_idle(ctx) {
+                // Must not come up now.
+                self.place.minimized = true;
+                self.restart(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.drawn = true;
         let ctx = ui.ctx().clone();
         if let Some(remote) = &mut self.remote {
             let phase = remote.session.phase();
@@ -563,6 +577,11 @@ impl eframe::App for App {
             None => self.show_computers(ui),
         }
         self.show_dialog(&ctx);
+        // Last, so that a click has done what it does. The window may also be about to close.
+        let busy = ctx.input(|input| input.pointer.any_down() || input.viewport().close_requested());
+        if self.is_updated() && !busy && self.is_idle(&ctx) {
+            self.restart(&ctx);
+        }
         // Keeps "last seen" current.
         ctx.request_repaint_after(Duration::from_secs(30));
     }
