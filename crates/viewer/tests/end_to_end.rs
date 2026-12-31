@@ -483,7 +483,7 @@ async fn sound_needs_an_open_session() {
     });
     until("sound", || {
         let mut block = [[0.0; 2]; 480];
-        incoming.lock().unwrap().read(&mut block);
+        incoming.lock().unwrap().read(&mut block, cleandesk_audio::RATE);
         block.iter().any(|sample| sample[0] > 0.4)
     })
     .await;

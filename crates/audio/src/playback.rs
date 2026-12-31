@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,10 +7,16 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, StreamConfig};
 
-use crate::{Incoming, RATE, Sample};
+use crate::{Incoming, Patience, RATE};
 
-/// How long to look for an output after the last one is gone. The first one has to work right away.
-const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
+/// On a Mac, cpal changes the format of the device for all programs to the one that we ask for, and does not change it
+/// back. It leaves out the kind of number for this one, which no device has, and the system converts it. The rate is
+/// up to us, see [`open`].
+#[cfg(target_os = "macos")]
+type Value = f64;
+#[cfg(not(target_os = "macos"))]
+type Value = f32;
+
 const RETRY: Duration = Duration::from_millis(500);
 
 /// From 0 to 1. Every copy changes the same one, also while something plays.
@@ -50,24 +56,17 @@ impl Player {
         let player = Self(events.clone());
         // Opening a device can take a while, and not every system lets another thread close it.
         std::thread::Builder::new().name("playback".into()).spawn(move || {
-            let mut worked = None::<Instant>;
+            let mut patience = Patience::new(Duration::ZERO);
             loop {
-                match open(&incoming, &volume, &events) {
-                    Ok(_stream) => loop {
-                        worked = Some(Instant::now());
-                        match received.recv_timeout(Duration::from_secs(1)) {
-                            Ok(Event::Failed(e)) if goes_on(e.kind()) => {}
-                            Ok(Event::Failed(_)) => break,
-                            Ok(Event::Stop) => return,
-                            Err(RecvTimeoutError::Timeout) => {}
-                            // Not while we have a sender ourselves.
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        }
+                let e = match open(&incoming, &volume, &events) {
+                    Ok(_stream) => match run(&received, &mut patience) {
+                        Some(e) => e,
+                        None => return,
                     },
-                    Err(e) if worked.is_none_or(|worked| worked.elapsed() > GIVE_UP_AFTER) => {
-                        return failed(e);
-                    }
-                    Err(_) => {}
+                    Err(e) => e,
+                };
+                if patience.is_over() {
+                    return failed(e);
                 }
                 let retry = Instant::now() + RETRY;
                 // What the old stream still has to say does not matter any more.
@@ -88,6 +87,19 @@ impl Drop for Player {
     }
 }
 
+/// Waits until the open stream fails, and returns why. `None` if it has to stop.
+fn run(received: &Receiver<Event>, patience: &mut Patience) -> Option<anyhow::Error> {
+    loop {
+        patience.runs();
+        match received.recv_timeout(Duration::from_secs(1)) {
+            Ok(Event::Failed(e)) if goes_on(e.kind()) => {}
+            Ok(Event::Failed(e)) => return Some(e.into()),
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 /// Whether the stream still works after this.
 fn goes_on(error: ErrorKind) -> bool {
     matches!(error, ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged)
@@ -95,14 +107,24 @@ fn goes_on(error: ErrorKind) -> bool {
 
 fn open(incoming: &Arc<Mutex<Incoming>>, volume: &Volume, events: &Sender<Event>) -> Result<cpal::Stream> {
     let device = cpal::default_host().default_output_device().context("no sound output was found")?;
-    let config = StreamConfig { channels: 2, sample_rate: RATE, buffer_size: BufferSize::Default };
+    // The other systems convert it for each program.
+    let rate = if cfg!(target_os = "macos") {
+        device.default_output_config().context("could not ask for the sound format")?.sample_rate()
+    } else {
+        RATE
+    };
+    let config = StreamConfig { channels: 2, sample_rate: rate, buffer_size: BufferSize::Default };
     let (incoming, volume, events) = (incoming.clone(), volume.clone(), events.clone());
-    let play = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-        let samples: &mut [Sample] = data.as_chunks_mut().0;
-        incoming.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read(samples);
+    let mut samples = Vec::new();
+    let play = move |data: &mut [Value], _: &cpal::OutputCallbackInfo| {
+        let block = data.as_chunks_mut::<2>().0;
+        samples.resize(block.len(), [0.0; 2]);
+        incoming.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read(&mut samples, rate);
         // Loudness is not heard in proportion. This makes the middle of a slider sound like half.
         let volume = volume.get().powi(2);
-        data.iter_mut().for_each(|value| *value = (*value * volume).clamp(-1.0, 1.0));
+        for (value, sample) in block.as_flattened_mut().iter_mut().zip(samples.as_flattened()) {
+            *value = (sample * volume).clamp(-1.0, 1.0) as Value;
+        }
     };
     let stream = device
         .build_output_stream(config, play, move |e| _ = events.send(Event::Failed(e)), None)

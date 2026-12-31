@@ -82,9 +82,12 @@ impl Incoming {
         self.samples.len()
     }
 
-    /// Fills `block` with what comes next, and with silence where there is nothing.
-    pub fn read(&mut self, block: &mut [Sample]) {
-        self.block = block.len().min(MAX_BLOCK);
+    /// Fills `block` with what comes next, and with silence where there is nothing. The device plays `rate` samples per
+    /// second.
+    pub fn read(&mut self, block: &mut [Sample], rate: u32) {
+        let step = f64::from(RATE) / f64::from(rate.max(1));
+        let length = (block.len() as f64 * step) as usize;
+        self.block = length.min(MAX_BLOCK);
         if !self.playing {
             // What is left at the end can be less than the reserve.
             let ready = self.samples.len() >= self.reserve + self.block;
@@ -92,7 +95,7 @@ impl Incoming {
             (self.left, self.speed) = (self.reserve as f64, 1.0);
         }
         for sample in block.iter_mut() {
-            let next = if self.playing { self.samples.next(self.speed) } else { None };
+            let next = if self.playing { self.samples.next(self.speed * step) } else { None };
             self.last = match next {
                 Some(next) => {
                     self.loudness = (self.loudness + 1.0 / FADE as f32).min(1.0);
@@ -110,7 +113,7 @@ impl Incoming {
             *sample = self.last;
         }
         if self.playing {
-            self.adjust(block.len());
+            self.adjust(length);
         }
     }
 
@@ -157,7 +160,7 @@ mod tests {
 
         // Everything at once, as after a connection was stuck, and with a device that takes an absurd amount.
         let mut incoming = Incoming::new().unwrap();
-        incoming.read(&mut vec![[0.0; 2]; RATE as usize]);
+        incoming.read(&mut vec![[0.0; 2]; RATE as usize], 8000);
         for packet in &packets {
             incoming.packet(packet).unwrap();
             assert!(incoming.waiting() <= limit, "{}", incoming.waiting());
@@ -171,7 +174,7 @@ mod tests {
                 assert!(incoming.waiting() <= limit, "{}", incoming.waiting());
             }
             for _ in 0..200 {
-                incoming.read(&mut block);
+                incoming.read(&mut block, 44_100);
             }
         }
         assert_eq!((incoming.reserve, incoming.waiting() < 4), (MAX_RESERVE, true));
