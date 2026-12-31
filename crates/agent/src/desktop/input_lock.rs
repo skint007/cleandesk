@@ -37,6 +37,11 @@ pub(crate) trait Locker: Send + Sync + 'static {
     ///
     /// They may only be locked while the screen there says who did it and how to unlock them.
     fn hold(&self, report: &Report, over: &Over) -> Result<()>;
+
+    /// When someone at this computer last unlocked them.
+    fn unlocked(&self) -> &Mutex<Option<Instant>> {
+        &UNLOCKED
+    }
 }
 
 /// Says when the viewer no longer wants the lock, or is gone.
@@ -49,14 +54,15 @@ impl Over {
 }
 
 /// Tells the viewer how things are.
-pub(crate) struct Report {
+pub(crate) struct Report<'a> {
+    unlocked: &'a Mutex<Option<Instant>>,
     state: watch::Sender<Option<State>>,
     can: Lockable,
     /// Whether it worked at all.
     was_locked: AtomicBool,
 }
 
-impl Report {
+impl Report<'_> {
     fn say(&self, locked: bool, reason: Option<String>) {
         self.state.send_replace(Some(State { can: self.can.clone(), locked, reason }));
     }
@@ -70,12 +76,12 @@ impl Report {
     /// Someone at the computer did it.
     pub fn unlocked_here(&self) {
         info!("someone at the computer has unlocked the keyboard and mouse");
-        *lock(&UNLOCKED) = Some(Instant::now());
+        *lock(self.unlocked) = Some(Instant::now());
         self.say(false, Some("someone at the computer has unlocked its keyboard and mouse".into()));
     }
 }
 
-impl Drop for Report {
+impl Drop for Report<'_> {
     /// Also if the thread has panicked.
     fn drop(&mut self) {
         if self.state.borrow().as_ref().is_some_and(|state| state.locked) {
@@ -184,11 +190,11 @@ fn run(locker: &dyn Locker, state: watch::Sender<Option<State>>, over: &Over) {
         return;
     }
     let was_locked = AtomicBool::new(false);
-    let report = Report { state, can: locker.can(), was_locked };
+    let report = Report { unlocked: locker.unlocked(), state, can: locker.can(), was_locked };
     if let Lockable::Nothing(reason) = &report.can {
         return report.say(false, Some(format!("the keyboard and mouse there cannot be locked: {reason}")));
     }
-    if lock(&UNLOCKED).is_some_and(|at| at.elapsed() < REST) {
+    if lock(report.unlocked).is_some_and(|at| at.elapsed() < REST) {
         let reason = "someone at the computer has just unlocked its keyboard and mouse. Wait a moment before you lock \
                       them again";
         return report.say(false, Some(reason.into()));

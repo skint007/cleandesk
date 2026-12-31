@@ -96,6 +96,8 @@ pub struct OwnKeyboard {
     esc: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
     stuck: Arc<AtomicBool>,
+    /// Of its own, because tests have several computers at once.
+    unlocked: Arc<Mutex<Option<Instant>>>,
 }
 
 impl OwnKeyboard {
@@ -135,6 +137,10 @@ impl Locker for OwnKeyboard {
             report.unlocked_here();
         }
         Ok(())
+    }
+
+    fn unlocked(&self) -> &Mutex<Option<Instant>> {
+        &self.unlocked
     }
 }
 
