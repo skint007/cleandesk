@@ -817,6 +817,12 @@ pub(super) async fn confirm(asked: Question) -> Result<bool> {
 
 /// Returns the name of the action that was chosen, if any. `actions` has a name and a label for each.
 async fn question(body: &str, actions: &[&str]) -> Result<Option<String>> {
+    // All of it, because the desktop can also be what does not answer.
+    let answer = tokio::time::timeout(ASK_TIMEOUT, ask_desktop(body, actions)).await;
+    answer.unwrap_or(Ok(None))
+}
+
+async fn ask_desktop(body: &str, actions: &[&str]) -> Result<Option<String>> {
     let connection = zbus::Connection::session().await?;
     let proxy = NotificationsProxy::new(&connection).await?;
     let mut chosen = proxy.receive_action_invoked().await?;
@@ -825,26 +831,23 @@ async fn question(body: &str, actions: &[&str]) -> Result<Option<String>> {
     // Takes the question away when we are done, or when the viewer gives up and drops us.
     let _notice = Notice { connection: connection.clone(), id };
 
-    let answer = async {
-        loop {
-            tokio::select! {
-                biased;
-                // First, because a click also closes the question.
-                Some(signal) = chosen.next() => {
-                    if let Ok(args) = signal.args() && args.id == id {
-                        return Some(args.action.to_string());
-                    }
+    loop {
+        tokio::select! {
+            biased;
+            // First, because a click also closes the question.
+            Some(signal) = chosen.next() => {
+                if let Ok(args) = signal.args() && args.id == id {
+                    return Ok(Some(args.action.to_string()));
                 }
-                Some(signal) = closures.next() => {
-                    if let Ok(args) = signal.args() && args.id == id {
-                        return None;
-                    }
-                }
-                else => return None,
             }
+            Some(signal) = closures.next() => {
+                if let Ok(args) = signal.args() && args.id == id {
+                    return Ok(None);
+                }
+            }
+            else => return Ok(None),
         }
-    };
-    Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or_default())
+    }
 }
 
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
