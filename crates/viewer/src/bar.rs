@@ -182,6 +182,8 @@ pub(crate) struct Status<'a> {
     /// There are messages that the user has not seen.
     pub unread: bool,
     pub sound: bool,
+    /// There is a call, or about to be one.
+    pub call: bool,
     /// From 0 to 1.
     pub volume: f32,
     /// Of the other computer's own keyboard and mouse, once it is known.
@@ -194,6 +196,8 @@ pub(crate) enum Action {
     ToggleFiles,
     ToggleChat,
     ToggleSound,
+    /// Start a call, or end it.
+    ToggleCall,
     SetVolume(f32),
     SetMode(Mode),
     SelectScreen(usize),
@@ -559,6 +563,14 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         if Clicks::on("chat", &chat_button(ui, status)) {
             action = Some(Action::ToggleChat);
         }
+        let (look, tip) = if status.call {
+            (Look::On, "Call: hang up")
+        } else {
+            (Look::Plain, "Call: talk to the other person, if they want to")
+        };
+        if Clicks::on("call", &button(ui, icons::PHONE, look, tip)) {
+            action = Some(Action::ToggleCall);
+        }
         action = sound_buttons(ui, status).or(action);
         toggles(ui, status.mode == Mode::Controlling, options);
         if let Some(lock) = &status.lock
@@ -679,6 +691,8 @@ fn chat_button(ui: &mut Ui, status: &Status) -> Response {
 fn sound_buttons(ui: &mut Ui, status: &Status) -> Option<Action> {
     let (look, tip) = if status.sound {
         (Look::On, "Sound: you hear what the other computer plays")
+    } else if status.call {
+        (Look::Off, "Sound: off during a call, because you would hear yourself")
     } else {
         (Look::Off, "Sound: off")
     };
