@@ -66,6 +66,7 @@ mod windows_tray;
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use cleandesk_proto::InputEvent;
@@ -80,6 +81,7 @@ use sound::Sound;
 
 pub use test_pattern::{Button, OwnKeyboard, OwnPhone};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tray::Tray;
 
 use crate::window::Missing;
@@ -250,6 +252,19 @@ impl Frame {
     }
 }
 
+/// Asks again if the yes comes so quickly that nobody can have read the question. It can appear just where someone is about
+/// to click.
+async fn deliberately<F: Future<Output = Result<bool>>>(ask: impl Fn() -> F) -> Result<bool> {
+    const TOO_SOON: Duration = Duration::from_secs(1);
+    loop {
+        let asked = Instant::now();
+        let is_yes = ask().await?;
+        if !is_yes || asked.elapsed() >= TOO_SOON {
+            return Ok(is_yes);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Backend {
     Native,
@@ -317,7 +332,7 @@ impl Backend {
     /// Asks about the microphone. No answer means no, and dropping the result takes the question away.
     pub(crate) async fn confirm(&self, question: Question) -> Result<bool> {
         match self {
-            Self::Native => native::confirm(question).await,
+            Self::Native => deliberately(|| native::confirm(question.clone())).await,
             Self::TestPattern { phone, .. } => Ok(phone.ask(question).await),
         }
     }
@@ -360,6 +375,25 @@ mod tests {
         assert_eq!(unnamed.announcement(), "laptop is connected to this computer");
         assert_eq!(unnamed.origin(), None);
         assert_eq!(Caller::new(&"x".repeat(100), "").who().len(), 40);
+    }
+
+    #[tokio::test]
+    async fn a_click_by_accident_does_not_count_as_a_yes() {
+        let times = std::cell::Cell::new(0);
+        let answers = |yes, after: &'static [u64]| {
+            let times = &times;
+            move || {
+                let wait = after[times.replace(times.get() + 1)];
+                async move {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Ok(yes)
+                }
+            }
+        };
+        assert!(deliberately(answers(true, &[10, 300, 1050])).await.unwrap());
+        assert_eq!(times.replace(0), 3);
+        // Nobody has to say no twice.
+        assert!(!deliberately(answers(false, &[10])).await.unwrap());
     }
 
     #[test]
