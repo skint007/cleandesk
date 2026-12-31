@@ -739,6 +739,8 @@ impl Remote {
         if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
             self.sound = None;
             self.sound_problem = Some((problem, Instant::now()));
+            // The other computer can be the first to turn it off for a call.
+            self.sound_waits |= self.has_call();
         }
 
         if self.show_files

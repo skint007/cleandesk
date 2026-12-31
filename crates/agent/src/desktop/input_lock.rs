@@ -150,25 +150,32 @@ impl InputLock {
         self.wanted.is_some() && self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 
-    /// Unlocks if they are locked, waits until that is done, and tells the viewer why they cannot be locked now.
-    pub async fn refuse(&mut self, reason: &str) {
-        self.end().await;
+    /// The same as [`Self::end`], and tells the viewer why they cannot be locked now.
+    pub async fn refuse(&mut self, reason: &str) -> bool {
+        let is_free = self.end().await;
         self.state.send_modify(|state| {
             if let Some(state) = state {
-                (state.locked, state.reason) = (false, Some(reason.to_owned()));
+                (state.locked, state.reason) = (state.locked && !is_free, Some(reason.to_owned()));
             }
         });
+        is_free
     }
 
-    /// Unlocks and waits until that is done.
-    pub async fn end(&mut self) {
+    /// Unlocks, also if that has begun already, and waits until it is done. Returns `false` if it takes too long. Then
+    /// they can still be locked.
+    pub async fn end(&mut self) -> bool {
         self.wanted = None;
-        if let Some(thread) = self.thread.take() {
-            let done = tokio::task::spawn_blocking(move || thread.join());
-            if tokio::time::timeout(UNLOCK_TIME, done).await.is_err() {
-                warn!("unlocking the keyboard and mouse takes long");
+        let released = async {
+            // Each one waits for the one before.
+            while self.thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
+        };
+        let is_free = tokio::time::timeout(UNLOCK_TIME, released).await.is_ok();
+        if !is_free {
+            warn!("unlocking the keyboard and mouse takes long");
         }
+        is_free
     }
 }
 

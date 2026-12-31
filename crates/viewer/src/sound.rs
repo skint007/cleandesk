@@ -20,7 +20,7 @@ pub struct Source {
 }
 
 impl Source {
-    /// `key` is from [`cleandesk_proto::AgentToViewer::Started`].
+    /// `key` is from [`cleandesk_proto::AgentToViewer::Started`], or from [`cleandesk_proto::CallState::On`] for a voice.
     pub fn new(address: String, key: Secret) -> Self {
         Self { address, key }
     }

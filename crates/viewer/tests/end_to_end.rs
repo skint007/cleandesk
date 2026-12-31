@@ -625,24 +625,27 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     let (address, ticket) = ticket(&mut directory, &device).await;
     let session = Session::open(address, ticket, "Anna".into(), wake());
     until("the session", || session.phase() == Phase::Active).await;
-    let source = session.sound().unwrap();
     // The other computer closes it if it is not wanted.
-    let refused = async || {
-        let mut line = Line::open(&source).await.unwrap();
+    let refused = async |source: &Source| {
+        let mut line = Line::open(source).await.unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(5), line.heard.recv()).await.unwrap();
         assert!(matches!(answer, Some(SoundMsg::Failed(_)) | None), "{answer:?}");
         assert!(!phone.is_recording());
     };
-    let microphone = |expected: Microphone| session.call() == CallState::On { microphone: expected };
+    let microphone = |expected: Microphone| match session.call() {
+        CallState::On { microphone, .. } => microphone == expected,
+        _ => false,
+    };
 
-    // Without a call, while the question is open, and after a no.
-    refused().await;
+    // The key of the session is not enough, without a call and while the question is open.
+    let session_key = session.sound().unwrap();
+    refused(&session_key).await;
     session.start_call();
     next_question(phone, 1).await;
-    refused().await;
+    refused(&session_key).await;
     phone.answer(false);
     until("the no", || matches!(session.call(), CallState::Over(_))).await;
-    refused().await;
+    assert!(session.voice().is_none());
 
     // Whoever clicks on that in the tray can be the viewer. So the same question comes, and then the viewer is asked.
     let number = world.tray.status.borrow().connected.clone().unwrap().0;
@@ -650,10 +653,19 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     next_question(phone, 2).await;
     phone.answer(true);
     until("the offer", || session.call() == CallState::Offered).await;
-    refused().await;
+    refused(&session_key).await;
+    // What the computer plays goes on until both sides talk.
+    let incoming = Mutex::new(Incoming::new().unwrap());
+    let playing = async || {
+        let result = tokio::time::timeout(Duration::from_millis(500), session_key.receive(&incoming)).await;
+        result.map_or(String::new(), |result| result.unwrap_err().to_string())
+    };
+    assert_eq!(playing().await, "");
     session.accept_call();
     until("the call", || microphone(Microphone::Starting)).await;
-    assert!(!phone.is_recording());
+    assert!(playing().await.contains("during a call"));
+    refused(&session_key).await;
+    let source = session.voice().unwrap();
     let mut line = Line::open(&source).await.unwrap();
     until("the microphone", || phone.is_recording() && microphone(Microphone::On)).await;
     let heard = async |line: &mut Line| {
@@ -681,11 +693,25 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     }
     phone.press(Button::HangUp);
     until("the end", || !phone.is_recording() && is_over(&session)).await;
-    refused().await;
-    // The next call needs another yes.
-    session.start_call();
-    next_question(phone, 5).await;
-    assert!(!phone.is_recording());
+    assert_eq!(playing().await, "");
+
+    // Each call needs another yes, and has a key of its own. A connection for the one before can still be on its way.
+    let mut before = source;
+    for number in [5, 6] {
+        session.start_call();
+        next_question(phone, number).await;
+        assert!(!phone.is_recording());
+        phone.answer(true);
+        until("the call", || session.voice().is_some()).await;
+        refused(&before).await;
+        before = session.voice().unwrap();
+        if number == 5 {
+            session.end_call();
+            refused(&before).await;
+        }
+    }
+    let _line = Line::open(&before).await.unwrap();
+    until("the microphone", || phone.is_recording()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -730,6 +756,37 @@ async fn the_viewer_cannot_answer_for_the_other_side() {
     assert!(!world.keyboard.is_locked());
     session.input().send(click(true)).unwrap();
     until("the next click", || world.input.try_recv() == Ok(click(true))).await;
+
+    // They are asked only once their keyboard and mouse really work. If that does not happen, there is no call.
+    session.end_call();
+    let mut asked = 1;
+    for gets_free in [true, false] {
+        until("no call", || is_over(&session)).await;
+        // It takes a moment until the other computer knows that too.
+        until("the lock", || {
+            session.lock_input(true);
+            std::thread::sleep(Duration::from_millis(20));
+            world.keyboard.is_locked()
+        })
+        .await;
+        world.keyboard.get_stuck(true);
+        session.lock_input(false);
+        session.start_call();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(phone.questions().1 == asked && world.keyboard.is_locked());
+        if gets_free {
+            world.keyboard.get_stuck(false);
+            asked += 1;
+            next_question(&phone, asked).await;
+            assert!(!world.keyboard.is_locked());
+            session.end_call();
+        } else {
+            let stays_locked = |state| matches!(state, CallState::Over(why) if why.contains("stay locked"));
+            until("the reason", || stays_locked(session.call())).await;
+            assert_eq!(phone.questions().1, asked);
+            world.keyboard.get_stuck(false);
+        }
+    }
     drop(session);
     until("nobody", || world.tray.status.borrow().connected.is_none()).await;
 
@@ -748,6 +805,7 @@ async fn the_viewer_cannot_answer_for_the_other_side() {
         }
         asked
     });
+    let before = phone.questions().1;
     for round in 0..1000 {
         for msg in [
             ViewerToAgent::Call(CallRequest::Start),
@@ -759,13 +817,17 @@ async fn the_viewer_cannot_answer_for_the_other_side() {
             write_msg(&mut writer, &msg).await.unwrap();
         }
         // Many at once, and now and then enough time for the question to open.
-        if round % 10 == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        if round % 200 == 0 {
+            write_msg(&mut writer, &ViewerToAgent::Call(CallRequest::Start)).await.unwrap();
+            for pressed in [true, false].repeat(60) {
+                write_msg(&mut writer, &ViewerToAgent::Input(click(pressed))).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
     }
     drop(writer);
     let asked = tokio::time::timeout(Duration::from_secs(10), reading).await.unwrap().unwrap();
-    assert!(asked > 20 && phone.questions().1 > 5, "{asked} {:?}", phone.questions());
+    assert!(asked > 20 && phone.questions().1 > before + 3, "{asked} {:?}", phone.questions());
     assert!(!phone.is_fooled() && !phone.is_recording());
 }
 
@@ -786,7 +848,7 @@ async fn the_microphone_goes_off_with_the_session() {
         next_question(phone, number + 1).await;
         phone.answer(true);
         until("the call", || matches!(session.call(), CallState::On { .. })).await;
-        let line = Line::open(&session.sound().unwrap()).await.unwrap();
+        let line = Line::open(&session.voice().unwrap()).await.unwrap();
         until("the microphone", || phone.is_recording()).await;
         match number {
             0 => drop(session),

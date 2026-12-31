@@ -17,6 +17,8 @@ use crate::sound::Source;
 /// Enough for all that can be unconfirmed on both sides, and for the pauses.
 const WAITING: usize = 4 * MAX_IN_FLIGHT;
 
+const LOST: &str = "the connection for the voices was lost";
+
 /// The connection for the voices, until dropped.
 pub struct Line {
     pub say: mpsc::Sender<SoundMsg>,
@@ -159,7 +161,9 @@ async fn talk(
     }
     loop {
         let msg = tokio::select! {
-            msg = line.heard.recv() => msg.context("the connection for the voices was lost")?,
+            msg = line.heard.recv() => msg.context(LOST)?,
+            // Also if that only shows when we send something.
+            () = line.say.closed() => bail!(LOST),
             e = failed.recv() => {
                 let e = e.unwrap_or_else(|| anyhow!("something went wrong in CleanDesk"));
                 return Err(e.context("the other voice cannot be played on your side"));

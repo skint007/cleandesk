@@ -53,7 +53,7 @@ struct Shared {
     pointer: Option<(u16, u16)>,
     cursor: Cursor,
     lock: Option<InputLock>,
-    /// The key for files, sound and voices, once the session has started.
+    /// The key for files and sound, once the session has started.
     files: Option<Secret>,
     call: CallState,
     wish: Wish,
@@ -78,8 +78,8 @@ impl Shared {
             (_, Wish::End) => self.call.clone(),
             // Nobody here has agreed to that.
             (CallState::On { .. }, Wish::Nothing) => return,
-            (CallState::On { microphone }, Wish::Talk) => {
-                CallState::On { microphone: microphone.shortened() }
+            (CallState::On { key, microphone }, Wish::Talk) => {
+                CallState::On { key, microphone: microphone.shortened() }
             }
             (CallState::Over(reason), _) => CallState::Over(shortened(reason)),
             (state, _) => state,
@@ -275,6 +275,8 @@ impl Session {
         match wish {
             // The one before has to be over first.
             Wish::Talk if shared.wish == Wish::End => return,
+            // It can have run out just now. Nobody would answer.
+            Wish::Talk if request == CallRequest::Accept && shared.call != CallState::Offered => return,
             Wish::End if is_over && shared.wish == Wish::Nothing => return,
             Wish::End => shared.call = CallState::Off,
             Wish::Talk if is_over => shared.call = CallState::Asking,
@@ -287,7 +289,7 @@ impl Session {
 
     /// Talks until the result is dropped, while [`Self::call`] is on.
     pub(crate) fn talk(&self, volume: Volume, wake: Wake) -> Option<Call> {
-        Some(Call::start(self.sound()?, volume, self.messages.clone(), wake))
+        Some(Call::start(self.voice()?, volume, self.messages.clone(), wake))
     }
 
     /// Access to the computer's files, once the session has started.
@@ -296,7 +298,15 @@ impl Session {
         Some(Files::new(self.address.clone(), key, wake, downloads))
     }
 
-    /// Access to what the computer plays and to the voices of a call, once the session has started.
+    /// Where the voices of the call go, while it is on.
+    pub fn voice(&self) -> Option<Source> {
+        match self.call() {
+            CallState::On { key, .. } => Some(Source::new(self.address.clone(), key)),
+            _ => None,
+        }
+    }
+
+    /// Access to what the computer plays, once the session has started.
     pub fn sound(&self) -> Option<Source> {
         Some(Source::new(self.address.clone(), lock(&self.shared).files.clone()?))
     }
@@ -483,7 +493,8 @@ mod tests {
     async fn the_other_computer_cannot_start_a_call_by_itself() {
         // The microphone here goes on with `CallState::On`.
         let session = Session::open("127.0.0.1:1".into(), Secret::generate(), String::new(), Arc::new(|| {}));
-        let on = || CallState::On { microphone: Microphone::On };
+        let key = Secret::generate();
+        let on = || CallState::On { key: key.clone(), microphone: Microphone::On };
         let after = |state| {
             lock(&session.shared).hear_call(state);
             session.call()
@@ -498,7 +509,15 @@ mod tests {
         assert_eq!(after(on()), CallState::Off);
         assert_eq!(after(CallState::Off), CallState::Off);
         assert_eq!(after(on()), CallState::Off);
+        // An offer runs out just when the user accepts it. That must not keep them from the next one.
+        assert_eq!(after(CallState::Offered), CallState::Offered);
+        let late = CallState::Over("late".into());
+        assert_eq!(after(late.clone()), late);
+        session.accept_call();
+        assert_eq!(session.call(), late);
+        session.end_call();
         session.start_call();
+        assert_eq!(session.call(), CallState::Asking);
         assert_eq!(after(CallState::Over("no".into())), CallState::Over("no".into()));
         assert_eq!(after(on()), CallState::Over("no".into()));
     }

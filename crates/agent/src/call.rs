@@ -11,7 +11,7 @@ pub mod window;
 
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -20,7 +20,7 @@ use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
 use cleandesk_proto::{
     CallRequest, CallState, Microphone, SOUND_LIMIT, Secret, SoundMsg, shortened, write_msg,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::info;
 
@@ -36,16 +36,23 @@ const ANSWER_TIME: Duration = Duration::from_secs(30);
 /// How long the viewer can take for its connection.
 const CONNECT_TIME: Duration = Duration::from_secs(15);
 
+/// How long it can take until a click has reached a window. Windows does not say when.
+const SETTLE: Duration = Duration::from_millis(500);
+
 /// The call of one session. Dropping it ends the call.
-pub(crate) struct Call<'a> {
+pub(crate) struct Call {
     requests: mpsc::Sender<Request>,
     news: mpsc::UnboundedReceiver<News>,
-    lines: &'a Lines,
 }
 
-/// Where a connection for the voices goes.
+/// What others have to know about the call.
 #[derive(Default)]
-pub(crate) struct Lines(Mutex<Option<mpsc::Sender<Request>>>);
+pub(crate) struct Lines {
+    /// The key of the call that waits for its connection for the voices, and where that goes.
+    waiting: Mutex<Option<(Secret, oneshot::Sender<Halves>)>>,
+    /// Whether both sides want to talk.
+    pub is_on: watch::Sender<bool>,
+}
 
 enum Request {
     Viewer(CallRequest),
@@ -53,8 +60,8 @@ enum Request {
     Open,
     /// The question with this number can be asked now.
     Ask(u64),
-    /// For the voices.
-    Connected(Halves),
+    /// It cannot be, and why.
+    CannotAsk(u64, &'static str),
 }
 
 /// What the session has to do.
@@ -62,14 +69,15 @@ enum Request {
 pub(crate) enum News {
     Tell(CallState),
     /// Something has to be asked at the computer, and the viewer must not be able to answer. So it may do nothing from
-    /// now on until [`Self::Answered`]. Call [`Call::ask`] once that is so and everything has happened that it did.
+    /// now on until [`Self::Answered`]. Call [`Call::ask`] once that is so and everything has happened that it did, or
+    /// [`Call::cannot_ask`].
     Ask(u64),
     Answered,
 }
 
-impl<'a> Call<'a> {
+impl Call {
     /// `viewer` is the name of who is connected.
-    pub fn new(lines: &'a Lines, backend: Backend, viewer: String) -> Self {
+    pub fn new(lines: Arc<Lines>, backend: Backend, viewer: String) -> Self {
         let (requests, requests_rx) = mpsc::channel(32);
         let (news_tx, news) = mpsc::unbounded_channel();
         let room = Room {
@@ -80,13 +88,15 @@ impl<'a> Call<'a> {
             questions: 0,
             window: None,
             line: None,
+            awaited: None,
+            key: None,
+            lines,
             deadline: None,
             microphone: Microphone::default(),
             news: news_tx,
         };
         tokio::spawn(room.run(requests_rx));
-        *lock(&lines.0) = Some(requests.clone());
-        Self { requests, news, lines }
+        Self { requests, news }
     }
 
     pub fn request(&self, request: CallRequest) {
@@ -104,6 +114,10 @@ impl<'a> Call<'a> {
         let _ = self.requests.send(Request::Ask(question)).await;
     }
 
+    pub async fn cannot_ask(&self, question: u64, reason: &'static str) {
+        let _ = self.requests.send(Request::CannotAsk(question, reason)).await;
+    }
+
     pub async fn news(&mut self) -> News {
         match self.news.recv().await {
             Some(news) => news,
@@ -112,32 +126,28 @@ impl<'a> Call<'a> {
     }
 }
 
-impl Drop for Call<'_> {
-    fn drop(&mut self) {
-        // It has one of the two ends that keep the call going.
-        *lock(&self.lines.0) = None;
-    }
-}
-
-/// Takes a connection for the voices of the call. `key` is the one of the open session.
+/// Takes a connection for the voices of the call that has this key.
 pub(crate) async fn serve(
     agent: &Agent,
     key: &Secret,
     (reader, mut writer): Halves,
     place: Place<IpAddr>,
 ) -> Result<()> {
-    if agent.files.session(key).is_none() {
-        return write_msg(&mut writer, &SoundMsg::Failed("the session is over".into())).await;
+    let call = lock(&agent.lines.waiting).take_if(|(expected, _)| expected == key);
+    if let Some((_, call)) = call {
+        // Only now, because anyone can get that far with a wrong key.
+        drop(place);
+        // The call has it from here on, if it is not over.
+        match call.send((reader, writer)) {
+            Ok(()) => return Ok(()),
+            Err(halves) => writer = halves.1,
+        }
+        return write_msg(&mut writer, &SoundMsg::Failed(NO_CALL.into())).await;
     }
-    // Only now, because anyone can get that far with a wrong key.
-    drop(place);
-    let line = lock(&agent.lines.0).clone();
-    if let Some(line) = line {
-        // The call has it from here on.
-        let _ = line.try_send(Request::Connected((reader, writer)));
-    }
-    Ok(())
+    write_msg(&mut writer, &SoundMsg::Failed(NO_CALL.into())).await
 }
+
+const NO_CALL: &str = "there is no call that this belongs to";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -180,6 +190,11 @@ struct Room {
     questions: u64,
     window: Option<Window>,
     line: Option<Line>,
+    /// The connection that the viewer is about to make.
+    awaited: Option<oneshot::Receiver<Halves>>,
+    /// What it needs for that, while the call is on.
+    key: Option<Secret>,
+    lines: Arc<Lines>,
     /// When the next step has to have happened.
     deadline: Option<Instant>,
     /// What the window last said about the one here.
@@ -209,7 +224,13 @@ impl Room {
             };
             let heard = async {
                 match &mut self.line {
-                    Some(line) => line.heard.recv().await,
+                    Some(line) => line.hear().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let connection = async {
+                match &mut self.awaited {
+                    Some(awaited) => awaited.await,
                     None => std::future::pending().await,
                 }
             };
@@ -229,12 +250,17 @@ impl Room {
                         self.ask(number);
                         Ok(())
                     }
-                    Some(Request::Connected(halves)) => {
-                        self.connected(halves);
-                        Ok(())
-                    }
+                    Some(Request::CannotAsk(number, reason)) if self.is_open(number) => self.end(reason),
+                    Some(Request::CannotAsk(..)) => Ok(()),
                     None => Err(Over),
                 },
+                connection = connection => {
+                    self.awaited = None;
+                    if let Ok(halves) = connection {
+                        self.connected(halves);
+                    }
+                    Ok(())
+                }
                 answer = answer => self.answered(answer),
                 said = said => match said {
                     Some(said) => self.hear_window(said),
@@ -301,8 +327,16 @@ impl Room {
                 Why::Here => Question::call_to(&self.viewer),
                 Why::Again => Question::microphone_again(&self.viewer),
             };
-            question.answer = Some(Box::pin(async move { backend.confirm(text).await }));
+            question.answer = Some(Box::pin(async move {
+                tokio::time::sleep(SETTLE).await;
+                backend.confirm(text).await
+            }));
         }
+    }
+
+    /// Whether this is the question that waits for an answer now.
+    fn is_open(&self, number: u64) -> bool {
+        self.question.as_ref().is_some_and(|question| question.number == number)
     }
 
     fn answered(&mut self, answer: Result<bool>) -> Result<(), Over> {
@@ -343,18 +377,23 @@ impl Room {
     fn connect(&mut self) -> Result<(), Over> {
         self.stage = Stage::On;
         self.deadline = Some(Instant::now() + CONNECT_TIME);
+        // A connection that comes late for another call must not get into this one.
+        let key = Secret::generate();
+        let (connection, awaited) = oneshot::channel();
+        *lock(&self.lines.waiting) = Some((key.clone(), connection));
+        (self.awaited, self.key) = (Some(awaited), Some(key));
+        self.lines.is_on.send_replace(true);
         self.tell_window(ToWindow::Accepted);
-        self.tell(News::Tell(CallState::On { microphone: self.microphone.clone() }))
+        self.tell_on()
     }
 
-    fn connected(&mut self, (reader, mut writer): Halves) {
-        if self.stage != Stage::On || self.line.is_some() {
-            let refusal = SoundMsg::Failed("there is no call that this belongs to".into());
-            // Not here, because it could take the time that the call needs.
-            tokio::spawn(async move { write_msg(&mut writer, &refusal).await });
-            return;
-        }
-        self.line = Some(Line::new((reader, writer)));
+    fn tell_on(&mut self) -> Result<(), Over> {
+        let Some(key) = self.key.clone() else { return Ok(()) };
+        self.tell(News::Tell(CallState::On { key, microphone: self.microphone.clone() }))
+    }
+
+    fn connected(&mut self, halves: Halves) {
+        self.line = Some(Line::new(halves));
         self.deadline = None;
         // Only now, because before that nobody would hear anything.
         self.tell_window(ToWindow::Connected);
@@ -375,16 +414,13 @@ impl Room {
                 self.tell(News::Tell(CallState::Offered))
             }
             (FromWindow::Shown, _) => Ok(()),
-            (FromWindow::Microphone(microphone), stage) => {
+            (FromWindow::Microphone(microphone), _) => {
                 let microphone = microphone.shortened();
                 if microphone == self.microphone {
                     return Ok(());
                 }
-                self.microphone = microphone.clone();
-                if stage == Stage::On {
-                    self.tell(News::Tell(CallState::On { microphone }))?;
-                }
-                Ok(())
+                self.microphone = microphone;
+                self.tell_on()
             }
             (FromWindow::TurnOn, Stage::On) => self.prepare(Why::Again),
             (FromWindow::TurnOn, _) => Ok(()),
@@ -400,12 +436,18 @@ impl Room {
     /// The microphone is off after this.
     fn end_with(&mut self, state: CallState) -> Result<(), Over> {
         info!("no call any more: {state:?}");
-        (self.window, self.line, self.deadline, self.stage) = (None, None, None, Stage::Off);
+        self.clear();
         // The question goes away with it.
         if self.question.take().is_some() {
             self.tell(News::Answered)?;
         }
         self.tell(News::Tell(state))
+    }
+
+    fn clear(&mut self) {
+        (self.window, self.line, self.deadline, self.stage) = (None, None, None, Stage::Off);
+        (self.awaited, self.key) = (None, None);
+        self.lines.is_on.send_replace(false);
     }
 
     fn tell_window(&self, msg: ToWindow) {
@@ -416,6 +458,12 @@ impl Room {
 
     fn tell(&mut self, news: News) -> Result<(), Over> {
         self.news.send(news).map_err(|_| Over)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -448,6 +496,14 @@ impl Line {
             }
         });
         Self { queue, heard }
+    }
+
+    /// What the viewer says. `None` if the connection is lost, also if that only shows when we send something.
+    async fn hear(&mut self) -> Option<SoundMsg> {
+        tokio::select! {
+            msg = self.heard.recv() => msg,
+            () = self.queue.closed() => None,
+        }
     }
 
     /// Does not wait. There is room for everything, unless the viewer is gone.

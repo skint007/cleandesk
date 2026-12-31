@@ -68,7 +68,7 @@ pub(crate) struct Agent {
     /// The same for talking to the viewer.
     pub call: watch::Sender<u64>,
     /// Takes the viewer's connection for that.
-    pub lines: call::Lines,
+    pub lines: Arc<call::Lines>,
     pub files: files::Files,
     pub sound: sound::Turns,
     /// Held while someone is asked whether to quit.
@@ -182,7 +182,7 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         ended: watch::Sender::new(0),
         chat: watch::Sender::new(0),
         call: watch::Sender::new(0),
-        lines: call::Lines::default(),
+        lines: Arc::default(),
         backend,
         offers: Mutex::default(),
         active: Mutex::default(),

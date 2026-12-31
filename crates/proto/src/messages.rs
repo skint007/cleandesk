@@ -353,9 +353,9 @@ pub enum ViewerToAgent {
     },
     /// Instead of [`Self::Open`]: use this connection for the voices of a call. From then on both sides send only
     /// [`SoundMsg`]. The microphone at the computer is only on while there is such a connection, and the call ends with
-    /// it. The agent refuses it unless the call is [`CallState::On`].
+    /// it.
     Voice {
-        /// The same as for [`Self::Files`].
+        /// From [`CallState::On`]. Works once.
         key: Secret,
     },
 }
@@ -365,8 +365,7 @@ pub enum AgentToViewer {
     Ping,
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
-    /// `files` is the key for [`ViewerToAgent::Files`], [`ViewerToAgent::Sound`] and [`ViewerToAgent::Voice`], valid
-    /// until the session ends.
+    /// `files` is the key for [`ViewerToAgent::Files`] and [`ViewerToAgent::Sound`], valid until the session ends.
     Started {
         files: Secret,
     },
@@ -431,6 +430,8 @@ pub enum CallState {
     Offered,
     /// Both sides want to talk. The viewer now has to open a [`ViewerToAgent::Voice`].
     On {
+        /// Only for this call.
+        key: Secret,
         /// The one at the computer.
         microphone: Microphone,
     },

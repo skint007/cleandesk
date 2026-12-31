@@ -121,7 +121,7 @@ async fn session(
     }
     let (files, allowed) = agent.files.allow();
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
-    let mut call = Call::new(&agent.lines, agent.backend.clone(), caller.who().to_owned());
+    let mut call = Call::new(agent.lines.clone(), agent.backend.clone(), caller.who().to_owned());
     // Whoever is there is asked something that the viewer must not answer, and whether there is a call or one is about
     // to be.
     let (mut is_asking, mut is_calling) = (false, false);
@@ -201,10 +201,16 @@ async fn session(
                         let_go(&mut held, &desktop.input).await;
                         desktop.marks.send(Mark::Pointer { at: None, color: MarkColor::default() });
                         desktop.marks.send(Mark::Clear);
-                        if desktop.lock.is_wanted() {
-                            desktop.lock.refuse(CALL).await;
+                        let is_free = if desktop.lock.is_wanted() {
+                            desktop.lock.refuse(CALL).await
+                        } else {
+                            desktop.lock.end().await
+                        };
+                        if is_free {
+                            call.ask(question).await;
+                        } else {
+                            call.cannot_ask(question, "its keyboard and mouse stay locked").await;
                         }
-                        call.ask(question).await;
                     }
                     call::News::Answered => is_asking = false,
                 },

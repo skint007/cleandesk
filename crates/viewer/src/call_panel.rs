@@ -64,7 +64,7 @@ impl CallPanel {
             _ => {}
         }
         let is_on = matches!(state, CallState::On { .. })
-            && call.is_some_and(|call| call.microphone() == Microphone::On);
+            && call.is_some_and(|call| call.microphone() != Microphone::Muted);
         let area = egui::Area::new(egui::Id::unique("call"))
             .order(egui::Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -111,12 +111,12 @@ fn contents(
             format!("Someone at {name} wants to talk to you"),
             Some("If you accept, they can hear your microphone.".into()),
         ),
-        CallState::On { microphone } => {
+        CallState::On { microphone, .. } => {
             let title = match &own {
-                Microphone::Starting => "Turning on your microphone".into(),
-                Microphone::On => "Your microphone is on".into(),
+                // From the moment on which it can be.
+                Microphone::Starting | Microphone::On => "Your microphone is on".into(),
                 Microphone::Muted => "Your microphone is off".into(),
-                Microphone::Broken(why) => format!("They cannot hear you: {why}"),
+                Microphone::Broken(why) => format!("Your microphone is on, but they cannot hear you: {why}"),
             };
             let detail = match microphone {
                 Microphone::Starting => Some(format!("The microphone at {name} is about to go on.")),

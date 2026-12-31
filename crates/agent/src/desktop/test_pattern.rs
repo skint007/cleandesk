@@ -95,12 +95,18 @@ pub fn open(
 pub struct OwnKeyboard {
     esc: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
+    stuck: Arc<AtomicBool>,
 }
 
 impl OwnKeyboard {
     /// As someone at the computer would.
     pub fn press_esc(&self, is_down: bool) {
         self.esc.store(is_down, Ordering::Relaxed);
+    }
+
+    /// Nothing unlocks it until this is over.
+    pub fn get_stuck(&self, is_stuck: bool) {
+        self.stuck.store(is_stuck, Ordering::Relaxed);
     }
 
     pub fn is_locked(&self) -> bool {
@@ -120,6 +126,9 @@ impl Locker for OwnKeyboard {
         while !over.is_over() && !esc.is_done(Instant::now()) {
             esc.update(self.esc.load(Ordering::Relaxed), Instant::now());
             std::thread::sleep(Duration::from_millis(10));
+        }
+        while self.stuck.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
         }
         self.locked.store(false, Ordering::Relaxed);
         if esc.is_done(Instant::now()) {
