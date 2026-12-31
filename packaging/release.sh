@@ -81,3 +81,12 @@ tar -C "$release" -c . | ssh "$server" "sudo sh -c '
     mv \"$folder/$version.new\" \"$folder/$version\"
     mv \"$folder/latest.new\" \"$folder/latest\"'"
 echo "Published. Computers look for updates every ten minutes."
+
+# The Arch package is built from this branch once a day.
+if git push --quiet origin HEAD:refs/heads/release; then
+    echo "Arch computers get it from the paw repository after its next build, with pacman -Syu."
+else
+    echo "The branch 'release' was not moved, so Arch computers do not get this version. Try again with:" >&2
+    echo "  git push origin HEAD:refs/heads/release" >&2
+    exit 1
+fi
