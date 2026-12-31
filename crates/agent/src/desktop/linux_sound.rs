@@ -2,19 +2,21 @@
 //!
 //! Outputs have a monitor there, which gives back what goes into them. Usually a desktop's session manager connects a
 //! program that records, and it takes a microphone if there is no monitor or if the user once chose that. So we do not
-//! let it, and make the connections ourselves: only with ports that are marked as a monitor.
+//! let it, and make the connections ourselves: only with ports that are marked as a monitor. Nothing is passed on before
+//! PipeWire has confirmed that this is what we are connected with.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_audio::{RATE, Sample};
+use cleandesk_audio::{Patience, RATE, Sample};
 use pipewire as pw;
-use pw::link::Link;
+use pw::link::{Link, LinkListener};
 use pw::metadata::{Metadata, MetadataListener};
 use pw::properties::properties;
+use pw::proxy::{ProxyListener, ProxyT};
 use pw::registry::GlobalObject;
 use pw::spa;
 use pw::spa::utils::dict::DictRef;
@@ -27,10 +29,10 @@ use tracing::info;
 
 use super::sound::Samples;
 
-/// How long the computer can be without an output, for example while a headset connects.
-const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
-/// The same at the start, when PipeWire only has to tell us about it.
+/// How long to wait for an output at the start. PipeWire only has to tell us about it.
 const FIRST_OUTPUT: Duration = Duration::from_secs(2);
+/// How long a connection has until we make it again.
+const RETRY: Duration = Duration::from_millis(500);
 
 pub fn capture(samples: &Samples) -> Result<()> {
     pw::init();
@@ -38,14 +40,17 @@ pub fn capture(samples: &Samples) -> Result<()> {
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None).context("PipeWire does not run on this computer")?;
     let problem = Rc::new(RefCell::new(None));
+    let refusal = Rc::new(RefCell::new("no answer".to_owned()));
     let _core_listener = core
         .add_listener_local()
         .error({
-            let problem = problem.clone();
+            let (problem, refusal) = (problem.clone(), refusal.clone());
             move |id, _, _, message| {
-                // Others are about single objects, such as a link to an output that is gone by now.
                 if id == pw::core::PW_ID_CORE {
                     *problem.borrow_mut() = Some(format!("PipeWire has stopped: {message}"));
+                } else {
+                    // About a single object, such as a link to an output that is gone by now.
+                    *refusal.borrow_mut() = message.to_owned();
                 }
             }
         })
@@ -89,6 +94,8 @@ pub fn capture(samples: &Samples) -> Result<()> {
             "node.autoconnect" => "false",
         },
     )?;
+    let mut links = Links::default();
+    let confirmed = links.confirmed.clone();
     let _listener = stream
         .add_local_listener_with_user_data(samples.clone())
         .state_changed({
@@ -99,8 +106,11 @@ pub fn capture(samples: &Samples) -> Result<()> {
                 }
             }
         })
-        .process(|stream, samples| {
+        .process(move |stream, samples| {
             while let Some(mut buffer) = stream.dequeue_buffer() {
+                if !confirmed.get() {
+                    continue;
+                }
                 let Some(data) = buffer.datas_mut().first_mut() else { continue };
                 let (start, length) = (data.chunk().offset() as usize, data.chunk().size() as usize);
                 let bytes = data.data().and_then(|bytes| bytes.get(start..start.checked_add(length)?));
@@ -116,17 +126,19 @@ pub fn capture(samples: &Samples) -> Result<()> {
     let mut params = [Pod::from_bytes(&bytes).context("building the sound format")?];
     stream.connect(Direction::Input, None, pw::stream::StreamFlags::MAP_BUFFERS, &mut params)?;
 
-    let mut links = Links::default();
-    let (mut found, mut missing_since) = (false, Instant::now());
+    let mut patience = Patience::new(FIRST_OUTPUT);
     while samples.wanted() {
         mainloop.loop_().iterate(pw::loop_::Timeout::Finite(Duration::from_millis(50)));
         if let Some(problem) = problem.borrow_mut().take() {
             bail!(problem);
         }
-        if links.update(&core, &graph.borrow(), stream.node_id()) {
-            (found, missing_since) = (true, Instant::now());
-        } else if missing_since.elapsed() > if found { GIVE_UP_AFTER } else { FIRST_OUTPUT } {
-            bail!("the computer has no sound output that PipeWire knows");
+        if links.update(&core, &graph, stream.node_id())? {
+            patience.runs();
+        } else if patience.is_over() {
+            if links.wanted.is_empty() {
+                bail!("the computer has no sound output that PipeWire knows");
+            }
+            bail!("PipeWire does not connect us with the sound output: {}", refusal.borrow());
         }
     }
     Ok(())
@@ -195,6 +207,8 @@ enum PortKind {
     Monitor,
     /// Takes sound.
     In,
+    /// Such as that of a microphone.
+    Other,
 }
 
 impl Graph {
@@ -213,8 +227,7 @@ impl Graph {
                 let kind = match (props.get("port.direction"), props.get("port.monitor")) {
                     (Some("out"), Some("true")) => PortKind::Monitor,
                     (Some("in"), _) => PortKind::In,
-                    // Such as those of a microphone.
-                    _ => return,
+                    _ => PortKind::Other,
                 };
                 let Some(node) = props.get("node.id").and_then(|id| id.parse().ok()) else { return };
                 let channel = props.get("audio.channel").unwrap_or_default().to_owned();
@@ -232,7 +245,7 @@ impl Graph {
     /// Which ports to connect so that the node `ours` hears the output that the user has chosen.
     fn wanted(&self, ours: u32) -> Vec<Connection> {
         let output = self.outputs.iter().find(|(_, name)| Some(*name) == self.default.as_ref());
-        let Some((&output, _)) = output else { return Vec::new() };
+        let Some((&output, name)) = output else { return Vec::new() };
         let of = |node: u32, kind: PortKind| {
             self.ports.iter().filter(move |(_, port)| port.node == node && port.kind == kind)
         };
@@ -240,7 +253,7 @@ impl Graph {
         for (&from, monitor) in of(output, PortKind::Monitor) {
             for (&to, port) in of(ours, PortKind::In) {
                 if sides(&monitor.channel).contains(&&*port.channel) {
-                    wanted.push(Connection { from: (output, from), to: (ours, to) });
+                    wanted.push(Connection { output: name.clone(), from, to: (ours, to) });
                 }
             }
         }
@@ -259,44 +272,117 @@ fn sides(channel: &str) -> &'static [&'static str] {
     }
 }
 
-/// Two ports with the nodes that they belong to.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// Two ports.
+#[derive(PartialEq, Debug)]
 struct Connection {
-    from: (u32, u32),
+    /// The name of the output that `from` belongs to. PipeWire gives numbers to something else once they are free, which
+    /// can be a microphone. With the name, it refuses that, because the port then belongs to something else.
+    output: String,
+    from: u32,
+    /// Our own node and port, which stay the same.
     to: (u32, u32),
 }
 
-/// The connections that we have made. They go away when dropped.
+/// The connections that we want, and have if PipeWire plays along. They go away when dropped.
 #[derive(Default)]
 struct Links {
-    made: Vec<Connection>,
-    links: Vec<Link>,
+    wanted: Vec<Connection>,
+    made: Vec<Made>,
+    made_at: Option<Instant>,
+    /// All of them are there, and come from the monitor of the output. Without that, nothing may be passed on.
+    confirmed: Rc<Cell<bool>>,
+}
+
+struct Made {
+    state: Rc<Cell<State>>,
+    /// These are first, because they have to go first.
+    _listeners: (LinkListener, ProxyListener),
+    _link: Link,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Asked,
+    FromOutput,
+    FromOther,
+    Failed,
 }
 
 impl Links {
-    /// Returns whether there is an output to hear.
-    fn update(&mut self, core: &pw::core::Core, graph: &Graph, ours: u32) -> bool {
-        let wanted = graph.wanted(ours);
-        if wanted != self.made {
-            self.links.clear();
-            for Connection { from, to } in &wanted {
-                let link = core.create_object::<Link>(
-                    "link-factory",
-                    &properties! {
-                        "link.output.node" => from.0.to_string(),
-                        "link.output.port" => from.1.to_string(),
-                        "link.input.node" => to.0.to_string(),
-                        "link.input.port" => to.1.to_string(),
-                        // Does not wake up the device if nothing plays.
-                        "link.passive" => "true",
-                    },
-                );
-                // If it fails, that output is about to go away.
-                self.links.extend(link);
-            }
-            info!(output = graph.default, "listening to {} channels", wanted.len());
-            self.made = wanted;
+    /// Returns whether we are connected with the output.
+    fn update(&mut self, core: &pw::core::Core, graph: &Rc<RefCell<Graph>>, ours: u32) -> Result<bool> {
+        if self.made.iter().any(|made| made.state.get() == State::FromOther) {
+            // Cannot happen. If it does, what comes from there must not be passed on later either.
+            bail!("PipeWire has connected us with something that is not the sound output");
         }
-        !self.made.is_empty()
+        let wanted = graph.borrow().wanted(ours);
+        let connected = |links: &Self| {
+            !links.wanted.is_empty()
+                && links.made.len() == links.wanted.len()
+                && links.made.iter().all(|made| made.state.get() == State::FromOutput)
+        };
+        let late = self.made_at.is_none_or(|made_at| made_at.elapsed() > RETRY);
+        if wanted != self.wanted || (!wanted.is_empty() && !connected(self) && late) {
+            self.confirmed.set(false);
+            self.made.clear();
+            self.made.extend(wanted.iter().filter_map(|connection| connection.make(core, graph).ok()));
+            self.made_at = Some(Instant::now());
+            info!(output = graph.borrow().default, "listening to {} channels", wanted.len());
+            self.wanted = wanted;
+        }
+        self.confirmed.set(connected(self));
+        Ok(self.confirmed.get())
+    }
+}
+
+impl Connection {
+    fn make(&self, core: &pw::core::Core, graph: &Rc<RefCell<Graph>>) -> Result<Made, pw::Error> {
+        let link = core.create_object::<Link>(
+            "link-factory",
+            &properties! {
+                "link.output.node" => &*self.output,
+                "link.output.port" => self.from.to_string(),
+                "link.input.node" => self.to.0.to_string(),
+                "link.input.port" => self.to.1.to_string(),
+                // Does not wake up the device if nothing plays.
+                "link.passive" => "true",
+            },
+        )?;
+        let state = Rc::new(Cell::new(State::Asked));
+        let listener = link
+            .add_listener_local()
+            .info({
+                let (state, graph, output) = (state.clone(), graph.clone(), self.output.clone());
+                move |info| {
+                    if info.as_raw().state == pw::sys::pw_link_state_PW_LINK_STATE_ERROR {
+                        state.set(State::Failed);
+                    } else if state.get() == State::Asked {
+                        // The port keeps its number for as long as the link is there.
+                        let graph = graph.borrow();
+                        state.set(match graph.ports.get(&info.output_port_id()) {
+                            // The port alone does not say enough: those of virtual microphones are monitors too.
+                            Some(port)
+                                if port.kind == PortKind::Monitor
+                                    && graph.outputs.get(&port.node) == Some(&output) =>
+                            {
+                                State::FromOutput
+                            }
+                            Some(_) => State::FromOther,
+                            // Gone again.
+                            None => State::Failed,
+                        });
+                    }
+                }
+            })
+            .register();
+        let removed = link
+            .upcast_ref()
+            .add_listener_local()
+            .removed({
+                let state = state.clone();
+                move || state.set(State::Failed)
+            })
+            .register();
+        Ok(Made { state, _listeners: (listener, removed), _link: link })
     }
 }
