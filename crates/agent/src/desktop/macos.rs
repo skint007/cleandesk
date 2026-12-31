@@ -459,8 +459,8 @@ fn find(
     window: Option<CGWindowID>,
 ) -> Result<(Retained<SCDisplay>, Retained<NSArray<SCWindow>>)> {
     let mut attempts = 5;
+    let mut content = shareable_content()?;
     loop {
-        let content = shareable_content()?;
         let displays = unsafe { content.displays() };
         let found = displays.iter().find(|other| unsafe { other.displayID() } == display);
         let found = found.context("this display is not available")?;
@@ -471,6 +471,11 @@ fn find(
             // It can take a moment until macOS lists a new window.
             if attempts > 0 {
                 std::thread::sleep(Duration::from_millis(50));
+                // The display is there already, so the picture does not depend on this.
+                match shareable_content() {
+                    Ok(newer) => content = newer,
+                    Err(_) => attempts = 0,
+                }
                 continue;
             }
             warn!("the viewer sees the outline around the screen as well: macOS does not list it");

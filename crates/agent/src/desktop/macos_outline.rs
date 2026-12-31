@@ -1,6 +1,7 @@
 //! Shows the outline on a Mac. The capture leaves out its window.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -20,12 +21,14 @@ use super::outline::look;
 const SHOW_TIME: Duration = Duration::from_secs(2);
 
 thread_local! {
-    /// Only used on the main thread.
-    static WINDOW: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
+    /// With the number of the outline that it belongs to. Only used on the main thread.
+    static WINDOW: RefCell<Option<(u64, Retained<NSPanel>)>> = const { RefCell::new(None) };
 }
 
 /// The outline stays until this is dropped.
 pub(super) struct Outline {
+    /// The one of the session before can still be there for a moment, and must not take ours away.
+    id: u64,
     look: Look,
     /// Where it is, and the height of the main screen, on which positions depend.
     shown: Option<(CGRect, f64)>,
@@ -35,7 +38,8 @@ pub(super) struct Outline {
 
 impl Outline {
     pub fn new() -> Self {
-        Self { look: look(), shown: None, window: None }
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        Self { id: COUNT.fetch_add(1, Ordering::Relaxed), look: look(), shown: None, window: None }
     }
 
     /// Puts it around this display, if it is not there yet. Returns the number of its window.
@@ -45,11 +49,14 @@ impl Outline {
             return self.window;
         }
         let (number_tx, number) = channel();
-        let look = self.look;
+        let (id, look) = (self.id, self.look);
         DispatchQueue::main().exec_async(move || {
             let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
             let number = WINDOW.with_borrow_mut(|window| {
-                let window = window.get_or_insert_with(|| open(main, look));
+                if let Some((_, old)) = window.take_if(|(owner, _)| *owner != id) {
+                    old.close();
+                }
+                let (_, window) = window.get_or_insert_with(|| (id, open(main, look)));
                 window.setFrame_display(frame(area, main_height), true);
                 window.orderFrontRegardless();
                 window.windowNumber()
@@ -66,8 +73,10 @@ impl Outline {
 
 impl Drop for Outline {
     fn drop(&mut self) {
-        DispatchQueue::main().exec_async(|| {
-            if let Some(window) = WINDOW.take() {
+        let id = self.id;
+        DispatchQueue::main().exec_async(move || {
+            let window = WINDOW.with_borrow_mut(|window| window.take_if(|(owner, _)| *owner == id));
+            if let Some((_, window)) = window {
                 window.close();
             }
         });
