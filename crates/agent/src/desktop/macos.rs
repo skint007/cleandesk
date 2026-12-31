@@ -887,7 +887,7 @@ mod tests {
     fn cancelled_question_goes_away() {
         let started = Instant::now();
         let answer = show_question("This is a test.", || started.elapsed() > Duration::from_secs(1));
-        assert_eq!(answer, Some(false));
+        assert_eq!(answer, Some(Answer::No));
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
