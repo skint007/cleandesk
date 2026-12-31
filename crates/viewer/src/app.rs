@@ -11,14 +11,18 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cleandesk_audio::Volume;
 use cleandesk_proto::{
-    Access, Device, DeviceId, Person, PersonId, ServerInfo, ServerToViewer, ViewerToServer, You, net,
+    Access, CallState, Device, DeviceId, NO_SOUND_IN_CALL, Person, PersonId, ServerInfo, ServerToViewer,
+    ViewerToServer, You, net,
 };
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
 use crate::bar::{Action, Bar, Mode, Options, Status};
+use crate::call_panel::{Answer, CallPanel};
+use crate::chat_panel::ChatPanel;
 use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
 use crate::drawing::{Pen, Tool};
@@ -28,13 +32,21 @@ use crate::keyboard::{Grab, Target};
 use crate::pointer::{self, Pointer, normalize};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
+use crate::sound::Sound;
 use crate::updates::{self, News, Updates};
+use crate::voice::Call;
 use crate::widgets::{note, primary};
 use crate::{Settings, Wake, theme, window};
 use settings_page::{Code, Form, Joining, Page, State};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
+/// And how long the reason why there is no sound.
+const PROBLEM_TIME: Duration = Duration::from_secs(8);
+/// The same for the lock, which can end while the user looks somewhere else.
+const LOCK_HINT_TIME: Duration = Duration::from_secs(8);
+/// How long the other side has to say itself that a call is over.
+const HANG_UP_TIME: Duration = Duration::from_secs(1);
 /// How long a request to the server can take until it is on its way.
 const SEND_TIME: Duration = Duration::from_secs(2);
 /// How long the bar is there at first.
@@ -113,17 +125,33 @@ struct Remote {
     pen: Pen,
     /// When the user last tried to do something that needs control.
     refused: Option<Instant>,
+    /// Why the other computer's keyboard and mouse are not locked, and since when we know.
+    unlocked: Option<(String, Instant)>,
     pointer: Pointer,
     fullscreen: bool,
     bar: Bar,
     fps: Fps,
     /// What the computer was last told about sharing the clipboard.
     sharing: Option<bool>,
-    focused: bool,
+    /// Whether the user was doing something on this computer the last time, and not on the other one.
+    away: bool,
     wake: Wake,
     /// Once the user has asked for them. Stays when the panel is closed, so that transfers go on.
     files: Option<Files>,
     show_files: bool,
+    chat: ChatPanel,
+    /// Whether the user wants to hear what the computer plays. Every session starts without.
+    wants_sound: bool,
+    /// Only while they do and there is no call.
+    sound: Option<Sound>,
+    volume: Volume,
+    /// Why there is no sound any more, and since when.
+    sound_problem: Option<(String, Instant)>,
+    /// While both sides want to talk.
+    call: Option<Call>,
+    /// Since when it cannot go on.
+    call_failed: Option<Instant>,
+    call_panel: CallPanel,
 }
 
 /// What to say if the agent on this computer could not be started.
@@ -529,6 +557,10 @@ impl eframe::App for App {
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
         self.leave_ended(ctx);
+        if let Some(remote) = &mut self.remote {
+            remote.chat.announce(ctx, &remote.session);
+            remote.follow_call(ctx);
+        }
         self.note_place(ctx);
         // Nothing is drawn while nobody can see the window. On Wayland, that is the only sign of it.
         // With the focus, it is just coming back.
@@ -561,8 +593,12 @@ impl eframe::App for App {
                 remote.refused = Some(Instant::now());
             }
             let controlling = phase == Phase::Active && remote.mode == Mode::Controlling;
+            // Then keys are for the chat, also while controlling. The clipboard stays shared meanwhile, because
+            // starting to share it again would replace what was copied on the other computer.
+            let typing = remote.chat.has_keyboard();
             // Dialog keys must keep working until there is something to see.
             self.grab.set(match phase {
+                Phase::Active if typing => Target::App,
                 Phase::Active if controlling => Target::Remote(remote.session.input().clone()),
                 Phase::Active => Target::Nowhere,
                 _ => Target::App,
@@ -570,7 +606,9 @@ impl eframe::App for App {
             if phase == Phase::Active {
                 remote.sync_clipboard(&ctx, &mut self.clipboard, controlling && options.share_clipboard);
             }
-            self.capture_shortcuts(controlling && options.send_shortcuts && !options.shortcuts_released);
+            self.capture_shortcuts(
+                controlling && !typing && options.send_shortcuts && !options.shortcuts_released,
+            );
             if let Some(settings) = &mut self.settings
                 && (settings.share_clipboard, settings.send_shortcuts, settings.pin_bar)
                     != (options.share_clipboard, options.send_shortcuts, options.pinned)
@@ -622,15 +660,67 @@ impl Remote {
             mode: Mode::Viewing,
             pen: Pen::default(),
             refused: None,
+            unlocked: None,
             pointer: Pointer::default(),
             fullscreen: false,
             bar: Bar::new(),
             fps,
             sharing: None,
-            focused: false,
+            away: true,
             wake,
             files: None,
             show_files: false,
+            chat: ChatPanel::default(),
+            wants_sound: false,
+            sound: None,
+            volume: Volume::new(1.0),
+            sound_problem: None,
+            call: None,
+            call_failed: None,
+            call_panel: CallPanel::new(),
+        }
+    }
+
+    /// Starts and ends what a call needs. To be called also while the window is hidden.
+    fn follow_call(&mut self, ctx: &egui::Context) {
+        let state = self.session.call();
+        if self.call_panel.update(&state) && ctx.input(|input| input.viewport().focused) != Some(true) {
+            let attention = egui::UserAttentionType::Informational;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
+        }
+        if let CallState::On { .. } = state {
+            if self.call.is_none() {
+                self.call = self.session.talk(self.volume.clone(), self.wake.clone());
+            }
+            if let Some(problem) = self.call.as_ref().and_then(Call::problem) {
+                // Usually the other side has ended it, and is about to say so on the other connection.
+                let since = *self.call_failed.get_or_insert_with(Instant::now);
+                match HANG_UP_TIME.checked_sub(since.elapsed()) {
+                    Some(left) => ctx.request_repaint_after(left),
+                    None => self.session.fail_call(problem),
+                }
+            }
+        } else {
+            (self.call, self.call_failed) = (None, None);
+        }
+        self.follow_sound();
+    }
+
+    /// Starts and ends the computer's own sound. What it plays includes the user's own voice during a call, so there is
+    /// none from the first ring until the other computer has confirmed the end.
+    fn follow_sound(&mut self) {
+        if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
+            (self.sound, self.wants_sound) = (None, false);
+            self.sound_problem = Some((problem, Instant::now()));
+        }
+        if self.has_call() || self.session.is_hanging_up() {
+            if self.sound.take().is_some() {
+                self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
+            }
+        } else if self.wants_sound && self.sound.is_none() {
+            self.sound_problem = None;
+            let start = |source| Sound::start(source, self.volume.clone(), self.wake.clone());
+            self.sound = self.session.sound().map(start);
         }
     }
 
@@ -655,6 +745,7 @@ impl Remote {
             let panel = egui::Panel::right("files").default_size(360.0).min_size(300.0);
             self.show_files = !panel.show(ui, |ui| files_panel::show(ui, files, frame)).inner;
         }
+        self.chat.show(ui, &self.session, &self.name);
         let mut place = Rect::NOTHING;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
             place = ui.max_rect();
@@ -700,6 +791,9 @@ impl Remote {
                         }
                         self.explain_mode(ui, rect, &free);
                     }
+                    self.chat.paint_preview(ui, area, &self.name);
+                    self.explain_silence(ui, rect);
+                    self.explain_lock(ui, rect);
                 }
                 _ => {
                     ui.centered_and_justified(|ui| {
@@ -713,7 +807,24 @@ impl Remote {
                 }
             }
         });
+        if *phase == Phase::Active {
+            match self.call_panel.show(&ctx, place, &self.name, self.call.as_ref()) {
+                Some(Answer::Accept) => self.session.accept_call(),
+                Some(Answer::End) => self.session.end_call(),
+                Some(Answer::Mute(on)) => {
+                    if let Some(call) = &self.call {
+                        call.mute(on);
+                    }
+                }
+                None => {}
+            }
+        }
         self.show_bar(&ctx, place, phase, options)
+    }
+
+    /// Whether there is a call, or about to be one.
+    fn has_call(&self) -> bool {
+        !matches!(self.session.call(), CallState::Off | CallState::Over(_))
     }
 
     /// Returns whether the user wants to disconnect.
@@ -733,6 +844,12 @@ impl Remote {
             screens: &screens,
             show_files: self.show_files,
             copying: self.files.as_ref().and_then(Files::copying),
+            show_chat: self.chat.is_open(),
+            unread: self.chat.unread(&self.session),
+            sound: self.wants_sound,
+            call: self.has_call(),
+            volume: self.volume.get(),
+            lock: self.session.lock(),
         };
         match self.bar.show(ctx, place, &status, options, &mut self.pen) {
             None => {}
@@ -744,14 +861,32 @@ impl Remote {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
             Some(Action::ToggleFiles) => self.toggle_files(),
+            Some(Action::ToggleChat) => {
+                self.chat.toggle();
+                // Both would leave too little of the picture. Transfers go on.
+                self.show_files = false;
+            }
+            Some(Action::ToggleSound) => {
+                self.wants_sound = !self.wants_sound;
+                (self.sound, self.sound_problem) = (None, None);
+                self.follow_sound();
+            }
+            Some(Action::ToggleCall) if self.has_call() => self.session.end_call(),
+            Some(Action::ToggleCall) => self.session.start_call(),
+            Some(Action::SetVolume(volume)) => self.volume.set(volume),
             Some(Action::SetMode(mode)) => {
                 if self.mode == Mode::Pointing {
                     self.pen.put_away(&mut |mark| self.session.mark(mark));
+                }
+                if self.mode == Mode::Controlling {
+                    self.session.lock_input(false);
                 }
                 self.mode = mode;
                 self.refused = None;
             }
             Some(Action::Mark(mark)) => self.session.mark(mark),
+            Some(Action::LockInput(on)) if self.mode == Mode::Controlling => self.session.lock_input(on),
+            Some(Action::LockInput(_)) => self.refused = Some(Instant::now()),
             Some(Action::SelectScreen(screen)) => {
                 self.session.select_screen(screen);
                 self.pointer.await_screen(screen, Instant::now());
@@ -762,6 +897,7 @@ impl Remote {
 
     fn toggle_files(&mut self) {
         self.show_files = !self.show_files;
+        self.chat.close();
         if self.files.is_none() {
             let downloads = downloads(dirs::download_dir(), dirs::home_dir());
             self.files = self.session.files(self.wake.clone(), downloads);
@@ -772,7 +908,8 @@ impl Remote {
     }
 
     fn sync_clipboard(&mut self, ctx: &egui::Context, local: &mut LocalClipboard, share: bool) {
-        let focused = ctx.input(|i| i.focused);
+        // Text from the chat can be copied here too.
+        let away = !ctx.input(|i| i.focused) || self.chat.has_keyboard();
         let started = self.sharing.replace(share) != Some(share);
         if started {
             self.session.share_clipboard(share);
@@ -780,10 +917,10 @@ impl Remote {
         }
         // Looking only when the user comes back is enough. Nobody can copy something here while they
         // work on the other computer.
-        if share && (started || (focused && !self.focused)) {
+        if share && (started || (!away && self.away)) {
             local.check();
         }
-        self.focused = focused;
+        self.away = away;
         if share && let Some(text) = self.session.take_copied() {
             local.write(text);
         }
@@ -835,15 +972,57 @@ impl Remote {
         self.bar.introduce(left);
         let doing = if self.mode == Mode::Pointing { "pointing" } else { "viewing" };
         let text = format!("You are only {doing}. Click the arrow in the bar above to take control.");
-        let font = egui::FontId::proportional(16.0);
-        let text = ui.painter().layout(text, font, Color32::WHITE, rect.width() - 48.0);
-        let area = Rect::from_center_size(
-            rect.center_top() + vec2(0.0, if self.mode == Mode::Pointing { 130.0 } else { 84.0 }),
-            text.size(),
-        );
-        ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
-        ui.painter().galley(area.min, text, Color32::WHITE);
+        paint_hint(ui, rect, self.hint_place(), text);
     }
+
+    /// Tells the user why there is no sound.
+    fn explain_silence(&mut self, ui: &Ui, rect: Rect) {
+        // One thing at a time.
+        if self.refused.is_some_and(|at| at.elapsed() < HINT_TIME) {
+            return;
+        }
+        let Some((problem, at)) = &self.sound_problem else { return };
+        let Some(left) = PROBLEM_TIME.checked_sub(at.elapsed()) else { return };
+        ui.ctx().request_repaint_after(left);
+        self.bar.introduce(left);
+        // Those from the system have one already.
+        paint_hint(
+            ui,
+            rect,
+            self.hint_place(),
+            format!("There is no sound: {}.", problem.trim_end_matches('.')),
+        );
+    }
+
+    /// How far below the edge a hint goes, so that the bar does not cover it.
+    fn hint_place(&self) -> f32 {
+        if self.mode == Mode::Pointing { 130.0 } else { 84.0 }
+    }
+
+    /// Tells the user when the other computer's keyboard and mouse are not locked although they wanted that.
+    fn explain_lock(&mut self, ui: &Ui, rect: Rect) {
+        if let Some(reason) = self.session.take_lock_reason() {
+            self.unlocked = Some((sentence(&reason), Instant::now()));
+        } else if self.session.lock().is_some_and(|lock| lock.locked) {
+            // They have locked them again.
+            self.unlocked = None;
+        }
+        if let Some((reason, since)) = &self.unlocked
+            && let Some(left) = LOCK_HINT_TIME.checked_sub(since.elapsed())
+        {
+            ui.ctx().request_repaint_after(left);
+            paint_hint(ui, rect, 180.0, reason.clone());
+        }
+    }
+}
+
+/// Shows a text on top of the picture, this far below its edge.
+fn paint_hint(ui: &Ui, rect: Rect, below: f32, text: String) {
+    let font = egui::FontId::proportional(16.0);
+    let text = ui.painter().layout(text, font, Color32::WHITE, rect.width() - 48.0);
+    let area = Rect::from_center_size(rect.center_top() + vec2(0.0, below), text.size());
+    ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
+    ui.painter().galley(area.min, text, Color32::WHITE);
 }
 
 /// Where files from the other computer go. Never the home folder itself: that computer chooses the names, and
@@ -886,7 +1065,7 @@ fn paint_pointer(ui: &Ui, rect: Rect, (x, y): (u16, u16)) {
 }
 
 /// Reasons start with a small letter, because they usually come after something else.
-fn sentence(reason: &str) -> String {
+pub(crate) fn sentence(reason: &str) -> String {
     let mut chars = reason.chars();
     chars.next().map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), chars.as_str()))
 }

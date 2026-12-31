@@ -1,0 +1,12 @@
+[package]
+name = "cleandesk-chat"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cleandesk-proto.workspace = true
+egui = { version = "0.38.1", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+egui = { version = "0.38.1", features = ["default_fonts"] }

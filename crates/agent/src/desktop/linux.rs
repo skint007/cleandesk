@@ -20,12 +20,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use super::linux_awake::Awake;
+use super::linux_lock::LinuxLocker;
 use super::linux_outline::EdgeLayers;
 use super::linux_overlay::{Layers, Overlay};
 use super::marks;
 use super::outline::Outline;
 use super::tray::Tray;
-use super::{Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend};
+use super::{
+    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend,
+};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,7 +85,8 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });
-    Ok(Desktop { frames, input, clipboard, screens, marks })
+    let lock = InputLock::new(LinuxLocker { who: caller.who().to_owned() });
+    Ok(Desktop { frames, input, clipboard, screens, marks, lock })
 }
 
 /// Asks the desktop, with the token from the last time if there is one.
@@ -794,10 +798,7 @@ pub fn show_tray(tray: Tray) {
 }
 
 pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let mut body = escape(&caller.question());
-    if let Some(origin) = caller.origin() {
-        body = format!("{body}\n{}", escape(&origin));
-    }
+    let body = with_origin(&caller.question(), caller.origin());
     let answer = question(&body, &["allow", "Allow", "always", "Always allow", "deny", "Decline"]).await?;
     Ok(match answer.as_deref() {
         Some("allow") => Answer::Once,
@@ -806,13 +807,27 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
     })
 }
 
-pub async fn confirm_quit(text: &str) -> Result<bool> {
-    let answer = question(&escape(text), &["quit", "Quit", "cancel", "Cancel"]).await?;
-    Ok(answer.as_deref() == Some("quit"))
+pub(super) async fn confirm(asked: Question) -> Result<bool> {
+    let body = with_origin(&asked.text, asked.origin);
+    let answer = question(&body, &["yes", asked.yes, "no", asked.no]).await?;
+    Ok(answer.as_deref() == Some("yes"))
+}
+
+fn with_origin(text: &str, origin: Option<String>) -> String {
+    match origin {
+        Some(origin) => format!("{}\n{}", escape(text), escape(&origin)),
+        None => escape(text),
+    }
 }
 
 /// Returns the name of the action that was chosen, if any. `actions` has a name and a label for each.
 async fn question(body: &str, actions: &[&str]) -> Result<Option<String>> {
+    // All of it, because the desktop can also be what does not answer.
+    let answer = tokio::time::timeout(ASK_TIMEOUT, ask_desktop(body, actions)).await;
+    answer.unwrap_or(Ok(None))
+}
+
+async fn ask_desktop(body: &str, actions: &[&str]) -> Result<Option<String>> {
     let connection = zbus::Connection::session().await?;
     let proxy = NotificationsProxy::new(&connection).await?;
     let mut chosen = proxy.receive_action_invoked().await?;
@@ -821,26 +836,23 @@ async fn question(body: &str, actions: &[&str]) -> Result<Option<String>> {
     // Takes the question away when we are done, or when the viewer gives up and drops us.
     let _notice = Notice { connection: connection.clone(), id };
 
-    let answer = async {
-        loop {
-            tokio::select! {
-                biased;
-                // First, because a click also closes the question.
-                Some(signal) = chosen.next() => {
-                    if let Ok(args) = signal.args() && args.id == id {
-                        return Some(args.action.to_string());
-                    }
+    loop {
+        tokio::select! {
+            biased;
+            // First, because a click also closes the question.
+            Some(signal) = chosen.next() => {
+                if let Ok(args) = signal.args() && args.id == id {
+                    return Ok(Some(args.action.to_string()));
                 }
-                Some(signal) = closures.next() => {
-                    if let Ok(args) = signal.args() && args.id == id {
-                        return None;
-                    }
-                }
-                else => return None,
             }
+            Some(signal) = closures.next() => {
+                if let Ok(args) = signal.args() && args.id == id {
+                    return Ok(None);
+                }
+            }
+            else => return Ok(None),
         }
-    };
-    Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or_default())
+    }
 }
 
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {

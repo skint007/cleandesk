@@ -7,11 +7,16 @@ edition.workspace = true
 ab_glyph = "0.2.33"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+cleandesk-audio.workspace = true
+cleandesk-chat.workspace = true
 cleandesk-clipboard.workspace = true
 cleandesk-files.workspace = true
 cleandesk-proto.workspace = true
 cleandesk-service.workspace = true
 cleandesk-update.workspace = true
+# Its default features without links. Without `glow`, which would change what the viewer has to implement when both
+# are built together.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "wgpu", "x11"] }
 epaint_default_fonts = "0.38.1"
 gethostname = "1.1.0"
 openh264 = "0.9.10"
@@ -21,6 +26,7 @@ tiny-skia = "0.11.4"
 tokio = { version = "1.55.1", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
+winit = "0.30.13"
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -36,17 +42,20 @@ pipewire = "0.10.1"
 rustix = { version = "1.1.7", features = ["event", "fs", "process"] }
 wayland-client = "0.31.15"
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+x11rb = "0.13.2"
 zbus = "6.9.0"
 
 [target."cfg(windows)".dependencies]
+cpal = "0.18.2"
 windows-service = "0.8.1"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
+objc2-core-audio-types = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-core-media = "0.3.2"

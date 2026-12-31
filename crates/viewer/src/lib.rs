@@ -2,6 +2,8 @@
 
 pub mod app;
 mod bar;
+mod call_panel;
+mod chat_panel;
 mod clipboard;
 pub mod directory;
 mod drawing;
@@ -13,8 +15,10 @@ mod pointer;
 pub mod session;
 mod settings;
 mod shortcuts;
+pub mod sound;
 mod theme;
 pub mod updates;
+pub mod voice;
 mod widgets;
 pub mod window;
 

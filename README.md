@@ -19,17 +19,17 @@ encryption, so the server and agent listen only on the Tailscale address unless 
 | Windows 11 | yes, including the login screen | not tested |
 | macOS 27 | yes, while someone is signed in | not tested |
 
-Not there yet: seeing several monitors at once, copying anything but text, sound, the Linux login
-screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
+Not there yet: seeing several monitors at once, copying anything but text, the Linux login screen, and
+sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
 
 ## Set up
 
 After an update, the server, viewers and agents may refuse each other until all of them have it. Computers can
 [update themselves](#updates).
 
-Build with `cargo build --release`. The programs end up in `target/release`. Linux needs the PipeWire
-and Clang development packages. On x86 computers, `nasm` has to be installed too, or video encoding would take
-twice as long. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
+Build with `cargo build --release`. The programs end up in `target/release`. This needs CMake, and on Linux the
+PipeWire, ALSA and Clang development packages. On x86 computers, `nasm` has to be installed too, or video encoding
+would take twice as long. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
 programs end up in `target/win/x86_64-pc-windows-gnu/release`.
 
 On the server:
@@ -70,7 +70,8 @@ If CleanDesk was installed by hand before, remove `~/.local/bin/cleandesk-*`,
 `cleandesk-agent setup` without options. The computer keeps its place in the directory.
 
 On any other Linux computer to control, copy the program and `packaging/cleandesk` to `~/.local/bin`, and the files
-in `packaging` to where their comments say. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,
+in `packaging` to where their comments say. The program needs PipeWire and the ALSA library (`libasound.so.2`), which
+desktops usually have. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,
 or do it step by step:
 
     cleandesk-agent enroll --server SERVER --code CODE   # add --unattended to skip approval
@@ -92,7 +93,7 @@ connections only from Tailscale addresses. Its key and logs are in `C:\ProgramDa
 `cleandesk-viewer.exe` is in the same folder, it is installed too, and the icon's menu can open it. CleanDesk is then
 in the Start menu.
 
-On each Mac to control, from a copy of this repository and with Rust and the Xcode command line tools
+On each Mac to control, from a copy of this repository and with Rust, CMake and the Xcode command line tools
 installed:
 
     cargo run --release -p cleandesk-agent -- enroll --server SERVER --code CODE
@@ -245,6 +246,24 @@ While someone is connected, the computer and its screen do not go to sleep by th
 copy files. Afterwards, the computer's own settings apply again. Someone there can still put it to sleep. On Linux,
 the desktop has to have the Inhibit portal, as KDE does.
 
+## Chat
+
+The speech bubble in the session's bar opens a panel for writing to whoever is at the other computer, also while only
+viewing. While you are typing there, keys go to the chat and not to the other computer. Click on the picture to go back.
+If the panel is closed, a new message shows up over the picture for a moment, and a blue dot stays until you have read it.
+
+At the computer, a small window comes up with the first message, on top but without taking the keyboard away from what
+someone is doing. They can answer there, or write first with "Write to" in the menu of the CleanDesk icon. If they close
+the window, the next message brings it back. On Linux, staying out of the way needs XWayland, which KDE has. Without it,
+some desktops give the keyboard to every new window.
+
+It is only for text of up to 2000 characters. Links can be copied, but a click does not open them. Nothing is saved, and
+the chat is gone when the session ends. Whoever controls the computer can also type in the window there, so an answer
+is no proof of who wrote it.
+
+If a message could not be shown, the panel says so, for example because a Windows computer is at its login screen. On a
+computer that is locked, it is there once someone has unlocked it.
+
 ## Files
 
 The folder in the session's bar opens a panel with the other computer's files, starting in the folder of the
@@ -257,6 +276,77 @@ close the panel, but stop when you disconnect. Files that were not complete by t
 The viewer can reach whatever the user who is signed in can reach. On Windows, nobody being signed in means
 no files. A Mac may ask at first whether CleanDesk Agent may use the Desktop, Documents and Downloads
 folders.
+
+## Sound
+
+The speaker in the session's bar lets you hear what the other computer plays, in every mode. The arrow next to it has the
+volume, which changes nothing on the other computer. It keeps playing the sound itself. The sound is off at the start of
+every session, and nothing is captured until you turn it on.
+
+This never includes a microphone. But it is everything that plays there, also the voices of others in a call. While you
+[talk to the other person](#talk-to-each-other) in CleanDesk, the sound is off, because you would hear yourself. It comes
+back after that.
+
+If someone there changes the output, for example by plugging in headphones, the sound goes on. On a slow connection there
+are short gaps, so that it does not fall behind the picture. If there is no sound, the viewer says why. On Linux, the
+other computer has to play its sound through PipeWire, as most desktops do.
+
+## Talk to each other
+
+The phone in the session's bar starts a call with whoever is at the other computer. They can also call you, with "Call"
+in the menu of the CleanDesk icon. It is voice only, always with the microphone and the speakers that each system uses by
+default. Nothing is recorded. Headphones are not needed: CleanDesk takes out what the microphone hears from the speakers.
+
+The microphone at the computer only goes on after someone there has said yes to that call. It asks each time, also if
+the computer lets people in without asking, or if you are always allowed. No answer within 30 seconds means no.
+
+- While the question is open, your mouse and keyboard do nothing there, so you cannot answer it yourself. If
+  their keyboard and mouse were [locked](#lock-the-other-keyboard-and-mouse), that ends, and they stay unlocked during the
+  call.
+- "Call" in the menu there asks the same question first, because you could have clicked on it. Then you are asked too.
+- During the call, a small window in the corner of their screen shows that the microphone is on. There they can turn it
+  off or hang up. To turn it on again, they have to answer the question again.
+- If that window cannot be seen, for example because the screen is locked, someone has switched to another user or
+  Windows asks for an administrator, the microphone is off until it can. After a minute like that, the call ends.
+- The call ends with the session. If the connection is lost, that can take half a minute to notice.
+
+You see for the whole call whether your own microphone is on, and can turn it off or hang up as well. If one side has no
+microphone, or the system does not let CleanDesk use it, both are told, and the other direction still works.
+
+Whoever controls a computer can also start other programs there, including one that records. CleanDesk cannot prevent
+that.
+
+- **Windows**: the microphone has to be allowed for desktop apps in Settings, under Privacy & security.
+- **Mac**: macOS asks once whether CleanDesk Agent may use the microphone. If CleanDesk is older
+  than this feature there, run `packaging/macos/install.sh` once more. The first update to a version with calls does not
+  add the microphone, and a call then says so.
+- **Linux**: the desktop needs XWayland, as KDE and GNOME have. Without it, no program can keep a window visible.
+
+## Lock the other keyboard and mouse
+
+While you control a computer, the padlock in the session's bar makes its own keyboard and mouse do nothing, so
+that nobody there gets in your way. Yours keep working. It is off at the start of every session. Leaving
+control or the session turns it off again, and so does a lost connection, though that can take half a minute to
+notice.
+
+Every screen there says who has locked them and how to unlock them. Whoever sits there holds Esc for 3
+seconds. Only Esc on their own keyboard counts, so you can still use it in programs there. After that, you
+cannot lock them again for 15 seconds, which leaves time to end the session from the CleanDesk icon.
+
+During the lock, they can read what you write in the chat, but not answer.
+
+If something keeps the lock or that note from working, they are unlocked, and the viewer says why. If it is
+not possible at all, the padlock is crossed out, and hovering over it says the reason.
+
+- **Windows**: Ctrl+Alt+Del unlocks them too, and so does the question for an administrator. It does not work
+  on the login screen or during some fullscreen games. A touchscreen may keep working, and some games may still
+  notice the mouse.
+- **Mac**: it ends when a password field or the lock screen opens, because macOS hides the keyboard from us
+  then. The pointer may still move, but clicks do nothing.
+- **Linux**: the user there has to be in the group `input`, and the desktop needs the layer shell protocol, as
+  KDE has. It ends when the screen is locked. To add the user, run `sudo usermod -aG input USER` there and
+  restart the computer. Every program of that user can then read everything that is typed on that computer, so
+  decide whether that is worth it. The power button keeps working.
 
 ## Shortcuts
 

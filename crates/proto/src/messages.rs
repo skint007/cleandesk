@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Secret;
+use crate::{ChatProblem, ChatText, Secret};
 
 pub type DeviceId = String;
 /// Stays the same for as long as someone has access, and is never used again. Names can be.
@@ -327,12 +327,36 @@ pub enum ViewerToAgent {
     SelectScreen(u32),
     /// Show something on top of the chosen screen.
     Mark(Mark),
+    /// Whether the computer's own keyboard and mouse should do nothing. Off until the viewer asks for it, which it only
+    /// does while controlling. Answered with [`AgentToViewer::Lock`], which says what really happened.
+    LockInput(bool),
+    /// Answered with [`AgentToViewer::ChatAnswer`], which has the same number.
+    Chat {
+        id: u32,
+        text: ChatText,
+    },
+    /// About talking to whoever is at the computer. See [`CallState`] for what comes of it.
+    Call(CallRequest),
     /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
     /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
     Files {
         /// From [`AgentToViewer::Started`].
         key: Secret,
         request: FileRequest,
+    },
+    /// Instead of [`Self::Open`]: use this connection for what the computer plays. From then on both sides send only
+    /// [`SoundMsg`]. The agent captures sound only while there is such a connection, and there is one at a time: a
+    /// new one takes the place of the one before.
+    Sound {
+        /// The same as for [`Self::Files`].
+        key: Secret,
+    },
+    /// Instead of [`Self::Open`]: use this connection for the voices of a call. From then on both sides send only
+    /// [`SoundMsg`]. The microphone at the computer is only on while there is such a connection, and the call ends with
+    /// it.
+    Voice {
+        /// From [`CallState::On`]. Works once.
+        key: Secret,
     },
 }
 
@@ -341,7 +365,7 @@ pub enum AgentToViewer {
     Ping,
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
-    /// `files` is the key for [`ViewerToAgent::Files`], valid until the session ends.
+    /// `files` is the key for [`ViewerToAgent::Files`] and [`ViewerToAgent::Sound`], valid until the session ends.
     Started {
         files: Secret,
     },
@@ -363,8 +387,94 @@ pub enum AgentToViewer {
     Pointer(Option<(u16, u16)>),
     /// What the pointer looks like, after every change. It starts as [`Cursor::Arrow`].
     Cursor(Cursor),
+    /// Sent once it is known what can be locked, and after every change.
+    Lock(InputLock),
+    /// The person at the computer has written this. Whoever controls the computer can do that too, so nothing may
+    /// depend on it.
+    Chat(ChatText),
+    /// Whether a [`ViewerToAgent::Chat`] is visible at the computer now.
+    ChatAnswer {
+        id: u32,
+        problem: Option<ChatProblem>,
+    },
+    /// Sent after every change.
+    Call(CallState),
     /// The session is over; the connection closes after this.
     Ended(String),
+}
+
+/// What the viewer wants with a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallRequest {
+    /// Start one. Someone at the computer is asked, always.
+    Start,
+    /// The user of the viewer has accepted a [`CallState::Offered`].
+    Accept,
+    /// Cancel, decline or hang up.
+    End,
+    /// How things are with the viewer's own microphone.
+    Microphone(Microphone),
+}
+
+/// How things are with the call between the viewer and whoever is at the computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallState {
+    /// There is none.
+    #[default]
+    Off,
+    /// The same, and why it is over or did not start.
+    Over(String),
+    /// Someone at the computer is asked whether to turn on the microphone there.
+    Asking,
+    /// Someone at the computer wants to talk, and has agreed to turn on the microphone there.
+    Offered,
+    /// Both sides want to talk. The viewer now has to open a [`ViewerToAgent::Voice`].
+    On {
+        /// Only for this call.
+        key: Secret,
+        /// The one at the computer.
+        microphone: Microphone,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Microphone {
+    /// It is about to be turned on.
+    #[default]
+    Starting,
+    On,
+    /// Whoever it belongs to has turned it off.
+    Muted,
+    /// Nobody can hear them, and why.
+    Broken(String),
+}
+
+impl Microphone {
+    /// For one of the other side, which can say anything.
+    pub fn shortened(self) -> Self {
+        match self {
+            Self::Broken(why) => Self::Broken(shortened(why)),
+            other => other,
+        }
+    }
+}
+
+/// Whether the keyboard and mouse of the computer itself do nothing, so that only the viewer's count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputLock {
+    pub can: Lockable,
+    /// What is the case, not what the viewer has asked for.
+    pub locked: bool,
+    /// Why they are not locked, if that is not what the viewer wanted.
+    pub reason: Option<String>,
+}
+
+/// What can be locked on a computer. The texts say why not everything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lockable {
+    KeyboardAndMouse,
+    OnlyMouse(String),
+    Nothing(String),
 }
 
 /// Shapes of the pointer that every system has. Any other one counts as the arrow.
@@ -459,6 +569,24 @@ impl MarkColor {
             Self::Blue => [77, 163, 255],
         }
     }
+}
+
+/// In [`SoundMsg::Failed`], for what the computer plays.
+pub const NO_SOUND_IN_CALL: &str = "it is off during a call, because you would hear yourself";
+
+/// What a computer plays, or the voices of a call. Has a connection of its own, so that large pictures do not hold it
+/// up. In a call, both sides send all of these.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum SoundMsg {
+    Ping,
+    /// 20 milliseconds, compressed with Opus.
+    Packet(Vec<u8>),
+    /// A packet has arrived. The sender leaves out sound while these take too long, which limits the delay.
+    Ack,
+    /// There is nothing to hear until the next packet.
+    Quiet,
+    /// Why there is no sound. The connection closes after this.
+    Failed(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

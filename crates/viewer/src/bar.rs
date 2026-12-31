@@ -9,7 +9,7 @@ use eframe::egui::{
     vec2,
 };
 
-use cleandesk_proto::{Mark, MarkColor, Shape};
+use cleandesk_proto::{InputLock, Lockable, Mark, MarkColor, Shape};
 
 use crate::drawing::{Pen, Tool};
 use crate::icons::{self, Icon};
@@ -40,6 +40,7 @@ const VIEWING: Color32 = Color32::from_rgb(29, 98, 184);
 const POINTING: Color32 = Color32::from_rgb(122, 79, 192);
 const CONTROLLING: Color32 = Color32::from_rgb(184, 95, 23);
 const PAUSED: Color32 = Color32::from_rgb(242, 184, 75);
+const UNREAD: Color32 = Color32::from_rgb(90, 165, 255);
 const LEAVING: Color32 = Color32::from_rgb(168, 50, 45);
 
 /// What the user's mouse and keyboard do to the other computer.
@@ -177,14 +178,31 @@ pub(crate) struct Status<'a> {
     pub show_files: bool,
     /// How many files are being copied, and what part of them is done.
     pub copying: Option<(usize, f32)>,
+    pub show_chat: bool,
+    /// There are messages that the user has not seen.
+    pub unread: bool,
+    pub sound: bool,
+    /// There is a call, or about to be one.
+    pub call: bool,
+    /// From 0 to 1.
+    pub volume: f32,
+    /// Of the other computer's own keyboard and mouse, once it is known.
+    pub lock: Option<InputLock>,
 }
 
 pub(crate) enum Action {
     Leave,
     ToggleFullScreen,
     ToggleFiles,
+    ToggleChat,
+    ToggleSound,
+    /// Start a call, or end it.
+    ToggleCall,
+    SetVolume(f32),
     SetMode(Mode),
     SelectScreen(usize),
+    /// Lock the other computer's own keyboard and mouse, or unlock them.
+    LockInput(bool),
     /// Undo or clear.
     Mark(Mark),
 }
@@ -267,7 +285,7 @@ impl Bar {
         }
         let shown = ctx.animate_bool_with_time(egui::Id::unique("bar"), self.visibility.open, 0.15);
         if status.active && shown < 1.0 {
-            paint_line(ctx, picture, status.mode.color());
+            paint_line(ctx, picture, status.mode.color(), status.unread);
         }
         if shown == 0.0 {
             return None;
@@ -484,14 +502,18 @@ fn color_button(ui: &mut Ui, color: MarkColor, chosen: bool) -> Response {
     response.on_hover_text(&name)
 }
 
-/// Says what the mode is while the bar is hidden.
-fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32) {
+/// Says what the mode is while the bar is hidden, and whether there is something to read.
+fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32, unread: bool) {
     let width = (picture.width() * 0.19).clamp(100.0, 220.0);
     let line = Rect::from_min_size(picture.center_top() - vec2(width / 2.0, 0.0), vec2(width, 4.0));
     let corners = CornerRadius { sw: 4, se: 4, ..CornerRadius::ZERO };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("mode line")));
     painter.rect_filled(line.expand(1.0), corners, Color32::from_black_alpha(90));
     painter.rect_filled(line, corners, color);
+    if unread {
+        let below = line.center_bottom() + vec2(0.0, 7.0);
+        painter.circle(below, 5.0, UNREAD, Stroke::new(1.5, Color32::from_black_alpha(160)));
+    }
 }
 
 fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit, room: f32) -> Option<Action> {
@@ -538,7 +560,24 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         if Clicks::on("files", &files_button(ui, status)) {
             action = Some(Action::ToggleFiles);
         }
+        if Clicks::on("chat", &chat_button(ui, status)) {
+            action = Some(Action::ToggleChat);
+        }
+        let (look, tip) = if status.call {
+            (Look::On, "Call: hang up")
+        } else {
+            (Look::Plain, "Call: talk to the other person, if they want to")
+        };
+        if Clicks::on("call", &button(ui, icons::PHONE, look, tip)) {
+            action = Some(Action::ToggleCall);
+        }
+        action = sound_buttons(ui, status).or(action);
         toggles(ui, status.mode == Mode::Controlling, options);
+        if let Some(lock) = &status.lock
+            && Clicks::on("lock", &lock_button(ui, lock, status.mode == Mode::Controlling))
+        {
+            action = Some(Action::LockInput(!lock.locked));
+        }
         separator(ui);
     }
     let tip = if options.pinned { "The bar stays open" } else { "Keep the bar open" };
@@ -597,6 +636,27 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
     }
 }
 
+/// Says how things are there, also if locking is not possible. A click then still asks for it, because that can change.
+fn lock_button(ui: &mut Ui, lock: &InputLock, controlling: bool) -> Response {
+    let (what, but) = match &lock.can {
+        Lockable::KeyboardAndMouse => ("keyboard and mouse", String::new()),
+        Lockable::OnlyMouse(why) => ("mouse", format!(". Its keyboard keeps working: {why}")),
+        Lockable::Nothing(why) => {
+            let tip = format!("Lock: not possible for the other computer's own keyboard and mouse: {why}");
+            return button(ui, icons::LOCK, Look::Off, &tip);
+        }
+    };
+    let (look, tip) = match (lock.locked, controlling) {
+        (true, _) => (Look::On, format!("Lock: only you can use the other computer's {what}{but}")),
+        (false, true) => (Look::Plain, format!("Lock: turn off the other computer's own {what}{but}")),
+        (false, false) => (
+            Look::Dimmed,
+            format!("Lock: turn off the other computer's own {what} once you take control{but}"),
+        ),
+    };
+    button(ui, icons::LOCK, look, &tip)
+}
+
 fn files_button(ui: &mut Ui, status: &Status) -> Response {
     let tip = match status.copying {
         Some((count, part)) => format!("Files: copying {count}, {:.0}%", part * 100.0),
@@ -614,6 +674,47 @@ fn files_button(ui: &mut Ui, status: &Status) -> Response {
         ui.painter().rect_filled(done, 1.5, Color32::from_rgb(90, 165, 255));
     }
     files
+}
+
+fn chat_button(ui: &mut Ui, status: &Status) -> Response {
+    let tip = if status.unread { "Chat: there is a new message" } else { "Chat: write to the other person" };
+    let look = if status.show_chat { Look::On } else { Look::Plain };
+    let chat = button(ui, icons::CHAT, look, tip);
+    if status.unread {
+        let dot = chat.rect.right_top() + vec2(-8.0, 8.0);
+        ui.painter().circle(dot, 5.0, UNREAD, Stroke::new(2.0, BACKGROUND));
+    }
+    chat
+}
+
+/// Turns the sound on and off, and has a list with the volume next to that.
+fn sound_buttons(ui: &mut Ui, status: &Status) -> Option<Action> {
+    let (look, tip) = match (status.sound, status.call) {
+        (true, false) => (Look::On, "Sound: you hear what the other computer plays"),
+        (true, true) => (Look::Dimmed, "Sound: comes back after the call, because you would hear yourself"),
+        (false, _) => (Look::Off, "Sound: off"),
+    };
+    let toggled = Clicks::on("sound", &button(ui, icons::SPEAKER, look, tip));
+    let arrow = narrow_button(ui, icons::EXPANDED, "Volume");
+    let open = Clicks::on("volume", &arrow).then_some(egui::SetOpenCommand::Toggle);
+    let mut volume = status.volume * 100.0;
+    Popup::menu(&arrow)
+        .open_memory(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(8.0)
+        .show(|ui| ui.add(egui::Slider::new(&mut volume, 0.0..=100.0).fixed_decimals(0).suffix("%")));
+    let changed = (volume != status.volume * 100.0).then_some(Action::SetVolume(volume / 100.0));
+    toggled.then_some(Action::ToggleSound).or(changed)
+}
+
+/// Belongs to the button before it.
+fn narrow_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(16.0, HEIGHT), Sense::click());
+    let (fill, color) = if response.hovered() { (HOVERED, TEXT) } else { (BACKGROUND, DIMMED) };
+    ui.painter().rect_filled(rect, 5.0, fill);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(12.0)), icon, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    response.on_hover_text(tip)
 }
 
 fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {

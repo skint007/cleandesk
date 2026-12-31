@@ -1,21 +1,26 @@
 //! A real server, agent and viewer client talking over loopback. Only the desktop is simulated.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cleandesk_agent::desktop::tray::{Choice, Tray};
-use cleandesk_agent::desktop::{Answer, Backend};
+use cleandesk_agent::desktop::{Answer, Backend, Button, OwnKeyboard, OwnPhone};
+use cleandesk_audio::Incoming;
+use cleandesk_chat::State;
 use cleandesk_proto::net;
 use cleandesk_proto::{
-    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Cursor, DIRECTORY_VERSION, Device, FileRequest,
-    InputEvent, Login, LoginReply, Mark, MarkColor, Purpose, SESSION_VERSION, Secret, ServerSetting,
-    ServerSettings, ServerToAgent, ServerToViewer, Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys,
-    read_msg, write_msg,
+    Access, AgentToServer, AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, CallRequest, CallState,
+    ChatProblem, ChatText, Cursor, DIRECTORY_VERSION, Device, FileRequest, InputEvent, Login, LoginReply,
+    Mark, MarkColor, Microphone, MouseButton, Purpose, SESSION_VERSION, Secret, ServerSetting,
+    ServerSettings, ServerToAgent, ServerToViewer, Shape, SoundMsg, VIDEO_LIMIT, ViewerToAgent,
+    ViewerToServer, keys, read_msg, write_msg,
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event, join};
 use cleandesk_viewer::files::{Files, Status};
 use cleandesk_viewer::session::{Phase, Session};
+use cleandesk_viewer::sound::Source;
+use cleandesk_viewer::voice::Line;
 use cleandesk_viewer::{Settings, Wake};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -31,6 +36,8 @@ struct World {
     input: mpsc::UnboundedReceiver<InputEvent>,
     /// What the person at the computer sees and can do.
     tray: Tray,
+    keyboard: OwnKeyboard,
+    phone: OwnPhone,
     config: tempfile::TempDir,
 }
 
@@ -50,12 +57,19 @@ async fn world(access: Access, answer: Answer) -> World {
     db.share("guest", "test pc", true).unwrap();
     let (input_tx, input) = mpsc::unbounded_channel();
     let (tray_tx, mut trays) = mpsc::unbounded_channel();
-    let backend = Backend::TestPattern { answer, input: input_tx, tray: tray_tx };
+    let (keyboard, phone) = (OwnKeyboard::default(), OwnPhone::default());
+    let backend = Backend::TestPattern {
+        answer,
+        input: input_tx,
+        tray: tray_tx,
+        keyboard: keyboard.clone(),
+        phone: phone.clone(),
+    };
     let path = config_dir.path().join("agent.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
     let tray = trays.recv().await.unwrap();
-    World { server, db, admin, guest, agent, input, tray, config: config_dir }
+    World { server, db, admin, guest, agent, input, tray, keyboard, phone, config: config_dir }
 }
 
 fn wake() -> Wake {
@@ -329,6 +343,76 @@ async fn guests_cannot_change_the_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn nothing_stays_locked() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let keyboard = &world.keyboard;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, first) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, first, String::new(), wake());
+    let says_locked = |session: &Session| session.lock().is_some_and(|lock| lock.locked);
+    until("the first state", || session.lock().is_some()).await;
+    assert!(!says_locked(&session) && !keyboard.is_locked());
+
+    session.lock_input(true);
+    until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
+    session.lock_input(false);
+    until("the end of it", || !says_locked(&session) && !keyboard.is_locked()).await;
+    // That is what the user wanted.
+    assert_eq!(session.take_lock_reason(), None);
+
+    // The viewer is gone, and later someone at the computer ends the session.
+    drop(session);
+    for is_lost in [true, false] {
+        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+        let (address, next) = ticket(&mut directory, &device).await;
+        let session = Session::open(address, next, String::new(), wake());
+        until("a session without a lock", || session.lock().is_some_and(|lock| !lock.locked)).await;
+        session.lock_input(true);
+        until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
+        if is_lost {
+            drop(session);
+        } else {
+            let number = world.tray.status.borrow().connected.clone().unwrap().0;
+            world.tray.choices.send(Choice::Disconnect(number)).unwrap();
+        }
+        until("the end of the lock", || !keyboard.is_locked()).await;
+    }
+    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    let (address, next) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, next, String::new(), wake());
+
+    // The viewer can hold Esc, but only the one at the computer counts.
+    session.lock_input(true);
+    until("the lock again", || says_locked(&session)).await;
+    session.input().send(InputEvent::Key { code: keys::ESC, pressed: true }).unwrap();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(says_locked(&session) && keyboard.is_locked());
+    keyboard.press_esc(true);
+    until("someone there to unlock it", || !says_locked(&session) && !keyboard.is_locked()).await;
+    assert!(session.take_lock_reason().unwrap().contains("someone at the computer"));
+    keyboard.press_esc(false);
+    // They need time to end the session.
+    session.lock_input(true);
+    let mut reason = None;
+    until("the refusal", || {
+        reason = session.take_lock_reason();
+        reason.is_some()
+    })
+    .await;
+    assert!(reason.unwrap().contains("just unlocked") && !keyboard.is_locked());
+
+    // Also not in another session.
+    drop(session);
+    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    let (address, next) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, next, String::new(), wake());
+    session.lock_input(true);
+    until("the refusal again", || session.take_lock_reason().is_some()).await;
+    assert!(!keyboard.is_locked());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn clipboard_goes_both_ways_only_while_shared() {
     let world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
@@ -401,6 +485,37 @@ async fn switching_screens() {
     assert_eq!(session.screens().selected, 0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_messages_arrive_or_are_refused() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, "Anna".into(), wake());
+    until("the session", || session.phase() == Phase::Active).await;
+    let states = || session.chat().iter().filter(|m| m.own).map(|m| m.state).collect::<Vec<_>>();
+    let answered = || states().iter().all(|state| *state != State::Sent);
+
+    // The simulated person closes the window after the first one, and answers the second.
+    for text in ["close", "hello"] {
+        session.send_chat(ChatText::from(text.to_owned()));
+        until("the answer", answered).await;
+    }
+    until("what they wrote", || session.chat().received() == 1).await;
+    assert_eq!(session.chat().iter().next_back().unwrap().text.as_str(), "remote Anna hello");
+    assert_eq!(states(), [State::Shown; 2]);
+
+    // Far more than anybody can type. The rest is not lost in silence, and the session goes on.
+    for number in 0..100 {
+        session.send_chat(ChatText::from(number.to_string()));
+    }
+    until("all answers", answered).await;
+    let refused = states().iter().filter(|s| **s == State::Failed(ChatProblem::TooFast)).count();
+    assert!((60..100).contains(&refused), "{refused}");
+    let frames = session.frames();
+    until("more frames", || session.frames() > frames + 5).await;
+}
+
 /// Waits until every transfer is over and returns how they ended.
 async fn finished(files: &Files) -> Vec<Status> {
     until("transfers", || files.view().transfers.iter().all(|transfer| transfer.status.is_over())).await;
@@ -453,6 +568,306 @@ async fn copying_files() {
         files.view().error.is_some_and(|error| error.contains("session is over"))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_needs_an_open_session() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let refused = async |source: &Source| {
+        let incoming = Mutex::new(Incoming::new().unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(5), source.receive(&incoming)).await.unwrap();
+        assert!(result.unwrap_err().to_string().contains("the session is over"));
+        assert_eq!(incoming.lock().unwrap().waiting(), 0);
+    };
+    let guessed = Source::new(address.clone(), Secret::generate());
+    refused(&guessed).await;
+
+    let session = Session::open(address, ticket, String::new(), wake());
+    until("the start", || session.phase() == Phase::Active).await;
+    refused(&guessed).await;
+    let source = session.sound().unwrap();
+    let incoming = Arc::new(Mutex::new(Incoming::new().unwrap()));
+    let receiving = tokio::spawn({
+        let (source, incoming) = (source.clone(), incoming.clone());
+        async move { source.receive(&incoming).await.unwrap_err() }
+    });
+    until("sound", || {
+        let mut block = [[0.0; 2]; 480];
+        incoming.lock().unwrap().read(&mut block, cleandesk_audio::RATE);
+        block.iter().any(|sample| sample[0] > 0.4)
+    })
+    .await;
+
+    // Someone at the computer ends the session. The sound stops too, and its key is worth nothing any more.
+    let (number, _) = world.tray.status.borrow().connected.clone().unwrap();
+    world.tray.choices.send(Choice::Disconnect(number)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), receiving).await.expect("goes on").unwrap();
+    refused(&source).await;
+}
+
+fn is_over(session: &Session) -> bool {
+    matches!(session.call(), CallState::Off | CallState::Over(_))
+}
+
+async fn next_question(phone: &OwnPhone, number: usize) {
+    until("the question", || phone.questions() == (true, number)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_microphone_there_needs_a_yes_each_time() {
+    let world = world(Access::Unattended, Answer::Always).await;
+    let phone = &world.phone;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, "Anna".into(), wake());
+    until("the session", || session.phase() == Phase::Active).await;
+    // The other computer closes it if it is not wanted.
+    let refused = async |source: &Source| {
+        let mut line = Line::open(source).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), line.heard.recv()).await.unwrap();
+        assert!(matches!(answer, Some(SoundMsg::Failed(_)) | None), "{answer:?}");
+        assert!(!phone.is_recording());
+    };
+    let microphone = |expected: Microphone| match session.call() {
+        CallState::On { microphone, .. } => microphone == expected,
+        _ => false,
+    };
+
+    // The key of the session is not enough, without a call and while the question is open.
+    let session_key = session.sound().unwrap();
+    refused(&session_key).await;
+    session.start_call();
+    next_question(phone, 1).await;
+    refused(&session_key).await;
+    phone.answer(false);
+    until("the no", || matches!(session.call(), CallState::Over(_))).await;
+    assert!(session.voice().is_none());
+
+    // Whoever clicks on that in the tray can be the viewer. So the same question comes, and then the viewer is asked.
+    let number = world.tray.status.borrow().connected.clone().unwrap().0;
+    world.tray.choices.send(Choice::Call(number)).unwrap();
+    next_question(phone, 2).await;
+    phone.answer(true);
+    until("the offer", || session.call() == CallState::Offered).await;
+    refused(&session_key).await;
+    // What the computer plays goes on until both sides talk.
+    let incoming = Mutex::new(Incoming::new().unwrap());
+    let playing = async || {
+        let result = tokio::time::timeout(Duration::from_millis(500), session_key.receive(&incoming)).await;
+        result.map_or(String::new(), |result| result.unwrap_err().to_string())
+    };
+    assert_eq!(playing().await, "");
+    session.accept_call();
+    until("the call", || microphone(Microphone::Starting)).await;
+    assert!(playing().await.contains("during a call"));
+    refused(&session_key).await;
+    let source = session.voice().unwrap();
+    let mut line = Line::open(&source).await.unwrap();
+    until("the microphone", || phone.is_recording() && microphone(Microphone::On)).await;
+    let heard = async |line: &mut Line| {
+        while !matches!(line.heard.recv().await.expect("the call ended"), SoundMsg::Packet(_)) {}
+    };
+    tokio::time::timeout(Duration::from_secs(5), heard(&mut line)).await.unwrap();
+    // Only one connection gets it.
+    let mut another = Line::open(&source).await.unwrap();
+    assert!(matches!(another.heard.recv().await, Some(SoundMsg::Failed(_)) | None));
+
+    // Once someone there has turned it off, a click there is not enough to turn it on again.
+    phone.press(Button::TurnOff);
+    until("silence", || !phone.is_recording() && microphone(Microphone::Muted)).await;
+    for (number, answer) in [(3, false), (4, true)] {
+        phone.press(Button::TurnOn);
+        next_question(phone, number).await;
+        assert!(!phone.is_recording());
+        phone.answer(answer);
+        if answer {
+            until("the microphone again", || phone.is_recording()).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!phone.is_recording() && microphone(Microphone::Muted));
+        }
+    }
+    phone.press(Button::HangUp);
+    until("the end", || !phone.is_recording() && is_over(&session)).await;
+    assert_eq!(playing().await, "");
+
+    // Each call needs another yes, and has a key of its own. A connection for the one before can still be on its way.
+    let mut before = source;
+    for number in [5, 6] {
+        // Does nothing until the other computer has heard of the end of the one before.
+        until("the next question", || {
+            if is_over(&session) {
+                session.start_call();
+            }
+            phone.questions() == (true, number)
+        })
+        .await;
+        assert!(!phone.is_recording());
+        phone.answer(true);
+        until("the call", || session.voice().is_some()).await;
+        refused(&before).await;
+        before = session.voice().unwrap();
+        if number == 5 {
+            session.end_call();
+        }
+    }
+    let _line = Line::open(&before).await.unwrap();
+    until("the microphone", || phone.is_recording()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_viewer_cannot_answer_for_the_other_side() {
+    let mut world = world(Access::Unattended, Answer::Always).await;
+    let phone = world.phone.clone();
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, first) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, first, String::new(), wake());
+    until("the lock", || session.lock().is_some()).await;
+    session.lock_input(true);
+    until("the lock", || world.keyboard.is_locked()).await;
+    let enter = |pressed| InputEvent::Key { code: keys::ENTER, pressed };
+    let click = |pressed| InputEvent::PointerButton { button: MouseButton::Left, pressed };
+    session.input().send(enter(true)).unwrap();
+    session.input().send(click(true)).unwrap();
+    until("the click", || world.input.try_recv() == Ok(click(true))).await;
+
+    session.start_call();
+    next_question(&phone, 1).await;
+    // Whoever is there can answer, and nothing is held down any more that would.
+    assert!(!world.keyboard.is_locked());
+    until("the reason", || session.take_lock_reason().is_some_and(|reason| reason.contains("a call"))).await;
+    let released = [world.input.try_recv().unwrap(), world.input.try_recv().unwrap()];
+    assert!(released.contains(&enter(false)) && released.contains(&click(false)), "{released:?}");
+    for _ in 0..20 {
+        for event in [enter(true), enter(false), click(true), click(false)] {
+            session.input().send(event).unwrap();
+        }
+        session.lock_input(true);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(phone.questions() == (true, 1) && !phone.is_fooled() && !world.keyboard.is_locked());
+    let others: Vec<_> = std::iter::from_fn(|| world.input.try_recv().ok()).collect();
+    assert!(others.iter().all(|event| *event == InputEvent::ReleaseAll), "{others:?}");
+    // Neither can they be locked during the call, because then nobody there could end it.
+    phone.answer(true);
+    until("the call", || matches!(session.call(), CallState::On { .. })).await;
+    session.lock_input(true);
+    until("the refusal", || session.take_lock_reason().is_some()).await;
+    assert!(!world.keyboard.is_locked());
+    session.input().send(click(true)).unwrap();
+    until("the next click", || world.input.try_recv() == Ok(click(true))).await;
+
+    // They are asked only once their keyboard and mouse really work. If that does not happen, there is no call.
+    session.end_call();
+    let mut asked = 1;
+    for gets_free in [true, false] {
+        until("no call", || is_over(&session)).await;
+        // It takes a moment until the other computer knows that too.
+        until("the lock", || {
+            session.lock_input(true);
+            std::thread::sleep(Duration::from_millis(20));
+            world.keyboard.is_locked()
+        })
+        .await;
+        world.keyboard.get_stuck(true);
+        session.lock_input(false);
+        session.start_call();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(phone.questions().1 == asked && world.keyboard.is_locked());
+        if gets_free {
+            world.keyboard.get_stuck(false);
+            asked += 1;
+            next_question(&phone, asked).await;
+            assert!(!world.keyboard.is_locked());
+            session.end_call();
+        } else {
+            let stays_locked = |state| matches!(state, CallState::Over(why) if why.contains("stay locked"));
+            until("the reason", || stays_locked(session.call())).await;
+            assert_eq!(phone.questions().1, asked);
+            world.keyboard.get_stuck(false);
+        }
+    }
+    drop(session);
+    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+
+    // A viewer that is not ours, and that tries to slip a click in between two questions.
+    let (address, second) = ticket(&mut directory, &device).await;
+    let open = ViewerToAgent::Open { ticket: second, name: String::new() };
+    let (mut reader, mut writer) = net::open(&address, SESSION_VERSION, &open).await.unwrap();
+    let reading = tokio::spawn(async move {
+        let mut asked = 0;
+        while let Ok(msg) = read_msg::<AgentToViewer>(&mut reader, VIDEO_LIMIT).await {
+            match msg {
+                AgentToViewer::Call(CallState::Asking) => asked += 1,
+                AgentToViewer::Call(CallState::Offered | CallState::On { .. }) => panic!("answered"),
+                _ => {}
+            }
+        }
+        asked
+    });
+    let before = phone.questions().1;
+    for round in 0..1000 {
+        for msg in [
+            ViewerToAgent::Call(CallRequest::Start),
+            ViewerToAgent::Input(click(true)),
+            ViewerToAgent::Input(click(false)),
+            ViewerToAgent::Call(CallRequest::End),
+            ViewerToAgent::Ack,
+        ] {
+            write_msg(&mut writer, &msg).await.unwrap();
+        }
+        // Many at once, and now and then enough time for the question to open.
+        if round % 200 == 0 {
+            write_msg(&mut writer, &ViewerToAgent::Call(CallRequest::Start)).await.unwrap();
+            for pressed in [true, false].repeat(60) {
+                write_msg(&mut writer, &ViewerToAgent::Input(click(pressed))).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    drop(writer);
+    let asked = tokio::time::timeout(Duration::from_secs(10), reading).await.unwrap().unwrap();
+    assert!(asked > 20 && phone.questions().1 > before + 3, "{asked} {:?}", phone.questions());
+    assert!(!phone.is_fooled() && !phone.is_recording());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_microphone_goes_off_with_the_session() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let phone = &world.phone;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    for (number, end) in
+        ["the viewer is gone", "someone there ends it", "the line is lost"].into_iter().enumerate()
+    {
+        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+        let (address, ticket) = ticket(&mut directory, &device).await;
+        let session = Session::open(address, ticket, String::new(), wake());
+        until("the session", || session.phase() == Phase::Active).await;
+        session.start_call();
+        next_question(phone, number + 1).await;
+        phone.answer(true);
+        until("the call", || matches!(session.call(), CallState::On { .. })).await;
+        let line = Line::open(&session.voice().unwrap()).await.unwrap();
+        until("the microphone", || phone.is_recording()).await;
+        match number {
+            0 => drop(session),
+            1 => {
+                let session = world.tray.status.borrow().connected.clone().unwrap().0;
+                world.tray.choices.send(Choice::Disconnect(session)).unwrap();
+            }
+            _ => {
+                drop(line);
+                until("the end of the call", || is_over(&session)).await;
+            }
+        }
+        until(end, || !phone.is_recording()).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -632,7 +1047,9 @@ async fn always_allowing_someone() {
         let config = cleandesk_agent::Config::load(&path).unwrap();
         async move {
             let (tray_tx, mut trays) = mpsc::unbounded_channel();
-            let backend = Backend::TestPattern { answer, input: mpsc::unbounded_channel().0, tray: tray_tx };
+            let input = mpsc::unbounded_channel().0;
+            let (keyboard, phone) = (OwnKeyboard::default(), OwnPhone::default());
+            let backend = Backend::TestPattern { answer, input, tray: tray_tx, keyboard, phone };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
             (agent, trays.recv().await.unwrap())

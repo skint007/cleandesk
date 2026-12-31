@@ -11,7 +11,7 @@ use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use tiny_skia::Pixmap;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{self, ZwlrLayerShellV1};
@@ -94,6 +94,8 @@ struct State {
     sizes: Vec<Option<(u32, u32)>>,
     /// The desktop has taken one of them away.
     closed: bool,
+    /// The desktop has drawn a layer for which [`Layers::ask_if_drawn`] was called.
+    drawn: bool,
     /// By their number. Not read by the desktop at the moment.
     free: [bool; BUFFERS],
 }
@@ -216,6 +218,30 @@ impl<F: Fn() -> Option<ScreenId>> Layers<F> {
         }
         self.queue.dispatch_pending(&mut self.state)?;
         Ok(())
+    }
+
+    /// The desktop's numbers for all screens there are now, and their scales.
+    pub fn all_screens(&self) -> Vec<(u32, i32)> {
+        self.state.outputs.iter().map(|output| (output.name, output.scale)).collect()
+    }
+
+    /// Whether the desktop has taken a layer away.
+    pub fn is_closed(&self) -> bool {
+        self.state.closed
+    }
+
+    /// Asks the desktop to tell us the next time that it draws this. It does not while something else is on the screen
+    /// instead, such as the lock screen or the session of another user.
+    pub fn ask_if_drawn(&self, layer: &Layer) -> Result<()> {
+        layer.surface.frame(&self.queue.handle(), ());
+        layer.surface.commit();
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    /// Whether that has happened since the last call.
+    pub fn was_drawn(&mut self) -> bool {
+        std::mem::take(&mut self.state.drawn)
     }
 
     pub fn roundtrip(&mut self) -> Result<()> {
@@ -406,6 +432,19 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for State {
             zwlr_layer_surface_v1::Event::Closed => state.closed = true,
             _ => {}
         }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.drawn |= matches!(event, wl_callback::Event::Done { .. });
     }
 }
 

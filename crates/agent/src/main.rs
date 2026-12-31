@@ -7,7 +7,7 @@ use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use cleandesk_agent::Config;
-use cleandesk_agent::desktop::{Answer, Backend, Caller};
+use cleandesk_agent::desktop::{Answer, Backend, Caller, OwnPhone};
 use cleandesk_proto::{AGENT_PORT, Access, Secret, net};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -93,6 +93,16 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     Files,
+    /// Used by the agent, to show the chat to whoever is at the computer
+    #[command(hide = true)]
+    Chat,
+    /// Used by the version before when it updates itself, to print what the app has to tell macOS
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    InfoPlist,
+    /// Used by the agent, to talk to whoever is at the computer
+    #[command(hide = true)]
+    Call,
 }
 
 fn main() -> Result<()> {
@@ -107,6 +117,11 @@ fn main() -> Result<()> {
         Command::Start => {
             ensure!(cleandesk_service::start()?, "this computer is not set up to be controlled");
             println!("The CleanDesk agent is running.");
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        Command::InfoPlist => {
+            print!("{}", include_str!("../../../packaging/macos/Info.plist"));
             return Ok(());
         }
         #[cfg(windows)]
@@ -129,6 +144,7 @@ fn main() -> Result<()> {
         // Their output goes to the agent, so nothing may be logged there.
         #[cfg(windows)]
         Command::Clipboard | Command::Files => {}
+        Command::Chat | Command::Call => {}
         Command::Run { log_file: Some(path), .. } => {
             let log = open_log(path).with_context(|| format!("opening {}", path.display()))?;
             log_to(log);
@@ -136,6 +152,13 @@ fn main() -> Result<()> {
         _ => tracing_subscriber::fmt().init(),
     }
     let runtime = tokio::runtime::Runtime::new()?;
+    if matches!(cli.command, Command::Chat) {
+        // On the main thread, where a Mac wants its windows.
+        cleandesk_agent::chat::window::run(&runtime)?;
+    }
+    if matches!(cli.command, Command::Call) {
+        cleandesk_agent::call::window::run(&runtime)?;
+    }
     #[cfg(target_os = "macos")]
     if matches!(cli.command, Command::Run { test_pattern: false, .. }) {
         runtime.spawn(async {
@@ -232,7 +255,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Files => cleandesk_agent::files::helper::run().await?,
         #[cfg(windows)]
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
-        Command::Start => unreachable!("handled in main"),
+        #[cfg(target_os = "macos")]
+        Command::InfoPlist => unreachable!("handled in main"),
+        Command::Start | Command::Chat | Command::Call => unreachable!("handled in main"),
     }
     Ok(())
 }
@@ -308,5 +333,17 @@ fn test_backend() -> Backend {
             info!("input: {event:?}");
         }
     });
-    Backend::TestPattern { answer: Answer::Once, input, tray: tokio::sync::mpsc::unbounded_channel().0 }
+    let tray = tokio::sync::mpsc::unbounded_channel().0;
+    let (keyboard, phone) = <(_, OwnPhone)>::default();
+    // Someone who agrees to every call after a moment. Nothing is recorded, it is only a tone.
+    tokio::spawn({
+        let phone = phone.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                phone.answer(true);
+            }
+        }
+    });
+    Backend::TestPattern { answer: Answer::Once, input, tray, keyboard, phone }
 }

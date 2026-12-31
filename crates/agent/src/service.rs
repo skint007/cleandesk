@@ -6,7 +6,7 @@
 //! It stays when someone quits the agent. That way the agent can come back at the next login. A service that has
 //! stopped would not: when a computer is turned off and on, Windows often continues with the services as they were.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -41,7 +41,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -333,6 +335,8 @@ enum Event {
     Stop,
     /// Run the agent, also if someone has quit it.
     Run,
+    /// The screen belongs to another user now.
+    Switched,
 }
 
 /// Reaches [`supervise`].
@@ -356,6 +360,14 @@ fn supervise() -> Result<()> {
         // The agent comes back at the next login.
         ServiceControl::SessionChange(change) if change.reason == SessionChangeReason::SessionLogon => {
             tell(Event::Run)
+        }
+        ServiceControl::SessionChange(change)
+            if matches!(
+                change.reason,
+                SessionChangeReason::ConsoleConnect | SessionChangeReason::ConsoleDisconnect
+            ) =>
+        {
+            tell(Event::Switched)
         }
         ServiceControl::SessionChange(_) | ServiceControl::Interrogate => {
             ServiceControlHandlerResult::NoError
@@ -541,7 +553,8 @@ fn keep_running(
         }
         // Also the delay before trying again after a failure.
         match events.recv_timeout(Duration::from_secs(1)) {
-            Err(RecvTimeoutError::Timeout) => {}
+            // For the second, looking at once is enough.
+            Err(RecvTimeoutError::Timeout) | Ok(Event::Switched) => {}
             Ok(Event::Run) => {
                 quit = false;
                 // It has just ended because someone quit it, but this came after that.
@@ -606,7 +619,7 @@ impl Drop for Acting {
     }
 }
 
-/// The answer to who is signed in at this computer's screen.
+/// The answer to who is signed in where the agent runs.
 pub(crate) enum UserToken {
     Token(Token),
     Nobody,
@@ -615,10 +628,15 @@ pub(crate) enum UserToken {
 }
 
 impl UserToken {
+    /// Asks about our own session, not about the one that has the screen. Right after someone has switched to another
+    /// user, that one is somebody else's, until the service has noticed and ends us.
     pub fn signed_in() -> Self {
-        let mut token = null_mut();
+        let (mut session, mut token) = (NO_SESSION, null_mut());
         unsafe {
-            if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut token) != 0 {
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+                return Self::Nobody;
+            }
+            if WTSQueryUserToken(session, &mut token) != 0 {
                 return Self::Token(Token(Owned(token)));
             }
             if GetLastError() == ERROR_PRIVILEGE_NOT_HELD { Self::NotAllowed } else { Self::Nobody }
@@ -725,12 +743,39 @@ impl Process {
                 (&raw const session).cast(),
                 size_of::<u32>() as u32,
             ))?;
-            Self::start_with(token.0, command, None)
+            Self::start_with(token.0, command, None, null())
         }
     }
 
     /// Starts a program as the signed-in user. Also returns its standard input and output.
     pub fn start_as_user(token: &Token, command: &str) -> io::Result<(Self, File, File)> {
+        Self::start_with_pipes(token, command, null())
+    }
+
+    /// The same for a program with a window, which needs more from the user: the drivers for the graphics keep files in
+    /// the folders that these settings name.
+    pub fn start_window_as_user(token: &Token, command: &str) -> io::Result<(Self, File, File)> {
+        unsafe {
+            // Ours is that of SYSTEM.
+            let mut environment = null_mut();
+            check(CreateEnvironmentBlock(&mut environment, token.0.0, FALSE))?;
+            let started = Self::start_with_pipes(token, command, environment);
+            DestroyEnvironmentBlock(environment);
+            started
+        }
+    }
+
+    /// Lets it bring its window to the front, for when the user has just clicked on us.
+    pub fn allow_foreground(&self) {
+        unsafe { AllowSetForegroundWindow(GetProcessId(self.handle)) };
+    }
+
+    /// Without an `environment`, the program gets ours.
+    fn start_with_pipes(
+        token: &Token,
+        command: &str,
+        environment: *const c_void,
+    ) -> io::Result<(Self, File, File)> {
         // While a pipe can be inherited, any other program started here would get it as well.
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let _guard = lock(&ONE_AT_A_TIME);
@@ -743,13 +788,18 @@ impl Process {
             })?;
         }
         let pipes = (their_input.as_raw_handle(), their_output.as_raw_handle());
-        let process = unsafe { Self::start_with(token.0.0, command, Some(pipes)) };
+        let process = unsafe { Self::start_with(token.0.0, command, Some(pipes), environment) };
         drop((their_input, their_output));
         let process = process?;
         Ok((process, open(our_output), open(our_input)))
     }
 
-    unsafe fn start_with(token: HANDLE, command: &str, pipes: Option<(HANDLE, HANDLE)>) -> io::Result<Self> {
+    unsafe fn start_with(
+        token: HANDLE,
+        command: &str,
+        pipes: Option<(HANDLE, HANDLE)>,
+        environment: *const c_void,
+    ) -> io::Result<Self> {
         unsafe {
             let job = create_job()?;
             let mut started = Self { handle: null_mut(), job };
@@ -771,8 +821,8 @@ impl Process {
                 null(),
                 null(),
                 pipes.is_some().into(),
-                CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                null(),
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                environment,
                 null(),
                 &startup,
                 &mut info,

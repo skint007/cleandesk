@@ -1,10 +1,15 @@
 //! Checks that the video encoder gets its fast code. Without it, encoding takes twice as long, and the
-//! encoder's own build does not say so.
+//! encoder's own build does not say so. Also lets the agent start on older Macs.
 
 use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|system| system == "macos") {
+        // The library for sound can also capture what plays, with functions that only exist since macOS 14.2. We never
+        // call these. Without this, the agent would not even start where they are missing.
+        println!("cargo::rustc-link-arg-bins=-Wl,-weak_framework,CoreAudio");
+    }
     // Turns the fast code off, for those who want that.
     println!("cargo::rerun-if-env-changed=OPENH264_NO_ASM");
     // Where the encoder's build looks for it.
