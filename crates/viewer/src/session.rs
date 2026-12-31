@@ -73,6 +73,13 @@ impl Shared {
     /// The other computer says how things are with a call.
     fn hear_call(&mut self, state: CallState) {
         let is_over = matches!(state, CallState::Off | CallState::Over(_));
+        if let CallState::On { key: ours, .. } = &self.call {
+            // Another one would turn on the microphone again after the user has turned it off. It needs a new click.
+            let is_same = matches!(&state, CallState::On { key, .. } if key == ours);
+            if !is_same && !is_over {
+                return;
+            }
+        }
         self.call = match (state, self.wish) {
             // What the user sees by now stays.
             (_, Wish::End) => self.call.clone(),
@@ -502,6 +509,19 @@ mod tests {
         assert_eq!(after(on()), CallState::Off);
         assert_eq!(after(CallState::Offered), CallState::Offered);
         assert_eq!(after(on()), CallState::Offered);
+        session.accept_call();
+        assert_eq!(after(on()), on());
+        // Neither can it start another one after that. News about this one still count.
+        let another = || CallState::On { key: Secret::generate(), microphone: Microphone::On };
+        for other in [CallState::Asking, CallState::Offered, another()] {
+            assert_eq!(after(other), on());
+        }
+        let muted = CallState::On { key: key.clone(), microphone: Microphone::Muted };
+        assert_eq!(after(muted.clone()), muted);
+        assert_eq!(after(CallState::Off), CallState::Off);
+        assert_eq!(after(another()), CallState::Off);
+        assert_eq!(after(CallState::Offered), CallState::Offered);
+        assert_eq!(after(another()), CallState::Offered);
         session.accept_call();
         assert_eq!(after(on()), on());
         // It has not heard yet that the user has hung up, and then ends it.
