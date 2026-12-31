@@ -19,17 +19,17 @@ encryption, so the server and agent listen only on the Tailscale address unless 
 | Windows 11 | yes, including the login screen | not tested |
 | macOS 27 | yes, while someone is signed in | not tested |
 
-Not there yet: seeing several monitors at once, copying anything but text, sound, the Linux login
-screen, and sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
+Not there yet: seeing several monitors at once, copying anything but text, the Linux login screen, and
+sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
 
 ## Set up
 
 After an update, the server, viewers and agents may refuse each other until all of them have it. Computers can
 [update themselves](#updates).
 
-Build with `cargo build --release`. The programs end up in `target/release`. Linux needs the PipeWire
-and Clang development packages. On x86 computers, `nasm` has to be installed too, or video encoding would take
-twice as long. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
+Build with `cargo build --release`. The programs end up in `target/release`. This needs CMake, and on Linux the
+PipeWire, ALSA and Clang development packages. On x86 computers, `nasm` has to be installed too, or video encoding
+would take twice as long. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
 programs end up in `target/win/x86_64-pc-windows-gnu/release`.
 
 On the server:
@@ -92,7 +92,7 @@ connections only from Tailscale addresses. Its key and logs are in `C:\ProgramDa
 `cleandesk-viewer.exe` is in the same folder, it is installed too, and the icon's menu can open it. CleanDesk is then
 in the Start menu.
 
-On each Mac to control, from a copy of this repository and with Rust and the Xcode command line tools
+On each Mac to control, from a copy of this repository and with Rust, CMake and the Xcode command line tools
 installed:
 
     cargo run --release -p cleandesk-agent -- enroll --server SERVER --code CODE
@@ -257,6 +257,18 @@ close the panel, but stop when you disconnect. Files that were not complete by t
 The viewer can reach whatever the user who is signed in can reach. On Windows, nobody being signed in means
 no files. A Mac may ask at first whether CleanDesk Agent may use the Desktop, Documents and Downloads
 folders.
+
+## Sound
+
+The speaker in the session's bar lets you hear what the other computer plays, in every mode. The arrow next to it has the
+volume, which changes nothing on the other computer. It keeps playing the sound itself. The sound is off at the start of
+every session, and nothing is captured until you turn it on.
+
+This never includes a microphone. But it is everything that plays there, also the voices of others in a call.
+
+If someone there changes the output, for example by plugging in headphones, the sound goes on. On a slow connection there
+are short gaps, so that it does not fall behind the picture. If there is no sound, the viewer says why. On Linux, the
+other computer has to play its sound through PipeWire, as most desktops do.
 
 ## Shortcuts
 

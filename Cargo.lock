@@ -995,6 +995,7 @@ dependencies = [
  "anyhow",
  "clap",
  "cleandesk-agent",
+ "cleandesk-audio",
  "cleandesk-clipboard",
  "cleandesk-files",
  "cleandesk-proto",
