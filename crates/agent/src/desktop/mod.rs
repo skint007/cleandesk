@@ -8,9 +8,13 @@ pub mod clipboard_helper;
 #[cfg(target_os = "linux")]
 mod linux_awake;
 #[cfg(target_os = "linux")]
+mod linux_outline;
+#[cfg(target_os = "linux")]
 mod linux_overlay;
 #[cfg(target_os = "linux")]
 mod linux_tray;
+#[cfg(target_os = "macos")]
+mod macos_outline;
 #[cfg(target_os = "macos")]
 mod macos_overlay;
 #[cfg(target_os = "macos")]
@@ -21,6 +25,8 @@ mod marks;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "unsupported.rs")]
 pub mod native;
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
+mod outline;
 #[cfg(any(windows, target_os = "macos"))]
 mod polled_clipboard;
 mod screens;
@@ -31,6 +37,8 @@ pub(crate) mod viewer;
 mod windows_awake;
 #[cfg(windows)]
 mod windows_notice;
+#[cfg(windows)]
+mod windows_outline;
 #[cfg(windows)]
 mod windows_overlay;
 #[cfg(windows)]

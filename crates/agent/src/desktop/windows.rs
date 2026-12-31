@@ -22,9 +22,11 @@ use windows_sys::Win32::System::StationsAndDesktops::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::outline::Outline;
 use super::tray::Tray;
 use super::windows_awake::Awake;
 use super::windows_notice::{self, Shown};
+use super::windows_outline::EdgeWindows;
 use super::windows_overlay::Overlay;
 use super::{
     Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, clipboard_helper, marks,
@@ -47,9 +49,13 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         let screens = backend.clone();
         move || Ok(Overlay::new(move || screens.pick(&screen_areas()).map(|(_, area)| area)))
     });
+    let outline = Outline::start({
+        let screens = backend.clone();
+        move |look| Ok(EdgeWindows::new(look, move || screens.pick(&screen_areas()).map(|(_, area)| area)))
+    });
     let awake = Awake::start();
     std::thread::Builder::new().name("capture".into()).spawn(move || {
-        let _awake = awake;
+        let _until_the_end = (awake, outline);
         capture(&frame_tx, &backend);
     })?;
     let (input, mut events) = mpsc::channel(256);
@@ -102,7 +108,7 @@ pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
 
 /// Keeps the calling thread on whichever desktop has the display: the normal one, or the secure one
 /// used by the login screen and administrator prompts.
-struct InputDesktop {
+pub(super) struct InputDesktop {
     handle: HDESK,
     name: Vec<u16>,
 }
@@ -114,19 +120,40 @@ impl Default for InputDesktop {
 }
 
 impl InputDesktop {
-    /// Returns whether the desktop changed.
-    fn follow(&mut self) -> bool {
+    /// The desktop that has the display and its name, unless that is the one that we follow already.
+    fn other(&self) -> Option<(HDESK, Vec<u16>)> {
         unsafe {
             let handle = OpenInputDesktop(0, FALSE, GENERIC_ALL);
             if handle.is_null() {
                 // Not running as SYSTEM and the secure desktop is showing, or a switch in progress.
-                return false;
+                return None;
             }
             let mut name = vec![0u16; 64];
             let bytes = size_of_val(name.as_slice()) as u32;
             let named =
                 GetUserObjectInformationW(handle, UOI_NAME, name.as_mut_ptr().cast(), bytes, null_mut());
-            if named == 0 || name == self.name || SetThreadDesktop(handle) == 0 {
+            if named == 0 || name == self.name {
+                CloseDesktop(handle);
+                return None;
+            }
+            Some((handle, name))
+        }
+    }
+
+    /// Whether [`Self::follow`] has something to do. A thread that has windows cannot follow.
+    pub fn has_changed(&self) -> bool {
+        let other = self.other();
+        if let Some((handle, _)) = &other {
+            unsafe { CloseDesktop(*handle) };
+        }
+        other.is_some()
+    }
+
+    /// Returns whether the desktop changed.
+    pub fn follow(&mut self) -> bool {
+        let Some((handle, name)) = self.other() else { return false };
+        unsafe {
+            if SetThreadDesktop(handle) == 0 {
                 CloseDesktop(handle);
                 return false;
             }
@@ -184,7 +211,7 @@ fn report_screens(screens: &ScreensBackend, areas: &[(ScreenId, RECT)]) {
     screens.report(areas.iter().map(|(id, area)| (*id, size(area))).collect());
 }
 
-fn size_of_area(area: &RECT) -> (i32, i32) {
+pub(super) fn size_of_area(area: &RECT) -> (i32, i32) {
     (area.right - area.left, area.bottom - area.top)
 }
 
@@ -279,7 +306,7 @@ fn capture(frames: &watch::Sender<Option<Arc<Frame>>>, screens: &ScreensBackend)
     }
 }
 
-fn same_area(a: &RECT, b: &RECT) -> bool {
+pub(super) fn same_area(a: &RECT, b: &RECT) -> bool {
     (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
 }
 

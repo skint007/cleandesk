@@ -31,6 +31,7 @@ use objc2_screen_capture_kit::*;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
+use super::macos_outline::Outline;
 use super::macos_overlay::Overlay;
 use super::tray::Tray;
 use super::{
@@ -306,9 +307,10 @@ type FrameSender = watch::Sender<Option<Arc<Frame>>>;
 fn capture(frames: &FrameSender, screens: ScreensBackend, started: oneshot::Sender<Result<()>>) {
     let mut started = Some(started);
     let mut failing_since = Instant::now();
+    let mut outline = Outline::new();
     while !frames.is_closed() {
         let mut worked = false;
-        let result = stream(frames, &screens, || {
+        let result = stream(frames, &screens, &mut outline, || {
             worked = true;
             if let Some(started) = started.take() {
                 let _ = started.send(Ok(()));
@@ -347,12 +349,19 @@ enum End {
 }
 
 /// Calls `on_start` once the first picture has arrived.
-fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce()) -> Result<End> {
+fn stream(
+    frames: &FrameSender,
+    screens: &ScreensBackend,
+    outline: &mut Outline,
+    on_start: impl FnOnce(),
+) -> Result<End> {
     // Before the first picture, which would be dropped if its screen was not in the list yet.
     report_screens(screens);
     let wanted = shown_display(screens).context("no display is available")?;
     let position = screens.position();
-    let display = find_display(wanted)?;
+    // First, so that it can be left out of the picture.
+    let window = outline.show(CGDisplayBounds(wanted));
+    let (display, left_out) = find(wanted, window)?;
     let (events_tx, events) = channel();
     let output = Output::new(wanted.into(), screens.clone(), frames.clone(), events_tx);
     let stream = unsafe {
@@ -371,11 +380,8 @@ fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce(
         config.setMinimumFrameInterval(CMTime::new(1, FPS));
         // The viewer shows its own pointer.
         config.setShowsCursor(false);
-        let filter = SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            &display,
-            &NSArray::new(),
-        );
+        let filter =
+            SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &left_out);
         let stream = SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),
             &filter,
@@ -408,6 +414,7 @@ fn stream(frames: &FrameSender, screens: &ScreensBackend, on_start: impl FnOnce(
     let end = loop {
         report_screens(screens);
         report_pointer(screens, wanted);
+        outline.show(CGDisplayBounds(wanted));
         match events.recv_timeout(Duration::from_millis(33)) {
             Ok(StreamEvent::FirstFrame) => _ = on_start.take().map(|on_start| on_start()),
             Ok(StreamEvent::Stopped { by_user: true, .. }) => return Ok(End::StoppedByUser),
@@ -462,7 +469,38 @@ fn report_pointer(screens: &ScreensBackend, shown: CGDirectDisplayID) {
     screens.report_pointer(shown.into(), Some(position), (area.size.width, area.size.height));
 }
 
-fn find_display(wanted: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
+/// The display, and the window in a list, which is empty if there is none.
+fn find(
+    display: CGDirectDisplayID,
+    window: Option<CGWindowID>,
+) -> Result<(Retained<SCDisplay>, Retained<NSArray<SCWindow>>)> {
+    let mut attempts = 5;
+    let mut content = shareable_content(Duration::from_secs(10))?;
+    loop {
+        let displays = unsafe { content.displays() };
+        let found = displays.iter().find(|other| unsafe { other.displayID() } == display);
+        let found = found.context("this display is not available")?;
+        let windows = unsafe { content.windows() };
+        let ours = windows.iter().find(|other| Some(unsafe { other.windowID() }) == window);
+        attempts -= 1;
+        if ours.is_none() && window.is_some() {
+            // It can take a moment until macOS lists a new window.
+            if attempts > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+                // The display is there already, so the picture does not depend on this.
+                match shareable_content(Duration::from_millis(500)) {
+                    Ok(newer) => content = newer,
+                    Err(_) => attempts = 0,
+                }
+                continue;
+            }
+            warn!("the viewer sees the outline around the screen as well: macOS does not list it");
+        }
+        return Ok((found, NSArray::from_retained_slice(ours.as_slice())));
+    }
+}
+
+fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
     /// ScreenCaptureKit hands this over on another thread and does not touch it again.
     struct Handover(Retained<SCShareableContent>);
     unsafe impl Send for Handover {}
@@ -477,14 +515,10 @@ fn find_display(wanted: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
     });
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&on_content) };
     let content = rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(patience)
         .context("macOS did not list the displays")?
         .map_err(|e| anyhow!(e.unwrap_or_else(|| "macOS did not list the displays".into())))?;
-    let displays = unsafe { content.0.displays() };
-    displays
-        .iter()
-        .find(|display| unsafe { display.displayID() } == wanted)
-        .context("this display is not available")
+    Ok(content.0)
 }
 
 enum StreamEvent {

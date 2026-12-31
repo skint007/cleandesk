@@ -889,6 +889,8 @@ dependencies = [
  "if-addrs",
  "postcard",
  "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

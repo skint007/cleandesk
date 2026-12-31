@@ -233,6 +233,12 @@ orange while controlling. Hover over an icon to see what it does.
 
 If the computer has more than one screen, the bar has a list to choose from.
 
+While someone is connected, a red outline goes around the screen that they see, in every mode, so that whoever sits
+there always notices. Clicks go through it. If the viewer is installed on that computer, its settings there have the
+color and thickness, under "Connection and profile". Whoever is connected cannot change them. The outline is not in the
+picture that the viewer gets on KDE, Windows and Macs. On other Linux desktops it is, and those without the layer shell
+protocol show none. It does not show on the lock screen, except where Windows asks for the password.
+
 While someone is connected, the computer and its screen do not go to sleep by themselves, also if they only watch or
 copy files. Afterwards, the computer's own settings apply again. Someone there can still put it to sleep. On Linux,
 the desktop has to have the Inhibit portal, as KDE does.

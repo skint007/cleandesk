@@ -7,11 +7,13 @@ mod files;
 pub mod keys;
 mod messages;
 pub mod net;
+mod outline;
 mod secret;
 mod wire;
 
 pub use files::write_private;
 pub use messages::*;
+pub use outline::Outline;
 pub use secret::{Kind, Secret};
 pub use wire::{CONTROL_LIMIT, SESSION_LIMIT, VIDEO_LIMIT, read_msg, write_msg};
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cleandesk_proto::net::{VersionMismatch, server_address};
 use cleandesk_proto::{
-    Device, Kind, Person, PersonId, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings,
+    Device, Kind, Outline, Person, PersonId, Purpose, Secret, ServerInfo, ServerSetting, ServerSettings,
     ViewerToServer,
 };
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, vec2};
@@ -115,11 +115,15 @@ pub(super) struct State {
     person: Option<PersonId>,
     system: System,
     unattended: bool,
+    /// Around this computer's screen while someone is connected to it, and what of that is saved.
+    outline: Outline,
+    saved_outline: Outline,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { person: None, system: System::Linux, unattended: false }
+        let outline = Outline::default();
+        Self { person: None, system: System::Linux, unattended: false, outline, saved_outline: outline }
     }
 }
 
@@ -164,7 +168,8 @@ impl App {
 
     pub(super) fn open_settings(&mut self, page: Page) {
         self.page = Some(page);
-        self.pages = State::default();
+        let outline = Outline::load(&Settings::outline_path(&self.settings_path)).unwrap_or_default();
+        self.pages = State { outline, saved_outline: outline, ..State::default() };
         self.notice = None;
         self.form = Form::new(self.settings.as_ref());
     }
@@ -410,6 +415,29 @@ impl App {
         option(ui, "Keep the bar open", explanation, true, &mut settings.pin_bar);
         if changed {
             self.save_settings();
+        }
+        self.show_outline(ui);
+    }
+
+    /// The agent on this computer reads this whenever a session starts.
+    fn show_outline(&mut self, ui: &mut Ui) {
+        const ROOM: f32 = 220.0;
+        settings_start(ui, "When someone connects to this computer");
+        let explanation = "Goes around the screen that they see, so that you always notice. They do not see it on most computers";
+        let State { outline, saved_outline, .. } = &mut self.pages;
+        labelled_setting(ui, "Color of the outline", explanation, ROOM, |ui| {
+            ui.color_edit_button_srgb(&mut outline.color)
+        });
+        let explanation = "Changes count from the next session on";
+        labelled_setting(ui, "Thickness of the outline", explanation, ROOM, |ui| {
+            ui.add(egui::Slider::new(&mut outline.thickness, Outline::THICKNESS))
+        });
+        // Not with every step while it is dragged.
+        if outline != saved_outline && !ui.input(|i| i.pointer.any_down()) {
+            *saved_outline = *outline;
+            if let Err(e) = outline.save(&Settings::outline_path(&self.settings_path)) {
+                self.notice = Some(format!("The outline was not saved: {e:#}"));
+            }
         }
     }
 
