@@ -11,6 +11,7 @@ use cleandesk_proto::{
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
+use crate::chat::Chat;
 use crate::desktop::{Answer, Caller};
 use crate::flow::Flow;
 use crate::{Agent, Offer, lock, sound, video};
@@ -106,6 +107,7 @@ async fn session(
         () = agent.door.closed() => return Ok(CLOSED),
     };
     let mut ended = agent.ended.subscribe();
+    let mut open_chat = agent.chat.subscribe();
     let (number, _connected) = agent.show_connected(caller.who());
     let _notice = agent.backend.announce(caller).await;
     // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
@@ -113,6 +115,7 @@ async fn session(
         bail!("someone at the computer now wants to be asked first");
     }
     let (files, allowed) = agent.files.allow();
+    let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
     tx.send(AgentToViewer::Started { files }).await?;
 
     let mut pointer = desktop.screens.pointer.clone();
@@ -147,6 +150,11 @@ async fn session(
                         desktop.screens.select(screen as usize);
                     }
                     Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
+                    Some(ViewerToAgent::Chat { id, text }) => {
+                        if let Some(answer) = chat.show(id, text) {
+                            let _ = tx.send(answer).await;
+                        }
+                    }
                     Some(ViewerToAgent::LockInput(lock)) => desktop.lock.set(lock),
                     Some(
                         ViewerToAgent::Ping
@@ -158,6 +166,14 @@ async fn session(
                 },
                 text = desktop.clipboard.copied() => {
                     let _ = tx.send(AgentToViewer::Clipboard(text)).await;
+                }
+                news = chat.news() => {
+                    let _ = tx.send(news).await;
+                }
+                Ok(()) = open_chat.changed() => {
+                    if *open_chat.borrow_and_update() == number {
+                        chat.open();
+                    }
                 }
                 (all, shown) = desktop.screens.changed() => {
                     let _ = tx.send(AgentToViewer::Screens { all, selected: shown as u32 }).await;

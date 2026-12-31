@@ -1,13 +1,16 @@
 //! A connection to one computer: video in, input out.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use cleandesk_chat::{History, Message, Pace, State};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, Cursor, InputEvent, InputLock, Lockable, Mark, SESSION_VERSION, Screen,
-    Secret, VIDEO_LIMIT, ViewerToAgent, shortened,
+    AgentToViewer, CLIPBOARD_LIMIT, ChatText, Cursor, InputEvent, InputLock, Lockable, Mark, SESSION_VERSION,
+    Screen, Secret, VIDEO_LIMIT, ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
 use openh264::decoder::Decoder;
@@ -65,6 +68,9 @@ pub struct Session {
     shared: Arc<Mutex<Shared>>,
     input: mpsc::UnboundedSender<InputEvent>,
     messages: mpsc::UnboundedSender<ViewerToAgent>,
+    chat: Arc<Mutex<History>>,
+    /// Counts what we have written there.
+    written: Cell<u32>,
     task: tokio::task::AbortHandle,
 }
 
@@ -85,22 +91,30 @@ impl Session {
         }));
         let (input, input_rx) = mpsc::unbounded_channel();
         let (messages, messages_rx) = mpsc::unbounded_channel();
+        let chat = Arc::new(Mutex::new(History::default()));
         let task = tokio::spawn({
-            let (shared, address) = (shared.clone(), address.clone());
+            let (shared, chat, address) = (shared.clone(), chat.clone(), address.clone());
             async move {
                 let channels = Channels { input: input_rx, messages: messages_rx };
-                let reason =
-                    match run(&address, ViewerToAgent::Open { ticket, name }, channels, &shared, &wake).await
-                    {
-                        Ok(reason) => reason,
-                        Err(e) => format!("{e:#}"),
-                    };
+                let reason = match run(
+                    &address,
+                    ViewerToAgent::Open { ticket, name },
+                    channels,
+                    &shared,
+                    &chat,
+                    &wake,
+                )
+                .await
+                {
+                    Ok(reason) => reason,
+                    Err(e) => format!("{e:#}"),
+                };
                 lock(&shared).phase = Phase::Ended(shortened(reason));
                 wake();
             }
         })
         .abort_handle();
-        Self { address, shared, input, messages, task }
+        Self { address, shared, input, messages, chat, written: Cell::new(0), task }
     }
 
     pub fn phase(&self) -> Phase {
@@ -146,6 +160,19 @@ impl Session {
     /// Shows something on top of the computer's screen.
     pub fn mark(&self, mark: Mark) {
         let _ = self.messages.send(ViewerToAgent::Mark(mark));
+    }
+
+    /// Writes to whoever is at the computer.
+    pub fn send_chat(&self, text: ChatText) {
+        let id = self.written.get();
+        self.written.set(id.wrapping_add(1));
+        self.chat().add(Message { id, own: true, text: text.clone(), state: State::Sent });
+        let _ = self.messages.send(ViewerToAgent::Chat { id, text });
+    }
+
+    /// What was written so far. New messages wait for as long as the result is held.
+    pub fn chat(&self) -> MutexGuard<'_, History> {
+        lock(&self.chat)
     }
 
     /// Where the pointer is on the shown screen, as in [`InputEvent::PointerMove`]. `None` if it is not
@@ -209,6 +236,7 @@ async fn run(
     open: ViewerToAgent,
     mut channels: Channels,
     shared: &Arc<Mutex<Shared>>,
+    chat: &Mutex<History>,
     wake: &Wake,
 ) -> Result<String> {
     let (mut reader, writer) = net::open(address, SESSION_VERSION, &open).await?;
@@ -226,6 +254,7 @@ async fn run(
         }
     });
 
+    let mut pace = Pace::receiving();
     let read_loop = async {
         loop {
             let phase = match read_live(&mut reader, VIDEO_LIMIT).await? {
@@ -261,6 +290,18 @@ async fn run(
                 }
                 AgentToViewer::Cursor(cursor) => {
                     lock(shared).cursor = cursor;
+                    wake();
+                    continue;
+                }
+                AgentToViewer::Chat(text) => {
+                    if !text.is_empty() && pace.take(Instant::now()) {
+                        lock(chat).add(Message { id: 0, own: false, text, state: State::Shown });
+                        wake();
+                    }
+                    continue;
+                }
+                AgentToViewer::ChatAnswer { id, problem } => {
+                    lock(chat).answer(id, problem);
                     wake();
                     continue;
                 }

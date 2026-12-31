@@ -3,6 +3,7 @@
 //! Every connection is plain TCP carrying length-prefixed postcard messages. Encryption comes from
 //! Tailscale, which is why the listeners bind to the tailnet address by default (see [`net`]).
 
+mod chat;
 mod files;
 pub mod keys;
 mod messages;
@@ -11,6 +12,7 @@ mod outline;
 mod secret;
 mod wire;
 
+pub use chat::{ChatProblem, ChatText};
 pub use files::write_private;
 pub use messages::*;
 pub use outline::Outline;

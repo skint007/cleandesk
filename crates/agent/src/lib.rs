@@ -1,6 +1,7 @@
 //! Runs on a computer that can be controlled. Stays connected to the server so the directory shows
 //! it as online, and accepts sessions directly from viewers the server has vouched for.
 
+pub mod chat;
 mod config;
 pub mod desktop;
 mod door;
@@ -60,6 +61,8 @@ pub(crate) struct Agent {
     sessions: AtomicU64,
     /// The session that someone at the computer wants to end.
     pub ended: watch::Sender<u64>,
+    /// The session whose chat someone at the computer wants to see. Also sent if it is the same again.
+    pub chat: watch::Sender<u64>,
     pub files: files::Files,
     pub sound: sound::Turns,
     /// Held while someone is asked whether to quit.
@@ -82,6 +85,7 @@ impl Agent {
     fn choose(&self, choice: Choice) {
         match choice {
             Choice::Disconnect(session) => _ = self.ended.send_replace(session),
+            Choice::Chat(session) => _ = self.chat.send_replace(session),
             Choice::Access(access) => self.door.choose(access),
             Choice::AskAgain(number) => self.door.ask_again(|person| person.number == number),
             Choice::OpenViewer => desktop::viewer::open(None),
@@ -169,6 +173,7 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         door,
         sessions: AtomicU64::new(0),
         ended: watch::Sender::new(0),
+        chat: watch::Sender::new(0),
         backend,
         offers: Mutex::default(),
         active: Mutex::default(),

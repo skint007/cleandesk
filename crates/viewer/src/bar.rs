@@ -40,6 +40,7 @@ const VIEWING: Color32 = Color32::from_rgb(29, 98, 184);
 const POINTING: Color32 = Color32::from_rgb(122, 79, 192);
 const CONTROLLING: Color32 = Color32::from_rgb(184, 95, 23);
 const PAUSED: Color32 = Color32::from_rgb(242, 184, 75);
+const UNREAD: Color32 = Color32::from_rgb(90, 165, 255);
 const LEAVING: Color32 = Color32::from_rgb(168, 50, 45);
 
 /// What the user's mouse and keyboard do to the other computer.
@@ -177,6 +178,9 @@ pub(crate) struct Status<'a> {
     pub show_files: bool,
     /// How many files are being copied, and what part of them is done.
     pub copying: Option<(usize, f32)>,
+    pub show_chat: bool,
+    /// There are messages that the user has not seen.
+    pub unread: bool,
     pub sound: bool,
     /// From 0 to 1.
     pub volume: f32,
@@ -188,6 +192,7 @@ pub(crate) enum Action {
     Leave,
     ToggleFullScreen,
     ToggleFiles,
+    ToggleChat,
     ToggleSound,
     SetVolume(f32),
     SetMode(Mode),
@@ -276,7 +281,7 @@ impl Bar {
         }
         let shown = ctx.animate_bool_with_time(egui::Id::unique("bar"), self.visibility.open, 0.15);
         if status.active && shown < 1.0 {
-            paint_line(ctx, picture, status.mode.color());
+            paint_line(ctx, picture, status.mode.color(), status.unread);
         }
         if shown == 0.0 {
             return None;
@@ -493,14 +498,18 @@ fn color_button(ui: &mut Ui, color: MarkColor, chosen: bool) -> Response {
     response.on_hover_text(&name)
 }
 
-/// Says what the mode is while the bar is hidden.
-fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32) {
+/// Says what the mode is while the bar is hidden, and whether there is something to read.
+fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32, unread: bool) {
     let width = (picture.width() * 0.19).clamp(100.0, 220.0);
     let line = Rect::from_min_size(picture.center_top() - vec2(width / 2.0, 0.0), vec2(width, 4.0));
     let corners = CornerRadius { sw: 4, se: 4, ..CornerRadius::ZERO };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("mode line")));
     painter.rect_filled(line.expand(1.0), corners, Color32::from_black_alpha(90));
     painter.rect_filled(line, corners, color);
+    if unread {
+        let below = line.center_bottom() + vec2(0.0, 7.0);
+        painter.circle(below, 5.0, UNREAD, Stroke::new(1.5, Color32::from_black_alpha(160)));
+    }
 }
 
 fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit, room: f32) -> Option<Action> {
@@ -546,6 +555,9 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         }
         if Clicks::on("files", &files_button(ui, status)) {
             action = Some(Action::ToggleFiles);
+        }
+        if Clicks::on("chat", &chat_button(ui, status)) {
+            action = Some(Action::ToggleChat);
         }
         action = sound_buttons(ui, status).or(action);
         toggles(ui, status.mode == Mode::Controlling, options);
@@ -650,6 +662,17 @@ fn files_button(ui: &mut Ui, status: &Status) -> Response {
         ui.painter().rect_filled(done, 1.5, Color32::from_rgb(90, 165, 255));
     }
     files
+}
+
+fn chat_button(ui: &mut Ui, status: &Status) -> Response {
+    let tip = if status.unread { "Chat: there is a new message" } else { "Chat: write to the other person" };
+    let look = if status.show_chat { Look::On } else { Look::Plain };
+    let chat = button(ui, icons::CHAT, look, tip);
+    if status.unread {
+        let dot = chat.rect.right_top() + vec2(-8.0, 8.0);
+        ui.painter().circle(dot, 5.0, UNREAD, Stroke::new(2.0, BACKGROUND));
+    }
+    chat
 }
 
 /// Turns the sound on and off, and has a list with the volume next to that.

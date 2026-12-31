@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Secret;
+use crate::{ChatProblem, ChatText, Secret};
 
 pub type DeviceId = String;
 /// Stays the same for as long as someone has access, and is never used again. Names can be.
@@ -330,6 +330,11 @@ pub enum ViewerToAgent {
     /// Whether the computer's own keyboard and mouse should do nothing. Off until the viewer asks for it, which it only
     /// does while controlling. Answered with [`AgentToViewer::Lock`], which says what really happened.
     LockInput(bool),
+    /// Answered with [`AgentToViewer::ChatAnswer`], which has the same number.
+    Chat {
+        id: u32,
+        text: ChatText,
+    },
     /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
     /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
     Files {
@@ -375,6 +380,14 @@ pub enum AgentToViewer {
     Cursor(Cursor),
     /// Sent once it is known what can be locked, and after every change.
     Lock(InputLock),
+    /// The person at the computer has written this. Whoever controls the computer can do that too, so nothing may
+    /// depend on it.
+    Chat(ChatText),
+    /// Whether a [`ViewerToAgent::Chat`] is visible at the computer now.
+    ChatAnswer {
+        id: u32,
+        problem: Option<ChatProblem>,
+    },
     /// The session is over; the connection closes after this.
     Ended(String),
 }

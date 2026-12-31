@@ -63,7 +63,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use anyhow::Result;
-use cleandesk_proto::InputEvent;
+use cleandesk_proto::{ChatProblem, InputEvent};
 pub use clipboard::Clipboard;
 pub(crate) use clipboard::ClipboardBackend;
 pub use input_lock::InputLock;
@@ -74,6 +74,8 @@ use sound::Sound;
 pub use test_pattern::OwnKeyboard;
 use tokio::sync::{mpsc, watch};
 use tray::Tray;
+
+use crate::chat::window::{Start, Window};
 
 /// Holds the newest frame. Closes when capture ends.
 pub type Frames = watch::Receiver<Option<Arc<Frame>>>;
@@ -245,6 +247,14 @@ impl Backend {
         match self {
             Self::Native => native::confirm_quit(&quit_question(name)).await,
             Self::TestPattern { answer, .. } => Ok(*answer != Answer::No),
+        }
+    }
+
+    /// Opens the window for the chat.
+    pub(crate) fn chat_window(&self, start: Start) -> Result<Window, ChatProblem> {
+        match self {
+            Self::Native => Window::open(start),
+            Self::TestPattern { .. } => Ok(test_pattern::chat_window(start)),
         }
     }
 

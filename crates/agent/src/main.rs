@@ -93,6 +93,9 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     Files,
+    /// Used by the agent, to show the chat to whoever is at the computer
+    #[command(hide = true)]
+    Chat,
 }
 
 fn main() -> Result<()> {
@@ -129,6 +132,7 @@ fn main() -> Result<()> {
         // Their output goes to the agent, so nothing may be logged there.
         #[cfg(windows)]
         Command::Clipboard | Command::Files => {}
+        Command::Chat => {}
         Command::Run { log_file: Some(path), .. } => {
             let log = open_log(path).with_context(|| format!("opening {}", path.display()))?;
             log_to(log);
@@ -136,6 +140,10 @@ fn main() -> Result<()> {
         _ => tracing_subscriber::fmt().init(),
     }
     let runtime = tokio::runtime::Runtime::new()?;
+    if matches!(cli.command, Command::Chat) {
+        // On the main thread, where a Mac wants its windows.
+        cleandesk_agent::chat::window::run(&runtime)?;
+    }
     #[cfg(target_os = "macos")]
     if matches!(cli.command, Command::Run { test_pattern: false, .. }) {
         runtime.spawn(async {
@@ -232,7 +240,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Files => cleandesk_agent::files::helper::run().await?,
         #[cfg(windows)]
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
-        Command::Start => unreachable!("handled in main"),
+        Command::Start | Command::Chat => unreachable!("handled in main"),
     }
     Ok(())
 }

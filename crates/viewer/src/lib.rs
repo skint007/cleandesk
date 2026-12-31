@@ -2,6 +2,7 @@
 
 pub mod app;
 mod bar;
+mod chat_panel;
 mod clipboard;
 pub mod directory;
 mod drawing;
