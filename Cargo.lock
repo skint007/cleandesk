@@ -816,6 +816,7 @@ dependencies = [
  "ashpd",
  "block2 0.6.2",
  "clap",
+ "cleandesk-chat",
  "cleandesk-clipboard",
  "cleandesk-files",
  "cleandesk-proto",
@@ -823,6 +824,7 @@ dependencies = [
  "cleandesk-update",
  "dirs",
  "dispatch2",
+ "eframe",
  "epaint_default_fonts",
  "futures-util",
  "gethostname",
@@ -849,7 +851,18 @@ dependencies = [
  "wayland-protocols-wlr",
  "windows-service",
  "windows-sys 0.101.0",
+ "winit",
+ "x11rb",
  "zbus 6.11.1",
+]
+
+[[package]]
+name = "cleandesk-chat"
+version = "0.5.0"
+dependencies = [
+ "cleandesk-proto",
+ "egui",
+ "serde",
 ]
 
 [[package]]
@@ -962,6 +975,7 @@ dependencies = [
  "anyhow",
  "clap",
  "cleandesk-agent",
+ "cleandesk-chat",
  "cleandesk-clipboard",
  "cleandesk-files",
  "cleandesk-proto",

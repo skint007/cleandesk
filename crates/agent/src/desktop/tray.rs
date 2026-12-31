@@ -44,6 +44,8 @@ pub enum Choice {
     AskAgain(u64),
     /// End the session with this number.
     Disconnect(u64),
+    /// Write to whoever is connected in the session with this number.
+    Chat(u64),
     /// Show the window of the viewer.
     OpenViewer,
     /// End the agent until the next login, or until someone starts it again.
@@ -94,6 +96,8 @@ impl Status {
         let mut menu = vec![Entry::Text(self.title())];
         if let Some((session, name)) = &self.connected {
             let (label, choice) = (format!("Disconnect {name}"), Some(Choice::Disconnect(*session)));
+            menu.push(Entry::Action { label, chosen: None, choice });
+            let (label, choice) = (format!("Write to {name}"), Some(Choice::Chat(*session)));
             menu.push(Entry::Action { label, chosen: None, choice });
         }
         if self.viewer {
@@ -202,10 +206,11 @@ mod tests {
         status.connected = Some((7, "Anna".into()));
         assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
         assert_eq!(choices(&status)[0], ("Disconnect Anna".into(), None, Some(Choice::Disconnect(7))));
+        assert_eq!(choices(&status)[1], ("Write to Anna".into(), None, Some(Choice::Chat(7))));
         // Only where there is something to open.
         assert!(choices(&status).iter().all(|(_, _, choice)| *choice != Some(Choice::OpenViewer)));
         status.viewer = true;
-        assert_eq!(choices(&status)[1], ("Open CleanDesk".into(), None, Some(Choice::OpenViewer)));
+        assert_eq!(choices(&status)[2], ("Open CleanDesk".into(), None, Some(Choice::OpenViewer)));
         status.always_allowed.push(Allowed { number: 4, id: "b".into(), name: "Ben".into() });
         let stop = ("Stop always allowing Ben".into(), None, Some(Choice::AskAgain(4)));
         let choices = choices(&status);

@@ -8,6 +8,7 @@ edition = "2024"
 
 [workspace.dependencies]
 cleandesk-proto = { path = "crates/proto" }
+cleandesk-chat = { path = "crates/chat" }
 cleandesk-clipboard = { path = "crates/clipboard" }
 cleandesk-files = { path = "crates/files" }
 cleandesk-service = { path = "crates/service" }

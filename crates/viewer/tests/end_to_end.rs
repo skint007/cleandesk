@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_agent::desktop::{Answer, Backend};
+use cleandesk_chat::State;
 use cleandesk_proto::net;
 use cleandesk_proto::{
-    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Cursor, DIRECTORY_VERSION, Device, FileRequest,
-    InputEvent, Login, LoginReply, Mark, MarkColor, Purpose, SESSION_VERSION, Secret, ServerSetting,
-    ServerSettings, ServerToAgent, ServerToViewer, Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys,
-    read_msg, write_msg,
+    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, ChatProblem, ChatText, Cursor, DIRECTORY_VERSION,
+    Device, FileRequest, InputEvent, Login, LoginReply, Mark, MarkColor, Purpose, SESSION_VERSION, Secret,
+    ServerSetting, ServerSettings, ServerToAgent, ServerToViewer, Shape, VIDEO_LIMIT, ViewerToAgent,
+    ViewerToServer, keys, read_msg, write_msg,
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event, join};
@@ -399,6 +400,37 @@ async fn switching_screens() {
     until("the first screen", || session.take_picture().is_some_and(|p| p.image.resolution() == [1280, 720]))
         .await;
     assert_eq!(session.screens().selected, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_messages_arrive_or_are_refused() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, ticket, "Anna".into(), wake());
+    until("the session", || session.phase() == Phase::Active).await;
+    let states = || session.chat().iter().filter(|m| m.own).map(|m| m.state).collect::<Vec<_>>();
+    let answered = || states().iter().all(|state| *state != State::Sent);
+
+    // The simulated person closes the window after the first one, and answers the second.
+    for text in ["close", "hello"] {
+        session.send_chat(ChatText::from(text.to_owned()));
+        until("the answer", answered).await;
+    }
+    until("what they wrote", || session.chat().received() == 1).await;
+    assert_eq!(session.chat().iter().next_back().unwrap().text.as_str(), "remote Anna hello");
+    assert_eq!(states(), [State::Shown; 2]);
+
+    // Far more than anybody can type. The rest is not lost in silence, and the session goes on.
+    for number in 0..100 {
+        session.send_chat(ChatText::from(number.to_string()));
+    }
+    until("all answers", answered).await;
+    let refused = states().iter().filter(|s| **s == State::Failed(ChatProblem::TooFast)).count();
+    assert!((60..100).contains(&refused), "{refused}");
+    let frames = session.frames();
+    until("more frames", || session.frames() > frames + 5).await;
 }
 
 /// Waits until every transfer is over and returns how they ended.

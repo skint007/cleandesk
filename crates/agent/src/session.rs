@@ -11,6 +11,7 @@ use cleandesk_proto::{
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
+use crate::chat::Chat;
 use crate::desktop::{Answer, Caller};
 use crate::flow::Flow;
 use crate::{Agent, Offer, lock, video};
@@ -110,6 +111,8 @@ async fn session(
         bail!("someone at the computer now wants to be asked first");
     }
     let (files, _allowed) = agent.files.allow();
+    let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
+    let mut open_chat = agent.chat.subscribe();
     tx.send(AgentToViewer::Started { files }).await?;
 
     let mut pointer = desktop.screens.pointer.clone();
@@ -144,11 +147,24 @@ async fn session(
                         desktop.screens.select(screen as usize);
                     }
                     Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
+                    Some(ViewerToAgent::Chat { id, text }) => {
+                        if let Some(answer) = chat.show(id, text) {
+                            let _ = tx.send(answer).await;
+                        }
+                    }
                     Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                     None => break Ok("the viewer left"),
                 },
                 text = desktop.clipboard.copied() => {
                     let _ = tx.send(AgentToViewer::Clipboard(text)).await;
+                }
+                news = chat.news() => {
+                    let _ = tx.send(news).await;
+                }
+                Ok(()) = open_chat.changed() => {
+                    if *open_chat.borrow_and_update() == number {
+                        chat.open();
+                    }
                 }
                 (all, shown) = desktop.screens.changed() => {
                     let _ = tx.send(AgentToViewer::Screens { all, selected: shown as u32 }).await;

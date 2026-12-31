@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
-use cleandesk_proto::{Cursor, InputEvent, Screen};
+use cleandesk_proto::{CONTROL_LIMIT, ChatText, Cursor, InputEvent, Screen, read_msg, write_msg};
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc;
 
 use super::marks::{Marks, Scene};
 use super::{Caller, Clipboard, Desktop, Frame, Screens};
+use crate::chat::window::{FromWindow, START_LIMIT, Start, ToWindow, Window};
 use crate::video::frame_channel;
 
 const SIZES: [(usize, usize); 2] = [(1280, 720), (800, 600)];
@@ -69,6 +70,36 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
         }
     });
     Desktop { frames, input, clipboard, screens: screens_side, marks }
+}
+
+/// Nothing to see. It says that it shows every message, and makes it look as if someone there answers each new one with
+/// the same text, with "remote" and the name of the viewer in front. After "close", they close it.
+pub fn chat_window(start: Start) -> Window {
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (mut input, mut output) = tokio::io::split(theirs);
+    tokio::spawn(async move {
+        let mut start: Start = read_msg(&mut input, START_LIMIT).await?;
+        write_msg(&mut output, &FromWindow::Ready).await?;
+        let mut newest = start.history.pop();
+        for message in start.history {
+            write_msg(&mut output, &FromWindow::Shown(message.id)).await?;
+        }
+        loop {
+            if let Some(message) = newest.take().filter(|message| !message.own) {
+                write_msg(&mut output, &FromWindow::Shown(message.id)).await?;
+                if message.text.as_str() == "close" {
+                    return anyhow::Ok(());
+                }
+                let answer = format!("remote {} {}", start.viewer, message.text.as_str());
+                write_msg(&mut output, &FromWindow::Wrote(ChatText::from(answer))).await?;
+            }
+            if let ToWindow::Show(message) = read_msg(&mut input, CONTROL_LIMIT).await? {
+                newest = Some(message);
+            }
+        }
+    });
+    let (output, input) = tokio::io::split(ours);
+    Window::new(start, input, output, ())
 }
 
 fn blend(frame: &mut Frame, canvas: &Pixmap) {
