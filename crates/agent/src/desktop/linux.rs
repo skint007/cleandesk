@@ -20,12 +20,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use super::linux_awake::Awake;
+use super::linux_lock::LinuxLocker;
 use super::linux_outline::EdgeLayers;
 use super::linux_overlay::{Layers, Overlay};
 use super::marks;
 use super::outline::Outline;
 use super::tray::Tray;
-use super::{Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend};
+use super::{Answer, Caller, Clipboard, Desktop, Frame, InputLock, ScreenId, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,7 +83,8 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });
-    Ok(Desktop { frames, input, clipboard, screens, marks })
+    let lock = InputLock::new(LinuxLocker { who: caller.who().to_owned() });
+    Ok(Desktop { frames, input, clipboard, screens, marks, lock })
 }
 
 /// Asks the desktop, with the token from the last time if there is one.

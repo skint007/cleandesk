@@ -327,6 +327,9 @@ pub enum ViewerToAgent {
     SelectScreen(u32),
     /// Show something on top of the chosen screen.
     Mark(Mark),
+    /// Whether the computer's own keyboard and mouse should do nothing. Off until the viewer asks for it, which it only
+    /// does while controlling. Answered with [`AgentToViewer::Lock`], which says what really happened.
+    LockInput(bool),
     /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
     /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
     Files {
@@ -363,8 +366,28 @@ pub enum AgentToViewer {
     Pointer(Option<(u16, u16)>),
     /// What the pointer looks like, after every change. It starts as [`Cursor::Arrow`].
     Cursor(Cursor),
+    /// Sent once it is known what can be locked, and after every change.
+    Lock(InputLock),
     /// The session is over; the connection closes after this.
     Ended(String),
+}
+
+/// Whether the keyboard and mouse of the computer itself do nothing, so that only the viewer's count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputLock {
+    pub can: Lockable,
+    /// What is the case, not what the viewer has asked for.
+    pub locked: bool,
+    /// Why they are not locked, if that is not what the viewer wanted.
+    pub reason: Option<String>,
+}
+
+/// What can be locked on a computer. The texts say why not everything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lockable {
+    KeyboardAndMouse,
+    OnlyMouse(String),
+    Nothing(String),
 }
 
 /// Shapes of the pointer that every system has. Any other one counts as the arrow.

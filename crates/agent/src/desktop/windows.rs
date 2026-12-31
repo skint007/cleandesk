@@ -25,11 +25,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::outline::Outline;
 use super::tray::Tray;
 use super::windows_awake::Awake;
+use super::windows_lock::WindowsLocker;
 use super::windows_notice::{self, Shown};
 use super::windows_outline::EdgeWindows;
 use super::windows_overlay::Overlay;
 use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, clipboard_helper, marks,
+    Answer, Caller, Clipboard, Desktop, Frame, InputLock, ScreenId, Screens, ScreensBackend,
+    clipboard_helper, marks,
 };
 use crate::video::frame_channel;
 
@@ -70,7 +72,8 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     })?;
     let (clipboard, backend) = Clipboard::new();
     clipboard_helper::start(backend);
-    Ok(Desktop { frames, input, clipboard, screens, marks })
+    let lock = InputLock::new(WindowsLocker { who: caller.who().to_owned() });
+    Ok(Desktop { frames, input, clipboard, screens, marks, lock })
 }
 
 pub fn show_tray(tray: Tray) {
@@ -120,8 +123,8 @@ impl Default for InputDesktop {
 }
 
 impl InputDesktop {
-    /// The desktop that has the display and its name, unless that is the one that we follow already.
-    fn other(&self) -> Option<(HDESK, Vec<u16>)> {
+    /// The desktop that has the display, and its name.
+    fn front() -> Option<(HDESK, Vec<u16>)> {
         unsafe {
             let handle = OpenInputDesktop(0, FALSE, GENERIC_ALL);
             if handle.is_null() {
@@ -132,12 +135,34 @@ impl InputDesktop {
             let bytes = size_of_val(name.as_slice()) as u32;
             let named =
                 GetUserObjectInformationW(handle, UOI_NAME, name.as_mut_ptr().cast(), bytes, null_mut());
-            if named == 0 || name == self.name {
+            if named == 0 {
                 CloseDesktop(handle);
                 return None;
             }
             Some((handle, name))
         }
+    }
+
+    /// The same, unless that is the one that we follow already.
+    fn other(&self) -> Option<(HDESK, Vec<u16>)> {
+        let (handle, name) = Self::front()?;
+        if name == self.name {
+            unsafe { CloseDesktop(handle) };
+            return None;
+        }
+        Some((handle, name))
+    }
+
+    /// Whether the one that we follow still has the display. If Windows does not say, it does not.
+    pub fn is_in_front(&self) -> bool {
+        let Some((handle, name)) = Self::front() else { return false };
+        unsafe { CloseDesktop(handle) };
+        name == self.name
+    }
+
+    /// Whether the one that we follow is where the programs are.
+    pub fn is_normal(&self) -> bool {
+        String::from_utf16_lossy(&self.name).trim_end_matches('\0').eq_ignore_ascii_case("Default")
     }
 
     /// Whether [`Self::follow`] has something to do. A thread that has windows cannot follow.
@@ -177,7 +202,7 @@ impl Drop for InputDesktop {
 }
 
 /// Where the screens are on the desktop that they form together, from left to right.
-fn screen_areas() -> Vec<(ScreenId, RECT)> {
+pub(super) fn screen_areas() -> Vec<(ScreenId, RECT)> {
     unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, area: *mut RECT, list: LPARAM) -> i32 {
         // SAFETY: Windows passes a valid area, and `list` is the vector below.
         unsafe { (*(list as *mut Vec<(ScreenId, RECT)>)).push((screen_id(monitor), *area)) };

@@ -454,7 +454,7 @@ fn place_on(canvas: &Pixmap) -> impl Fn(&Point) -> (f32, f32) + use<> {
 }
 
 /// The outline of a name, starting at the origin of its baseline, and how wide it is.
-fn label(font: &FontRef<'static>, name: &str, scale: f32) -> (Option<Path>, f32) {
+pub(super) fn label(font: &FontRef<'static>, name: &str, scale: f32) -> (Option<Path>, f32) {
     let size = PxScale::from(16.0 * scale);
     let scaled = font.as_scaled(size);
     let factor = scaled.h_scale_factor();
@@ -649,7 +649,7 @@ impl Item {
     }
 }
 
-fn paint(color: Color) -> Paint<'static> {
+pub(super) fn paint(color: Color) -> Paint<'static> {
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;

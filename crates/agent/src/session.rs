@@ -51,6 +51,8 @@ pub(crate) async fn serve(
                 break;
             }
         }
+        // The session ends now, also if the rest takes a moment.
+        drop(incoming_tx);
         // Keep reading for a moment after the session is over. Closing a socket that has unread data
         // resets the connection, and the viewer would miss the reason it ended.
         let drain = async { while read_live::<ViewerToAgent>(&mut reader, SESSION_LIMIT).await.is_ok() {} };
@@ -144,6 +146,7 @@ async fn session(
                         desktop.screens.select(screen as usize);
                     }
                     Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
+                    Some(ViewerToAgent::LockInput(lock)) => desktop.lock.set(lock),
                     Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
                     None => break Ok("the viewer left"),
                 },
@@ -154,6 +157,9 @@ async fn session(
                     let _ = tx.send(AgentToViewer::Screens { all, selected: shown as u32 }).await;
                     // The viewer forgets where the pointer was, because that was on the screen before.
                     pointer.mark_changed();
+                }
+                lock = desktop.lock.changed() => {
+                    let _ = tx.send(AgentToViewer::Lock(lock)).await;
                 }
                 moved = next_change(&mut pointer, next_pointer) => {
                     next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
@@ -188,6 +194,9 @@ async fn session(
         _ = ended.wait_for(|ended| *ended == number) => Ok("the session was ended at the computer"),
         reason = work => reason,
     };
+    // Before anything else, because whoever sits there needs their keyboard and mouse back. Nobody else can connect
+    // before that either.
+    desktop.lock.end().await;
     flow.close();
     for event in held.track(InputEvent::ReleaseAll) {
         let _ = desktop.input.send(event).await;

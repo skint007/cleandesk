@@ -22,7 +22,7 @@ pub use wire::{CONTROL_LIMIT, SESSION_LIMIT, VIDEO_LIMIT, read_msg, write_msg};
 pub const DIRECTORY_VERSION: u16 = 3;
 /// The same for the messages between viewer and agent. Separate, so that a new feature in sessions
 /// does not need a new server.
-pub const SESSION_VERSION: u16 = 6;
+pub const SESSION_VERSION: u16 = 7;
 
 /// Says that a connection to the server is for updates, in place of [`DIRECTORY_VERSION`]. Programs of every
 /// version have to be able to get a newer one, so neither this nor [`UpdateRequest`] may ever change.
