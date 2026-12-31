@@ -4,11 +4,14 @@ use anyhow::Result;
 use tokio::runtime::Handle;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::native::is_normal_desktop_in_front;
+use super::windows_lock::is_hidden;
 
 /// From the right edge, and from the bottom, where the note is that someone is connected.
 const MARGIN: (i32, i32) = (12, 62);
@@ -46,12 +49,25 @@ impl Corner {
             // Such as on another virtual desktop.
             let mut cloaked = 0u32;
             let attribute = DWMWA_CLOAKED as u32;
-            DwmGetWindowAttribute(window, attribute, (&raw mut cloaked).cast(), size_of::<u32>() as u32);
+            let answer =
+                DwmGetWindowAttribute(window, attribute, (&raw mut cloaked).cast(), size_of::<u32>() as u32);
             is_placed
+                && answer >= 0
                 && IsWindowVisible(window) != 0
                 && IsIconic(window) == 0
                 && cloaked == 0
                 && is_normal_desktop_in_front()
+                && !is_hidden()
+                && has_screen()
         }
+    }
+}
+
+/// Whether the screen of the computer shows our session, and not that of another user.
+fn has_screen() -> bool {
+    let mut ours = 0;
+    // SAFETY: Windows writes one number there.
+    unsafe {
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut ours) != 0 && ours == WTSGetActiveConsoleSessionId()
     }
 }

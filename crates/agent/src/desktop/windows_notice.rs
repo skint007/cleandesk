@@ -17,6 +17,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::native::{check, wide};
@@ -33,25 +34,28 @@ pub(super) struct Form {
     /// From right to left, with their widths. The keyboard goes through them in the same order.
     buttons: Vec<(i32, &'static str, i32)>,
     silence: &'static str,
+    /// See [`Question::only_here`].
+    only_here: bool,
 }
 
 impl Form {
     /// Whether to let someone in.
     pub fn access() -> Self {
         let buttons = vec![(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)];
-        Self { buttons, silence: "Without an answer, nobody is let in." }
+        Self { buttons, silence: "Without an answer, nobody is let in.", only_here: false }
     }
 
     pub fn new(question: &Question) -> Self {
         Self {
             buttons: vec![(IDNO, question.no, 104), (IDYES, question.yes, 104)],
             silence: question.silence,
+            only_here: question.only_here,
         }
     }
 
     /// Not a question.
     fn note() -> Self {
-        Self { buttons: Vec::new(), silence: "" }
+        Self { buttons: Vec::new(), silence: "", only_here: false }
     }
 }
 
@@ -132,7 +136,7 @@ pub(super) fn ask(
         // Does not take the keyboard away. Someone who is typing would answer without having seen it.
         ShowWindow(window.0, SW_SHOWNOACTIVATE);
         MessageBeep(MB_ICONQUESTION);
-        run(&window, ready);
+        run(&window, ready, notice.form.only_here);
     }
     Ok(notice.answer.unwrap_or(Answer::No))
 }
@@ -147,13 +151,13 @@ pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()
             (area.right - frame.0 - margin, area.bottom - frame.1 - margin)
         })?;
         ShowWindow(window.0, SW_SHOWNOACTIVATE);
-        run(&window, ready);
+        run(&window, ready, false);
     }
     Ok(())
 }
 
-/// Handles messages until something is answered or the window is taken away.
-unsafe fn run(window: &Window, ready: oneshot::Sender<u32>) {
+/// Handles messages until something is answered or the window is taken away. `only_here` is that of the form.
+unsafe fn run(window: &Window, ready: oneshot::Sender<u32>, only_here: bool) {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         // Creates the message queue, so that a quit message cannot arrive too early.
@@ -162,6 +166,11 @@ unsafe fn run(window: &Window, ready: oneshot::Sender<u32>) {
             return;
         }
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Here, because Windows no longer knows it by the time that a button tells us.
+            let is_input = matches!(msg.message, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST);
+            if only_here && is_input && is_injected() {
+                continue;
+            }
             if IsDialogMessageW(window.0, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -425,6 +434,14 @@ impl Drop for Notice {
             DeleteObject(self.small_font);
         }
     }
+}
+
+/// Whether the click or key that we have just got from Windows comes from a program, as everything that the viewer does.
+/// Those that help people, such as the keyboard on the screen, count as real ones for Windows.
+fn is_injected() -> bool {
+    let mut source = INPUT_MESSAGE_SOURCE { deviceType: IMDT_UNAVAILABLE, originId: IMO_UNAVAILABLE };
+    // SAFETY: Windows fills it in.
+    unsafe { GetCurrentInputMessageSource(&mut source) != 0 && source.originId == IMO_INJECTED }
 }
 
 unsafe fn fill(dc: HDC, area: &RECT, color: COLORREF) {

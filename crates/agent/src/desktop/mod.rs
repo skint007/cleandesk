@@ -132,6 +132,9 @@ pub(crate) struct Question {
     /// What happens without an answer, which is the same as after a no.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub silence: &'static str,
+    /// The viewer must not be able to say yes. Its input is ignored already, and Windows can tell the difference too.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub only_here: bool,
 }
 
 impl Question {
@@ -143,6 +146,7 @@ impl Question {
             no: "Cancel",
             yes: "Quit",
             silence: "Without an answer, CleanDesk keeps running.",
+            only_here: false,
         }
     }
 
@@ -153,20 +157,20 @@ impl Question {
         let text = format!(
             "{name} wants to talk to you. If you accept, they can hear the microphone of this computer."
         );
-        Self { text, no: "Decline", yes: "Accept", silence: Self::SILENCE }
+        Self { text, no: "Decline", yes: "Accept", silence: Self::SILENCE, only_here: true }
     }
 
     /// Someone has chosen in the tray to talk to `name`, who can click there too.
     pub fn call_to(name: &str) -> Self {
         let text =
             format!("Do you want to talk to {name}? They can then hear the microphone of this computer.");
-        Self { text, no: "Cancel", yes: "Call", silence: Self::SILENCE }
+        Self { text, no: "Cancel", yes: "Call", silence: Self::SILENCE, only_here: true }
     }
 
     /// The microphone was turned off during a call.
     pub fn microphone_again(name: &str) -> Self {
         let text = format!("Turn the microphone of this computer on again? {name} can then hear you.");
-        Self { text, no: "Cancel", yes: "Turn on", silence: Self::SILENCE }
+        Self { text, no: "Cancel", yes: "Turn on", silence: Self::SILENCE, only_here: true }
     }
 }
 
