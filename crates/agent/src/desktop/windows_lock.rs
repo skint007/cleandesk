@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_XBUTTON2};
+use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::input_lock::filter::{Action, Filter};
@@ -60,7 +61,7 @@ impl Locker for WindowsLocker {
         desktop.follow();
         ensure!(desktop.is_normal() && desktop.is_in_front(), ELSEWHERE);
         let mut notes = Notes::new(&self.who);
-        ensure!(notes.update(), "the screen there cannot show how to unlock them");
+        ensure!(notes.update() && !is_hidden(), "the screen there cannot show how to unlock them");
         if over.is_over() {
             return Ok(());
         }
@@ -97,10 +98,21 @@ impl Locker for WindowsLocker {
                 renewed = Instant::now();
                 // The ones before go away once these are there.
                 _hooks = Hooks::set().context("Windows does not allow it any more")?;
-                ensure!(notes.update(), "the screen there does not show how to unlock them any more");
+                ensure!(
+                    notes.update() && !is_hidden(),
+                    "the screen there does not show how to unlock them any more"
+                );
             }
         }
     }
+}
+
+/// Whether a game has the screen for itself, which covers every window, also those in front.
+fn is_hidden() -> bool {
+    let mut state = 0;
+    // SAFETY: Windows writes one number there.
+    let result = unsafe { SHQueryUserNotificationState(&mut state) };
+    result >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN
 }
 
 thread_local! {

@@ -337,7 +337,8 @@ If something keeps the lock or that note from working, they are unlocked, and th
 not possible at all, the padlock is crossed out, and hovering over it says the reason.
 
 - **Windows**: Ctrl+Alt+Del unlocks them too, and so does the question for an administrator. It does not work
-  on the login screen. A touchscreen may keep working.
+  on the login screen or during some fullscreen games. A touchscreen may keep working, and some games may still
+  notice the mouse.
 - **Mac**: it ends when a password field or the lock screen opens, because macOS hides the keyboard from us
   then. The pointer may still move, but clicks do nothing.
 - **Linux**: the user there has to be in the group `input`, and the desktop needs the layer shell protocol, as

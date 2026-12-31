@@ -1008,6 +1008,9 @@ impl Remote {
     fn explain_lock(&mut self, ui: &Ui, rect: Rect) {
         if let Some(reason) = self.session.take_lock_reason() {
             self.unlocked = Some((sentence(&reason), Instant::now()));
+        } else if self.session.lock().is_some_and(|lock| lock.locked) {
+            // They have locked them again.
+            self.unlocked = None;
         }
         if let Some((reason, since)) = &self.unlocked
             && let Some(left) = LOCK_HINT_TIME.checked_sub(since.elapsed())
