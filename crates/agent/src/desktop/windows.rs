@@ -184,7 +184,9 @@ fn report_pointer(screens: &ScreensBackend, id: ScreenId, area: &RECT) {
         known.then_some((position.0.into(), position.1.into())),
         (width.into(), height.into()),
     );
-    screens.report_cursor(if known { shape(info.hCursor) } else { Cursor::default() });
+    // On another screen, it says nothing about this one.
+    let here = known && (0..width).contains(&position.0) && (0..height).contains(&position.1);
+    screens.report_cursor(if here { shape(info.hCursor) } else { Cursor::default() });
 }
 
 /// Programs that use one of the system's cursors all get the same handle.

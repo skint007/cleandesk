@@ -89,6 +89,8 @@ impl Pointer {
                     }
                 }
                 Event::PointerGone => self.position = None,
+                // Lets go of everything there, see `keyboard`. We may not hear of it when that happens here.
+                Event::WindowFocused(false) => self.held.clear(),
                 Event::PointerButton { pos, button, pressed, .. } => {
                     self.position = Some(*pos);
                     // A release belongs to its press, wherever it happens. One from a click on the
@@ -277,6 +279,9 @@ mod tests {
         frame(&mut pointer, &[button(LEFT, true, 5, 500), moved(5, 50)]);
         assert!(pointer.is_there(free));
         frame(&mut pointer, &[button(LEFT, false, 5, 50)]);
+        assert!(!pointer.is_there(free));
+
+        frame(&mut pointer, &[button(LEFT, true, 5, 500), moved(5, 50), Event::WindowFocused(false)]);
         assert!(!pointer.is_there(free));
     }
 

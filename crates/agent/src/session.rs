@@ -113,6 +113,7 @@ async fn session(
     let mut pointer = desktop.screens.pointer.clone();
     let mut next_pointer = tokio::time::Instant::now();
     let mut cursor = desktop.screens.cursor.clone();
+    let mut next_cursor = next_pointer;
 
     let flow = Arc::new(Flow::new());
     let mut encoder = video::spawn(desktop.frames, flow.clone(), tx.clone());
@@ -152,7 +153,7 @@ async fn session(
                     // The viewer forgets where the pointer was, because that was on the screen before.
                     pointer.mark_changed();
                 }
-                moved = pointer_moved(&mut pointer, next_pointer) => {
+                moved = next_change(&mut pointer, next_pointer) => {
                     next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
                     match (moved, tx.try_reserve()) {
                         (Some(at), Ok(slot)) => slot.send(AgentToViewer::Pointer(at)),
@@ -161,9 +162,13 @@ async fn session(
                         (None, _) => {}
                     }
                 }
-                Ok(()) = cursor.changed() => {
-                    let shape = *cursor.borrow_and_update();
-                    let _ = tx.send(AgentToViewer::Cursor(shape)).await;
+                changed = next_change(&mut cursor, next_cursor) => {
+                    next_cursor = tokio::time::Instant::now() + POINTER_INTERVAL;
+                    match (changed, tx.try_reserve()) {
+                        (Some(shape), Ok(slot)) => slot.send(AgentToViewer::Cursor(shape)),
+                        (Some(_), Err(_)) => cursor.mark_changed(),
+                        (None, _) => {}
+                    }
                 }
                 // The encoder may be waiting for the viewer and not notice either of these.
                 () = tx.closed() => break Ok("the viewer stopped receiving"),
@@ -193,17 +198,12 @@ async fn session(
     reason
 }
 
-type Pointer = Option<(u16, u16)>;
-
-/// Waits for a movement, but not less than until `earliest`. Never returns `None` in practice: that
+/// Waits for a change, but not less than until `earliest`. Never returns `None` in practice: that
 /// would mean that the desktop is gone, which ends the session elsewhere.
-async fn pointer_moved(
-    pointer: &mut watch::Receiver<Pointer>,
-    earliest: tokio::time::Instant,
-) -> Option<Pointer> {
+async fn next_change<T: Copy>(value: &mut watch::Receiver<T>, earliest: tokio::time::Instant) -> Option<T> {
     tokio::time::sleep_until(earliest).await;
-    pointer.changed().await.ok()?;
-    Some(*pointer.borrow_and_update())
+    value.changed().await.ok()?;
+    Some(*value.borrow_and_update())
 }
 
 async fn disconnected(incoming: &mut mpsc::Receiver<ViewerToAgent>) {
