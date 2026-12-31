@@ -1,45 +1,50 @@
 //! What the computer plays, from WASAPI. Reading from an output there gives back what it plays ("loopback"). We
 //! never open anything but outputs, so this cannot be a microphone.
 
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use cleandesk_audio::{RATE, Resampler, Sample};
+use anyhow::{Context, Result, anyhow, bail};
+use cleandesk_audio::{Patience, RATE, Resampler, Sample};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat, StreamConfig};
 use tracing::info;
 
 use super::sound::Samples;
 
-/// How long the computer can be without an output, for example while a headset connects.
-const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
-
 pub fn capture(samples: &Samples) -> Result<()> {
-    let mut worked = None::<Instant>;
+    let mut patience = Patience::new(Duration::ZERO);
     while samples.wanted() {
         let (errors_tx, errors) = channel();
-        match open(samples, errors_tx) {
-            Ok(_stream) => {
-                while samples.wanted() {
-                    worked = Some(Instant::now());
-                    match errors.recv_timeout(Duration::from_millis(50)) {
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Ok(e) if matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) => {}
-                        // Usually because there is another output now.
-                        Ok(e) => {
-                            info!("looking for the sound output again: {e}");
-                            break;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            }
-            Err(e) if worked.is_none_or(|worked| worked.elapsed() > GIVE_UP_AFTER) => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        let e = match open(samples, errors_tx) {
+            Ok(_stream) => match run(samples, &errors, &mut patience) {
+                Some(e) => e,
+                None => break,
+            },
+            Err(e) => e,
+        };
+        if patience.is_over() {
+            return Err(e);
         }
+        // Usually because there is another output now.
+        info!("looking for the sound output again: {e:#}");
+        std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
+}
+
+/// Waits until the open stream fails, and returns why. `None` if nobody listens any more.
+fn run(samples: &Samples, errors: &Receiver<cpal::Error>, patience: &mut Patience) -> Option<anyhow::Error> {
+    while samples.wanted() {
+        patience.runs();
+        match errors.recv_timeout(Duration::from_millis(50)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(e) if matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) => {}
+            Ok(e) => return Some(e.into()),
+            Err(RecvTimeoutError::Disconnected) => return Some(anyhow!("the stream ended")),
+        }
+    }
+    None
 }
 
 fn open(samples: &Samples, errors: Sender<cpal::Error>) -> Result<cpal::Stream> {
