@@ -17,6 +17,7 @@ pub mod setup;
 mod sound;
 pub mod update;
 mod video;
+mod window;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
