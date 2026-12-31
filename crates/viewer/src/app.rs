@@ -35,6 +35,8 @@ use settings_page::{Code, Form, Joining, Page, State};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
+/// The same for the lock, which can end while the user looks somewhere else.
+const LOCK_HINT_TIME: Duration = Duration::from_secs(8);
 /// How long a request to the server can take until it is on its way.
 const SEND_TIME: Duration = Duration::from_secs(2);
 /// How long the bar is there at first.
@@ -113,6 +115,8 @@ struct Remote {
     pen: Pen,
     /// When the user last tried to do something that needs control.
     refused: Option<Instant>,
+    /// Why the other computer's keyboard and mouse are not locked, and since when we know.
+    unlocked: Option<(String, Instant)>,
     pointer: Pointer,
     fullscreen: bool,
     bar: Bar,
@@ -622,6 +626,7 @@ impl Remote {
             mode: Mode::Viewing,
             pen: Pen::default(),
             refused: None,
+            unlocked: None,
             pointer: Pointer::default(),
             fullscreen: false,
             bar: Bar::new(),
@@ -700,6 +705,7 @@ impl Remote {
                         }
                         self.explain_mode(ui, rect, &free);
                     }
+                    self.explain_lock(ui, rect);
                 }
                 _ => {
                     ui.centered_and_justified(|ui| {
@@ -733,6 +739,7 @@ impl Remote {
             screens: &screens,
             show_files: self.show_files,
             copying: self.files.as_ref().and_then(Files::copying),
+            lock: self.session.lock(),
         };
         match self.bar.show(ctx, place, &status, options, &mut self.pen) {
             None => {}
@@ -748,10 +755,15 @@ impl Remote {
                 if self.mode == Mode::Pointing {
                     self.pen.put_away(&mut |mark| self.session.mark(mark));
                 }
+                if self.mode == Mode::Controlling {
+                    self.session.lock_input(false);
+                }
                 self.mode = mode;
                 self.refused = None;
             }
             Some(Action::Mark(mark)) => self.session.mark(mark),
+            Some(Action::LockInput(on)) if self.mode == Mode::Controlling => self.session.lock_input(on),
+            Some(Action::LockInput(_)) => self.refused = Some(Instant::now()),
             Some(Action::SelectScreen(screen)) => {
                 self.session.select_screen(screen);
                 self.pointer.await_screen(screen, Instant::now());
@@ -835,15 +847,30 @@ impl Remote {
         self.bar.introduce(left);
         let doing = if self.mode == Mode::Pointing { "pointing" } else { "viewing" };
         let text = format!("You are only {doing}. Click the arrow in the bar above to take control.");
-        let font = egui::FontId::proportional(16.0);
-        let text = ui.painter().layout(text, font, Color32::WHITE, rect.width() - 48.0);
-        let area = Rect::from_center_size(
-            rect.center_top() + vec2(0.0, if self.mode == Mode::Pointing { 130.0 } else { 84.0 }),
-            text.size(),
-        );
-        ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
-        ui.painter().galley(area.min, text, Color32::WHITE);
+        paint_hint(ui, rect, if self.mode == Mode::Pointing { 130.0 } else { 84.0 }, text);
     }
+
+    /// Tells the user when the other computer's keyboard and mouse are not locked although they wanted that.
+    fn explain_lock(&mut self, ui: &Ui, rect: Rect) {
+        if let Some(reason) = self.session.take_lock_reason() {
+            self.unlocked = Some((sentence(&reason), Instant::now()));
+        }
+        if let Some((reason, since)) = &self.unlocked
+            && let Some(left) = LOCK_HINT_TIME.checked_sub(since.elapsed())
+        {
+            ui.ctx().request_repaint_after(left);
+            paint_hint(ui, rect, 180.0, reason.clone());
+        }
+    }
+}
+
+/// Shows a text on top of the picture, this far below its edge.
+fn paint_hint(ui: &Ui, rect: Rect, below: f32, text: String) {
+    let font = egui::FontId::proportional(16.0);
+    let text = ui.painter().layout(text, font, Color32::WHITE, rect.width() - 48.0);
+    let area = Rect::from_center_size(rect.center_top() + vec2(0.0, below), text.size());
+    ui.painter().rect_filled(area.expand2(vec2(12.0, 8.0)), 6.0, Color32::from_black_alpha(210));
+    ui.painter().galley(area.min, text, Color32::WHITE);
 }
 
 /// Where files from the other computer go. Never the home folder itself: that computer chooses the names, and
