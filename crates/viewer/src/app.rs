@@ -140,13 +140,13 @@ struct Remote {
     files: Option<Files>,
     show_files: bool,
     chat: ChatPanel,
-    /// Only while the user wants to hear something. Every session starts without.
+    /// Whether the user wants to hear what the computer plays. Every session starts without.
+    wants_sound: bool,
+    /// Only while they do and there is no call.
     sound: Option<Sound>,
     volume: Volume,
     /// Why there is no sound any more, and since when.
     sound_problem: Option<(String, Instant)>,
-    /// The user wants to hear it again after the call.
-    sound_waits: bool,
     /// While both sides want to talk.
     call: Option<Call>,
     /// Since when it cannot go on.
@@ -671,10 +671,10 @@ impl Remote {
             files: None,
             show_files: false,
             chat: ChatPanel::default(),
+            wants_sound: false,
             sound: None,
             volume: Volume::new(1.0),
             sound_problem: None,
-            sound_waits: false,
             call: None,
             call_failed: None,
             call_panel: CallPanel::new(),
@@ -690,11 +690,6 @@ impl Remote {
         }
         if let CallState::On { .. } = state {
             if self.call.is_none() {
-                // What the computer plays includes the user's own voice from now on.
-                if self.sound.take().is_some() {
-                    self.sound_waits = true;
-                    self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
-                }
                 self.call = self.session.talk(self.volume.clone(), self.wake.clone());
             }
             if let Some(problem) = self.call.as_ref().and_then(Call::problem) {
@@ -707,18 +702,26 @@ impl Remote {
             }
         } else {
             (self.call, self.call_failed) = (None, None);
-            // Not while it rings, and the other computer refuses it until it knows that the call is over.
-            if self.sound_waits && !self.has_call() && !self.session.is_hanging_up() {
-                self.sound_waits = false;
-                self.start_sound();
-            }
         }
+        self.follow_sound();
     }
 
-    fn start_sound(&mut self) {
-        self.sound_problem = None;
-        let start = |source| Sound::start(source, self.volume.clone(), self.wake.clone());
-        self.sound = self.session.sound().map(start);
+    /// Starts and ends the computer's own sound. What it plays includes the user's own voice during a call, so there is
+    /// none from the first ring until the other computer has confirmed the end.
+    fn follow_sound(&mut self) {
+        if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
+            (self.sound, self.wants_sound) = (None, false);
+            self.sound_problem = Some((problem, Instant::now()));
+        }
+        if self.has_call() || self.session.is_hanging_up() {
+            if self.sound.take().is_some() {
+                self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
+            }
+        } else if self.wants_sound && self.sound.is_none() {
+            self.sound_problem = None;
+            let start = |source| Sound::start(source, self.volume.clone(), self.wake.clone());
+            self.sound = self.session.sound().map(start);
+        }
     }
 
     /// Returns whether the user wants to disconnect.
@@ -735,12 +738,6 @@ impl Remote {
         }
         self.pointer.follow_screens(&self.session.screens());
         self.fps.update(self.session.frames());
-        if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
-            self.sound = None;
-            // The other computer can be the first to turn it off for a call, also for one that the user has just cancelled.
-            self.sound_waits |= self.has_call() || problem.contains(NO_SOUND_IN_CALL);
-            self.sound_problem = Some((problem, Instant::now()));
-        }
 
         if self.show_files
             && let Some(files) = &self.files
@@ -849,7 +846,7 @@ impl Remote {
             copying: self.files.as_ref().and_then(Files::copying),
             show_chat: self.chat.is_open(),
             unread: self.chat.unread(&self.session),
-            sound: self.sound.is_some(),
+            sound: self.wants_sound,
             call: self.has_call(),
             volume: self.volume.get(),
             lock: self.session.lock(),
@@ -869,14 +866,11 @@ impl Remote {
                 // Both would leave too little of the picture. Transfers go on.
                 self.show_files = false;
             }
-            Some(Action::ToggleSound) if self.call.is_some() => {
-                self.sound_waits = !self.sound_waits;
-                self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
-            }
-            Some(Action::ToggleSound) if self.sound.is_some() => {
+            Some(Action::ToggleSound) => {
+                self.wants_sound = !self.wants_sound;
                 (self.sound, self.sound_problem) = (None, None);
+                self.follow_sound();
             }
-            Some(Action::ToggleSound) => self.start_sound(),
             Some(Action::ToggleCall) if self.has_call() => self.session.end_call(),
             Some(Action::ToggleCall) => self.session.start_call(),
             Some(Action::SetVolume(volume)) => self.volume.set(volume),

@@ -689,12 +689,10 @@ fn chat_button(ui: &mut Ui, status: &Status) -> Response {
 
 /// Turns the sound on and off, and has a list with the volume next to that.
 fn sound_buttons(ui: &mut Ui, status: &Status) -> Option<Action> {
-    let (look, tip) = if status.sound {
-        (Look::On, "Sound: you hear what the other computer plays")
-    } else if status.call {
-        (Look::Off, "Sound: off during a call, because you would hear yourself")
-    } else {
-        (Look::Off, "Sound: off")
+    let (look, tip) = match (status.sound, status.call) {
+        (true, false) => (Look::On, "Sound: you hear what the other computer plays"),
+        (true, true) => (Look::Dimmed, "Sound: comes back after the call, because you would hear yourself"),
+        (false, _) => (Look::Off, "Sound: off"),
     };
     let toggled = Clicks::on("sound", &button(ui, icons::SPEAKER, look, tip));
     let arrow = narrow_button(ui, icons::EXPANDED, "Volume");
