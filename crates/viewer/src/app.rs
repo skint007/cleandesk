@@ -4,6 +4,7 @@
 mod main_page;
 mod settings_page;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -34,6 +35,8 @@ use settings_page::{Code, Form, Joining, Page, State};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
+/// How long a request to the server can take until it is on its way.
+const SEND_TIME: Duration = Duration::from_secs(2);
 /// How long the bar is there at first.
 const INTRODUCTION: Duration = Duration::from_secs(4);
 
@@ -68,6 +71,8 @@ pub struct App {
     notice: Option<String>,
     /// Where the window is, for when it starts again as a new version.
     place: updates::Window,
+    /// When the server was last asked for something.
+    sent: Cell<Option<Instant>>,
     /// Whether the window was drawn since the last time that we looked.
     drawn: bool,
     /// Why the agent on this computer could not be started, if that is so.
@@ -186,6 +191,7 @@ impl App {
             requested: None,
             notice: before.as_ref().and_then(|before| before.notice.clone()),
             place: before.clone().unwrap_or_default(),
+            sent: Cell::default(),
             drawn: true,
             agent_problem: problem_of(agent, wake),
             dialog: None,
@@ -213,6 +219,7 @@ impl App {
     fn send(&self, request: ViewerToServer) {
         if let Some(directory) = &self.directory {
             directory.send(request);
+            self.sent.set(Some(Instant::now()));
         }
     }
 
@@ -472,7 +479,9 @@ impl App {
             && self.page.is_none()
             && self.filter.is_empty()
             && (self.directory.is_some() || !self.has_unsaved())
-            && !ctx.egui_wants_keyboard_input()
+            && !(self.place.focused && ctx.text_edit_focused())
+            && self.sent.get().is_none_or(|sent| sent.elapsed() > SEND_TIME)
+            && !ctx.input(|input| input.viewport().close_requested())
     }
 
     /// Continues as the version that is installed now.
@@ -485,6 +494,15 @@ impl App {
         if let Some(shortcuts) = &mut self.shortcuts {
             shortcuts.capture(on);
         }
+    }
+
+    /// Says why the session has ended, if it has. Returns whether that is so.
+    fn leave_ended(&mut self, ctx: &egui::Context) -> bool {
+        let Some(remote) = &self.remote else { return false };
+        let Phase::Ended(reason) = remote.session.phase() else { return false };
+        self.notice = Some(format!("Disconnected from {}: {reason}", remote.name));
+        self.leave_session(ctx);
+        true
     }
 
     fn leave_session(&mut self, ctx: &egui::Context) {
@@ -507,9 +525,11 @@ impl eframe::App for App {
         }
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
+        self.leave_ended(ctx);
         self.note_place(ctx);
         // Nothing is drawn while nobody can see the window. On Wayland, that is the only sign of it.
-        let hidden = !std::mem::replace(&mut self.drawn, false);
+        // With the focus, it is just coming back.
+        let hidden = !std::mem::replace(&mut self.drawn, false) && !self.place.focused;
         if self.is_updated() {
             if hidden && self.is_idle(ctx) {
                 // Must not come up now.
@@ -559,11 +579,7 @@ impl eframe::App for App {
                     tracing::warn!("settings were not saved: {e:#}");
                 }
             }
-            if let Phase::Ended(reason) = phase {
-                let name = self.remote.as_ref().map(|remote| remote.name.as_str()).unwrap_or_default();
-                self.notice = Some(format!("Disconnected from {name}: {reason}"));
-                self.leave_session(&ctx);
-            } else if leave {
+            if !self.leave_ended(&ctx) && leave {
                 self.leave_session(&ctx);
             }
             return;
@@ -577,9 +593,8 @@ impl eframe::App for App {
             None => self.show_computers(ui),
         }
         self.show_dialog(&ctx);
-        // Last, so that a click has done what it does. The window may also be about to close.
-        let busy = ctx.input(|input| input.pointer.any_down() || input.viewport().close_requested());
-        if self.is_updated() && !busy && self.is_idle(&ctx) {
+        // Last, so that a click has done what it does.
+        if self.is_updated() && !ctx.input(|input| input.pointer.any_down()) && self.is_idle(&ctx) {
             self.restart(&ctx);
         }
         // Keeps "last seen" current.
