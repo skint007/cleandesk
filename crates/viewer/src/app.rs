@@ -66,6 +66,8 @@ pub struct App {
     /// The computer we asked the server to connect us to.
     requested: Option<Device>,
     notice: Option<String>,
+    /// Where the window is, for when it starts again as a new version.
+    place: updates::Window,
     /// Why the agent on this computer could not be started, if that is so.
     agent_problem: Receiver<String>,
     dialog: Option<Dialog>,
@@ -181,6 +183,7 @@ impl App {
             filter: String::new(),
             requested: None,
             notice: before.as_ref().and_then(|before| before.notice.clone()),
+            place: before.clone().unwrap_or_default(),
             agent_problem: problem_of(agent, wake),
             dialog: None,
             remote: None,
@@ -429,6 +432,28 @@ impl App {
         }
     }
 
+    /// Remembers where the window is. While it is minimized, the desktop does not say that.
+    fn note_place(&mut self, ctx: &egui::Context) {
+        ctx.input(|input| {
+            let (viewport, place) = (input.viewport(), &mut self.place);
+            place.minimized = viewport.minimized == Some(true);
+            place.focused = viewport.focused == Some(true);
+            if place.minimized {
+                return;
+            }
+            place.maximized = viewport.maximized == Some(true);
+            if place.maximized || viewport.fullscreen == Some(true) {
+                return;
+            }
+            if let Some(outer) = viewport.outer_rect {
+                place.position = Some((outer.min.x, outer.min.y));
+            }
+            if let Some(inner) = viewport.inner_rect {
+                place.size = Some((inner.width(), inner.height()));
+            }
+        });
+    }
+
     /// Whether starting again would interrupt nothing: no session, nothing that is typed, and nothing to read, such as
     /// a code for someone else.
     fn is_idle(&self, ctx: &egui::Context) -> bool {
@@ -438,24 +463,15 @@ impl App {
             && self.dialog.is_none()
             && self.page.is_none()
             && self.filter.is_empty()
+            && (self.directory.is_some() || !self.has_unsaved())
             && !ctx.egui_wants_keyboard_input()
+            // A click that is about to do something.
+            && ctx.input(|input| input.events.is_empty() && !input.pointer.any_down())
     }
 
     /// Continues as the version that is installed now.
     fn restart(&self, ctx: &egui::Context) {
-        let window = ctx.input(|input| {
-            let viewport = input.viewport();
-            let maximized = viewport.maximized == Some(true);
-            updates::Window {
-                position: viewport.outer_rect.filter(|_| !maximized).map(|rect| (rect.min.x, rect.min.y)),
-                size: viewport.inner_rect.filter(|_| !maximized).map(|rect| (rect.width(), rect.height())),
-                maximized,
-                minimized: viewport.minimized == Some(true),
-                focused: viewport.focused == Some(true),
-                notice: self.notice.clone(),
-            }
-        });
-        updates::plan_start(window);
+        updates::plan_start(updates::Window { notice: self.notice.clone(), ..self.place.clone() });
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -485,6 +501,7 @@ impl eframe::App for App {
         }
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
+        self.note_place(ctx);
         if self.updates.as_ref().and_then(Updates::news) == Some(News::Installed) && self.is_idle(ctx) {
             self.restart(ctx);
         }
