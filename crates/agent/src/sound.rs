@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::Result;
-use cleandesk_audio::{MAX_IN_FLIGHT, Outgoing, Send};
+use cleandesk_audio::{Kind, MAX_IN_FLIGHT, Outgoing, Send};
 use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
 use cleandesk_proto::{SOUND_LIMIT, Secret, SoundMsg, shortened, write_msg};
 use tokio::net::tcp::OwnedReadHalf;
@@ -65,7 +65,7 @@ pub(crate) async fn serve(
 /// Until the viewer has heard enough.
 async fn send(backend: &Backend, reader: OwnedReadHalf, tx: &mpsc::Sender<SoundMsg>) -> Result<()> {
     let mut confirmed = confirmations(reader);
-    let mut outgoing = Outgoing::new()?;
+    let mut outgoing = Outgoing::new(Kind::Music)?;
     let mut sound = backend.listen()?;
     loop {
         // It has room for everything, unless the viewer is gone.

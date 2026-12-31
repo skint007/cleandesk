@@ -140,12 +140,12 @@ impl Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Outgoing, Send};
+    use crate::{Kind, Outgoing, Send};
 
     #[test]
     fn the_delay_stays_limited() {
         let mut packets = Vec::new();
-        let mut outgoing = Outgoing::new().unwrap();
+        let mut outgoing = Outgoing::new(Kind::Music).unwrap();
         for _ in 0..1000 {
             outgoing
                 .add(&[[0.5; 2]; PACKET], |send| match send {

@@ -14,7 +14,7 @@ mod playback;
 mod resampler;
 
 pub use incoming::Incoming;
-pub use outgoing::{MAX_IN_FLIGHT, Outgoing, Send};
+pub use outgoing::{Kind, MAX_IN_FLIGHT, Outgoing, Send};
 #[cfg(feature = "playback")]
 pub use output::Output;
 pub use patience::Patience;
