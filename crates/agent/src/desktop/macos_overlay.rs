@@ -114,9 +114,23 @@ fn open(
     area: CGRect,
     main_height: f64,
 ) -> (Retained<NSPanel>, Retained<NSImageView>) {
-    // Windows are placed by their bottom left corner, going up from that of the main screen.
-    let origin = CGPoint::new(area.origin.x, main_height - area.origin.y - area.size.height);
-    let frame = CGRect::new(origin, area.size);
+    let panel = cover(main, frame(area, main_height));
+    let view = NSImageView::new(main);
+    view.setFrame(CGRect::new(CGPoint::ZERO, area.size));
+    view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+    panel.setContentView(Some(&view));
+    panel.orderFrontRegardless();
+    (panel, view)
+}
+
+/// Where a window has to be to cover this display. Windows are placed by their bottom left corner, going up from that
+/// of the main screen.
+pub(super) fn frame(area: CGRect, main_height: f64) -> CGRect {
+    CGRect::new(CGPoint::new(area.origin.x, main_height - area.origin.y - area.size.height), area.size)
+}
+
+/// An empty window on top of everything else that clicks pass through. Not visible yet.
+pub(super) fn cover(main: MainThreadMarker, frame: CGRect) -> Retained<NSPanel> {
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(main),
         frame,
@@ -141,12 +155,7 @@ fn open(
             | NSWindowCollectionBehavior::Stationary
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
-    let view = NSImageView::new(main);
-    view.setFrame(CGRect::new(CGPoint::ZERO, area.size));
-    view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
-    panel.setContentView(Some(&view));
-    panel.orderFrontRegardless();
-    (panel, view)
+    panel
 }
 
 /// Makes an image from the red, green, blue and alpha of each pixel, with the colors multiplied by alpha.

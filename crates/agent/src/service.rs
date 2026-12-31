@@ -457,6 +457,11 @@ impl Drop for Owned {
 pub(crate) struct Token(Owned);
 
 impl Token {
+    /// Valid as long as this is.
+    pub fn handle(&self) -> HANDLE {
+        self.0.0
+    }
+
     /// Runs `action` with this user's rights and settings.
     pub fn act_as<T: Default>(&self, action: impl FnOnce() -> T) -> T {
         unsafe {

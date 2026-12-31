@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cleandesk_proto::{Secret, write_private};
+use cleandesk_proto::{Outline, Secret, write_private};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +38,11 @@ impl Settings {
 
     pub fn default_path() -> Result<PathBuf> {
         Ok(dirs::config_dir().context("no configuration directory")?.join("cleandesk/viewer.json"))
+    }
+
+    /// Where the agent on this computer looks for the outline, if these are the settings at the default path.
+    pub fn outline_path(path: &Path) -> PathBuf {
+        path.with_file_name(Outline::FILE)
     }
 
     /// `None` if nothing usable is saved, in which case the app asks.

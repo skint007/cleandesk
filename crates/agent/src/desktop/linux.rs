@@ -20,8 +20,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use super::linux_awake::Awake;
-use super::linux_overlay::Overlay;
+use super::linux_outline::EdgeLayers;
+use super::linux_overlay::{Layers, Overlay};
 use super::marks;
+use super::outline::Outline;
 use super::tray::Tray;
 use super::{Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend};
 use crate::video::frame_channel;
@@ -52,10 +54,15 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     let (screens, screens_backend) = Screens::new(Some(main));
     screens_backend.report(targets.iter().map(|target| (target.id(), target.screen())).collect());
     let (frame_tx, frames) = frame_channel();
+    let positions: Vec<_> = targets.iter().map(|target| (target.id(), target.position)).collect();
     let marks = marks::start(caller.who().to_owned(), {
         let screens = screens_backend.clone();
-        let all: Vec<_> = targets.iter().map(|target| (target.id(), target.position)).collect();
-        move || Overlay::open(&all, move || screens.shown())
+        let all = positions.clone();
+        move || Ok(Overlay::new(Layers::open(&all, move || screens.shown())?))
+    });
+    let outline = Outline::start({
+        let (screens, runtime) = (screens_backend.clone(), tokio::runtime::Handle::current());
+        move |look| Ok(EdgeLayers::new(Layers::open(&positions, move || screens.shown())?, look, runtime))
     });
     let capture =
         Capture { screencast, session: session.clone(), frames: frame_tx, screens: screens_backend };
@@ -71,7 +78,7 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     }
     let awake = Awake::start();
     tokio::spawn(async move {
-        let _awake = awake;
+        let _until_the_end = (awake, outline);
         run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });
@@ -318,7 +325,7 @@ async fn run(
 /// What compositors use for one notch of a mouse wheel.
 const NOTCH: f64 = 15.0;
 
-fn is_kde() -> bool {
+pub(super) fn is_kde() -> bool {
     static KDE: LazyLock<bool> = LazyLock::new(|| {
         std::env::var("XDG_CURRENT_DESKTOP")
             .is_ok_and(|desktops| desktops.split(':').any(|name| name == "KDE"))
