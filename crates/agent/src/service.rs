@@ -2,6 +2,9 @@
 //!
 //! Services run in their own session without a screen. So this one only starts the real agent inside
 //! whichever session owns the physical screen, as SYSTEM, and starts it again when that changes.
+//!
+//! It stays when someone quits the agent. That way the agent can come back at the next login. A service that has
+//! stopped would not: when a computer is turned off and on, Windows often continues with the services as they were.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -18,12 +21,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::{AGENT_PORT, Secret};
+use cleandesk_service::{NAME, RUN_AGAIN};
 use tokio::fs::File;
 use tracing::{error, info, warn};
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
-    ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    ServiceStartType, ServiceState, ServiceStatus, ServiceType, SessionChangeReason,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -43,9 +47,10 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::desktop::native::{check, wide};
-use crate::{config, lock, update};
+use crate::{config, launcher, lock, update};
 
-const NAME: &str = "CleanDeskAgent";
+/// Tells the service that someone has quit the agent.
+pub const QUIT: i32 = 76;
 const VIEWER: &str = "cleandesk-viewer.exe";
 const NO_SESSION: u32 = u32::MAX;
 
@@ -92,8 +97,10 @@ pub fn install() -> Result<()> {
         account_name: None,
         account_password: None,
     };
-    let service = manager.create_service(&info, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG)?;
+    let access = ServiceAccess::START | ServiceAccess::CHANGE_CONFIG | CHANGE_PERMISSIONS;
+    let service = manager.create_service(&info, access)?;
     restart_when_it_ends(&service)?;
+    let_users_start(&service).context("letting users start the service")?;
     service.set_description("Lets this computer be controlled through CleanDesk")?;
 
     // Only the tailnet can reach the agent.
@@ -112,6 +119,10 @@ pub fn install() -> Result<()> {
     ])
     .context("adding the firewall rule")?;
     service.start::<&OsStr>(&[])?;
+    if let Err(e) = launcher::add(program.parent().context("no program directory")?) {
+        // Everything else works without it.
+        println!("CleanDesk is not in the Start menu or cannot be started as a command: {e:#}");
+    }
     Ok(())
 }
 
@@ -138,6 +149,9 @@ pub fn uninstall() -> Result<()> {
     if let Err(e) = firewall(&["delete", "rule", &format!("name={NAME}")]) {
         // Also if there is none. Nothing listens there any more in any case.
         println!("There may still be a firewall rule called {NAME}: {e:#}");
+    }
+    if let Err(e) = launcher::remove(program_path()?.parent().context("no program directory")?) {
+        println!("CleanDesk may still be in the Start menu: {e:#}");
     }
     Ok(())
 }
@@ -277,19 +291,23 @@ fn access_description(opened: &impl AsRawHandle) -> Option<String> {
 
 /// Runs `netsh advfirewall firewall`.
 fn firewall(args: &[&str]) -> Result<()> {
-    let mut buffer = [0u16; 260];
-    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    if length == 0 || length > buffer.len() {
-        bail!("Windows did not say where its system directory is");
-    }
-    // Without the full path, Windows would first look next to this program, where anyone might have
-    // put a file with that name.
-    let netsh = PathBuf::from(OsString::from_wide(&buffer[..length])).join("netsh.exe");
+    let netsh = system_directory()?.join("netsh.exe");
     let output = Command::new(netsh).args(["advfirewall", "firewall"]).args(args).output()?;
     if !output.status.success() {
         bail!("netsh failed: {}", String::from_utf8_lossy(&output.stdout).trim());
     }
     Ok(())
+}
+
+/// For starting the programs in it. Without the full path, Windows would first look next to this program, where anyone
+/// might have put a file with that name.
+pub(crate) fn system_directory() -> Result<PathBuf> {
+    let mut buffer = [0u16; 260];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length > buffer.len() {
+        bail!("Windows did not say where its system directory is");
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
 fn program_path() -> Result<PathBuf> {
@@ -310,22 +328,37 @@ fn service_main(_args: Vec<OsString>) {
     }
 }
 
-/// Tells [`supervise`] to stop.
-static STOP: OnceLock<Sender<()>> = OnceLock::new();
+/// What Windows tells the service.
+enum Event {
+    Stop,
+    /// Run the agent, also if someone has quit it.
+    Run,
+}
+
+/// Reaches [`supervise`].
+static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
 
 fn supervise() -> Result<()> {
-    let (stop_tx, stop) = channel();
-    let _ = STOP.set(stop_tx);
+    let (events_tx, events) = channel();
+    let _ = EVENTS.set(events_tx);
+    let tell = |event| {
+        if let Some(events) = EVENTS.get() {
+            let _ = events.send(event);
+        }
+        ServiceControlHandlerResult::NoError
+    };
     // Must not own anything. The library frees it after the first of these events, but Windows can send another
     // one until we have stopped.
-    let status = service_control_handler::register(NAME, |event| match event {
-        ServiceControl::Stop | ServiceControl::Shutdown => {
-            if let Some(stop) = STOP.get() {
-                let _ = stop.send(());
-            }
+    let status = service_control_handler::register(NAME, move |event| match event {
+        ServiceControl::Stop | ServiceControl::Shutdown => tell(Event::Stop),
+        ServiceControl::UserEvent(number) if number.to_raw() == RUN_AGAIN => tell(Event::Run),
+        // The agent comes back at the next login.
+        ServiceControl::SessionChange(change) if change.reason == SessionChangeReason::SessionLogon => {
+            tell(Event::Run)
+        }
+        ServiceControl::SessionChange(_) | ServiceControl::Interrogate => {
             ServiceControlHandlerResult::NoError
         }
-        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
     let report = |state, accepted, wait| {
@@ -339,7 +372,8 @@ fn supervise() -> Result<()> {
             process_id: None,
         })
     };
-    let accepted = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN;
+    let accepted =
+        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::SESSION_CHANGE;
     report(ServiceState::Running, accepted, Duration::ZERO)?;
     // Not only when installing, because those installed before need it too.
     let restarts = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -348,7 +382,9 @@ fn supervise() -> Result<()> {
         .inspect_err(|e| warn!("this service will stay the old version after an update: {e}"))
         .is_ok();
     update::SERVICE_RUNS.store(true, Ordering::Relaxed);
-    let result = keep_running(&stop, restarts, || {
+    // On a thread of its own, because the agent should not have to wait for it.
+    std::thread::spawn(prepare_starting);
+    let result = keep_running(&events, restarts, || {
         // Ending the agent can take a moment.
         report(ServiceState::StopPending, ServiceControlAccept::empty(), Duration::from_secs(10))
     });
@@ -363,6 +399,78 @@ fn supervise() -> Result<()> {
     }
     report(ServiceState::Stopped, ServiceControlAccept::empty(), Duration::ZERO)?;
     result.map(drop)
+}
+
+/// Not only when installing, because those installed before need it too.
+fn prepare_starting() {
+    let allowed = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|manager| manager.open_service(NAME, CHANGE_PERMISSIONS))
+        .map_err(anyhow::Error::from)
+        .and_then(|service| Ok(let_users_start(&service)?));
+    if let Err(e) = allowed {
+        warn!("only administrators can start this service: {e:#}");
+    }
+    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        launcher::add_if_new(folder);
+    }
+}
+
+const CHANGE_PERMISSIONS: ServiceAccess = ServiceAccess::READ_CONTROL.union(ServiceAccess::WRITE_DAC);
+
+/// Lets everyone who is signed in at the computer start the service, but not stop or change it. Keeps all other
+/// permissions as they are.
+fn let_users_start(service: &Service) -> io::Result<()> {
+    let handle = service.raw_handle();
+    // SAFETY: the handle is open, and everything that Windows allocates is freed once, after its last use.
+    unsafe {
+        let (mut before, mut descriptor) = (null_mut(), null_mut());
+        succeeded(GetSecurityInfo(
+            handle,
+            SE_SERVICE,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut before,
+            null_mut(),
+            &mut descriptor,
+        ))?;
+        let mut users = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+        let mut size = size_of_val(&users) as u32;
+        let known =
+            check(CreateWellKnownSid(WinInteractiveSid, null_mut(), users.as_mut_ptr().cast(), &mut size));
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: ServiceAccess::START.bits(),
+            // On top of what they may do already.
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstrName: users.as_mut_ptr().cast(),
+                ..TRUSTEE_W::default()
+            },
+        };
+        let mut after = null_mut();
+        let changed =
+            known.and_then(|()| succeeded(SetEntriesInAclW(1, &entry, before, &mut after))).and_then(|()| {
+                succeeded(SetSecurityInfo(
+                    handle,
+                    SE_SERVICE,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    after,
+                    null(),
+                ))
+            });
+        LocalFree(after.cast());
+        LocalFree(descriptor);
+        changed
+    }
+}
+
+fn succeeded(error: WIN32_ERROR) -> io::Result<()> {
+    if error == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(error as i32)) }
 }
 
 /// Makes Windows start the service again if it ends without having been told to.
@@ -386,7 +494,7 @@ enum End {
 
 /// Calls `stopping` before it ends the agent. `restarts` says whether Windows starts us again.
 fn keep_running(
-    stop: &Receiver<()>,
+    events: &Receiver<Event>,
     restarts: bool,
     stopping: impl FnOnce() -> windows_service::Result<()>,
 ) -> Result<End> {
@@ -395,23 +503,29 @@ fn keep_running(
     let command = format!("\"{}\" run --log-file \"{}\"", program.display(), log.display());
     let mut agent: Option<(u32, Process)> = None;
     let mut started = Instant::now();
+    // Someone at the computer does not want the agent for now.
+    let mut quit = false;
     // Why it could not be started the last time, so that the log does not repeat it every second.
     let mut problem = None;
     loop {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         let running = agent.as_ref().is_some_and(|(_, process)| !process.has_exited());
-        if session == NO_SESSION || running && started.elapsed() > Duration::from_secs(60) {
+        if quit || session == NO_SESSION || running && started.elapsed() > Duration::from_secs(60) {
             update::AGENT_RUNS.store(true, Ordering::Relaxed);
         }
         if agent.as_ref().is_some_and(|(running_in, process)| *running_in != session || process.has_exited())
         {
-            let replaced = agent.as_ref().and_then(|(_, process)| process.exit_code());
+            let code = agent.as_ref().and_then(|(_, process)| process.exit_code());
             // Dropping it ends the process if it is still running.
             agent = None;
-            if replaced == Some(update::REPLACED as u32) && restarts {
+            if code == Some(update::REPLACED as u32) && restarts {
                 return Ok(End::Replaced);
             }
-        } else if agent.is_none() && session != NO_SESSION {
+            if code == Some(QUIT as u32) {
+                info!("someone has quit the agent, so it stays away until the next login");
+                quit = true;
+            }
+        } else if agent.is_none() && !quit && session != NO_SESSION {
             update::repair(&program);
             match Process::start(&command, session) {
                 Ok(process) => (agent, problem, started) = (Some((session, process)), None, Instant::now()),
@@ -425,9 +539,14 @@ fn keep_running(
             }
         }
         // Also the delay before trying again after a failure.
-        match stop.recv_timeout(Duration::from_secs(1)) {
+        match events.recv_timeout(Duration::from_secs(1)) {
             Err(RecvTimeoutError::Timeout) => {}
-            _ => {
+            Ok(Event::Run) => {
+                quit = false;
+                // It has just ended because someone quit it, but this came after that.
+                agent.take_if(|(_, process)| process.exit_code() == Some(QUIT as u32));
+            }
+            Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 stopping()?;
                 return Ok(End::Stopped);
             }

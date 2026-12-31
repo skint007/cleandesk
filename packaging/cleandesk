@@ -1,0 +1,7 @@
+#!/bin/sh
+# Starts CleanDesk. Install as ~/.local/bin/cleandesk
+# The viewer shows the window that is already open, if there is one. It starts the agent too, if that is not running.
+if command -v cleandesk-viewer >/dev/null; then
+    exec cleandesk-viewer --show "$@"
+fi
+exec cleandesk-agent start

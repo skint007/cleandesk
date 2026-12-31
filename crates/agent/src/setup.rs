@@ -7,12 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use cleandesk_proto::net::tailnet_ip;
+use cleandesk_service::{NAME as SERVICE, systemctl};
 
 use crate::desktop::native::token_path;
 
-/// Desktops take the app's identity from this name.
-const SERVICE: &str = "app-dev.skint007.cleandesk.service";
-/// Has the same identity.
+/// Desktops take the app's identity from this name, and it is the same as that of [`SERVICE`].
 const APPROVAL: &str = "app-dev.skint007.cleandesk@setup.service";
 
 /// Fails if this could not work here, before anything is changed.
@@ -95,12 +94,6 @@ pub fn start() -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn systemctl(args: &[&str]) -> Command {
-    let mut command = Command::new("systemctl");
-    command.arg("--user").args(args);
-    command
 }
 
 #[cfg(test)]

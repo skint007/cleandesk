@@ -151,38 +151,54 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
         Some(origin) => format!("{}\n\n{origin}", caller.question()),
         None => caller.question(),
     };
+    question(message, ["Decline", "Allow"], Some("Always allow")).await
+}
+
+pub async fn confirm_quit(text: &str) -> Result<bool> {
+    Ok(question(text.to_owned(), ["Cancel", "Quit"], None).await? == Answer::Once)
+}
+
+/// `buttons` are for no and yes, and `always` is for that.
+async fn question(
+    message: String,
+    buttons: [&'static str; 2],
+    always: Option<&'static str>,
+) -> Result<Answer> {
     let (answer_tx, answer) = oneshot::channel();
     std::thread::spawn(move || {
-        let answer = show_question(&message, || answer_tx.is_closed());
+        let answer = show_question(&message, buttons, always, || answer_tx.is_closed());
         let _ = answer_tx.send(answer);
     });
-    answer.await?.context("could not ask for permission at the computer")
+    answer.await?.context("could not ask at the computer")
 }
 
 /// Waits for an answer, and takes the question away if `cancelled` says it no longer matters. `None`
 /// if it could not be shown.
-fn show_question(message: &str, cancelled: impl Fn() -> bool) -> Option<Answer> {
+fn show_question(
+    message: &str,
+    [no, yes]: [&str; 2],
+    always: Option<&str>,
+    cancelled: impl Fn() -> bool,
+) -> Option<Answer> {
     const ALTERNATE_BUTTON: usize = 1;
     const OTHER_BUTTON: usize = 2;
     // SAFETY: the dictionary has the documented key and value types, and the pointers are valid.
     unsafe {
-        // The default button declines, so that pressing Return by accident does not let anyone in.
-        let options = CFDictionary::<CFString, CFString>::from_slices(
-            &[
-                kCFUserNotificationAlertHeaderKey?,
-                kCFUserNotificationAlertMessageKey?,
-                kCFUserNotificationDefaultButtonTitleKey?,
-                kCFUserNotificationAlternateButtonTitleKey?,
-                kCFUserNotificationOtherButtonTitleKey?,
-            ],
-            &[
-                &CFString::from_str("CleanDesk"),
-                &CFString::from_str(message),
-                &CFString::from_str("Decline"),
-                &CFString::from_str("Allow"),
-                &CFString::from_str("Always allow"),
-            ],
-        );
+        // The default button is for no, so that pressing Return by accident does nothing.
+        let mut keys = vec![
+            kCFUserNotificationAlertHeaderKey?,
+            kCFUserNotificationAlertMessageKey?,
+            kCFUserNotificationDefaultButtonTitleKey?,
+            kCFUserNotificationAlternateButtonTitleKey?,
+        ];
+        let mut texts = vec!["CleanDesk", message, no, yes];
+        if let Some(always) = always {
+            keys.push(kCFUserNotificationOtherButtonTitleKey?);
+            texts.push(always);
+        }
+        let texts: Vec<_> = texts.into_iter().map(CFString::from_str).collect();
+        let texts: Vec<&CFString> = texts.iter().map(|text| &**text).collect();
+        let options = CFDictionary::<CFString, CFString>::from_slices(&keys, &texts);
         let mut error = 0;
         let question = CFUserNotification::new(None, ASK_SECONDS, 0, &mut error, Some(options.as_opaque()))?;
         let mut response = 0;
@@ -887,7 +903,9 @@ mod tests {
     #[ignore = "shows a dialog for a second, and needs a signed-in user"]
     fn cancelled_question_goes_away() {
         let started = Instant::now();
-        let answer = show_question("This is a test.", || started.elapsed() > Duration::from_secs(1));
+        let answer = show_question("This is a test.", ["No", "Yes"], None, || {
+            started.elapsed() > Duration::from_secs(1)
+        });
         assert_eq!(answer, Some(Answer::No));
         assert!(started.elapsed() < Duration::from_secs(3));
     }

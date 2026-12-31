@@ -18,6 +18,7 @@ use crate::{Agent, Offer, lock, video};
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
+const CLOSED: &str = "someone at the computer has quit CleanDesk";
 
 /// Handles a connection from a viewer, up to its end.
 pub(crate) async fn serve(
@@ -57,7 +58,7 @@ pub(crate) async fn serve(
     });
 
     let reason = match Active::claim(agent, &offer.viewer) {
-        Err(other) => format!("{other} is already connected to this computer"),
+        Err(reason) => reason,
         Ok(_active) => {
             info!(viewer = offer.viewer, "session requested");
             let result = session(agent, &offer, &caller, &tx, &mut incoming).await;
@@ -99,6 +100,7 @@ async fn session(
     let mut desktop = tokio::select! {
         desktop = prepare => desktop?,
         () = disconnected(incoming) => return Ok("the viewer left"),
+        () = agent.door.closed() => return Ok(CLOSED),
     };
     let mut ended = agent.ended.subscribe();
     let (number, _connected) = agent.show_connected(caller.who());
@@ -214,11 +216,12 @@ async fn disconnected(incoming: &mut mpsc::Receiver<ViewerToAgent>) {
 struct Active<'a>(&'a Agent);
 
 impl<'a> Active<'a> {
-    /// Fails with the name of the viewer that is already connected.
+    /// Fails with the reason why nobody can connect now.
     fn claim(agent: &'a Agent, viewer: &str) -> Result<Self, String> {
         let mut active = lock(&agent.active);
         match &*active {
-            Some(other) => Err(other.clone()),
+            Some(other) => Err(format!("{other} is already connected to this computer")),
+            None if agent.door.is_closed() => Err(CLOSED.into()),
             None => {
                 *active = Some(viewer.to_owned());
                 Ok(Self(agent))

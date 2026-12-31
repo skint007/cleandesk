@@ -40,7 +40,7 @@ build() {
 
 package() {
     cd "$srcdir/$pkgname"
-    install -Dm755 -t "$pkgdir/usr/bin" target/release/cleandesk-{agent,viewer}
+    install -Dm755 -t "$pkgdir/usr/bin" target/release/cleandesk-{agent,viewer} packaging/cleandesk
     install -Dm644 -t "$pkgdir/usr/share/applications" packaging/dev.skint007.cleandesk{,.viewer}.desktop
     # The file in the repository is for a program in the user's own folder.
     sed 's|%h/.local/bin|/usr/bin|; /^# Install as/d' packaging/app-dev.skint007.cleandesk.service |

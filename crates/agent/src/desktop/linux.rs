@@ -787,17 +787,30 @@ pub fn show_tray(tray: Tray) {
 }
 
 pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let connection = zbus::Connection::session().await?;
-    let proxy = NotificationsProxy::new(&connection).await?;
-    let mut actions = proxy.receive_action_invoked().await?;
-    let mut closures = proxy.receive_notification_closed().await?;
     let mut body = escape(&caller.question());
     if let Some(origin) = caller.origin() {
         body = format!("{body}\n{}", escape(&origin));
     }
-    let id = notify(&proxy, &body, &["allow", "Allow", "always", "Always allow", "deny", "Decline"])
-        .await
-        .context("could not ask for permission at the computer")?;
+    let answer = question(&body, &["allow", "Allow", "always", "Always allow", "deny", "Decline"]).await?;
+    Ok(match answer.as_deref() {
+        Some("allow") => Answer::Once,
+        Some("always") => Answer::Always,
+        _ => Answer::No,
+    })
+}
+
+pub async fn confirm_quit(text: &str) -> Result<bool> {
+    let answer = question(&escape(text), &["quit", "Quit", "cancel", "Cancel"]).await?;
+    Ok(answer.as_deref() == Some("quit"))
+}
+
+/// Returns the name of the action that was chosen, if any. `actions` has a name and a label for each.
+async fn question(body: &str, actions: &[&str]) -> Result<Option<String>> {
+    let connection = zbus::Connection::session().await?;
+    let proxy = NotificationsProxy::new(&connection).await?;
+    let mut chosen = proxy.receive_action_invoked().await?;
+    let mut closures = proxy.receive_notification_closed().await?;
+    let id = notify(&proxy, body, actions).await.context("could not ask at the computer")?;
     // Takes the question away when we are done, or when the viewer gives up and drops us.
     let _notice = Notice { connection: connection.clone(), id };
 
@@ -806,25 +819,21 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
             tokio::select! {
                 biased;
                 // First, because a click also closes the question.
-                Some(signal) = actions.next() => {
+                Some(signal) = chosen.next() => {
                     if let Ok(args) = signal.args() && args.id == id {
-                        return match args.action.as_str() {
-                            "allow" => Answer::Once,
-                            "always" => Answer::Always,
-                            _ => Answer::No,
-                        };
+                        return Some(args.action.to_string());
                     }
                 }
                 Some(signal) = closures.next() => {
                     if let Ok(args) = signal.args() && args.id == id {
-                        return Answer::No;
+                        return None;
                     }
                 }
-                else => return Answer::No,
+                else => return None,
             }
         }
     };
-    Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or(Answer::No))
+    Ok(tokio::time::timeout(ASK_TIMEOUT, answer).await.unwrap_or_default())
 }
 
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {

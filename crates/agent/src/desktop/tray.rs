@@ -24,6 +24,8 @@ pub struct Status {
     pub always_allowed: Vec<Allowed>,
     /// The viewer is installed here too.
     pub viewer: bool,
+    /// The agent is about to end, so the icon has to go.
+    pub closing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,8 @@ pub enum Choice {
     Disconnect(u64),
     /// Show the window of the viewer.
     OpenViewer,
+    /// End the agent until the next login, or until someone starts it again.
+    Quit,
 }
 
 /// The two ends that a tray icon needs.
@@ -121,6 +125,8 @@ impl Status {
                 (format!("Stop always allowing {}", person.name), Some(Choice::AskAgain(person.number)));
             menu.push(Entry::Action { label, chosen: None, choice });
         }
+        menu.push(Entry::Separator);
+        menu.push(Entry::Action { label: "Quit".into(), chosen: None, choice: Some(Choice::Quit) });
         menu
     }
 
@@ -202,7 +208,9 @@ mod tests {
         assert_eq!(choices(&status)[1], ("Open CleanDesk".into(), None, Some(Choice::OpenViewer)));
         status.always_allowed.push(Allowed { number: 4, id: "b".into(), name: "Ben".into() });
         let stop = ("Stop always allowing Ben".into(), None, Some(Choice::AskAgain(4)));
-        assert_eq!(choices(&status).last(), Some(&stop));
+        let choices = choices(&status);
+        assert_eq!(choices[choices.len() - 2], stop);
+        assert_eq!(choices.last(), Some(&("Quit".into(), None, Some(Choice::Quit))));
     }
 
     #[test]
