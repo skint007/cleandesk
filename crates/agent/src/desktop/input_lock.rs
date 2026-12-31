@@ -192,15 +192,20 @@ fn run(locker: &dyn Locker, state: watch::Sender<Option<State>>, over: &Over) {
 
 /// Whether Esc on the computer's own keyboard has been down for long enough.
 #[derive(Default)]
-pub(crate) struct EscHold(Option<Instant>);
+pub(crate) struct EscHold {
+    since: Option<Instant>,
+    /// It was, also if it is up again before anyone has looked.
+    done: bool,
+}
 
 impl EscHold {
     pub fn update(&mut self, is_down: bool, now: Instant) {
-        self.0 = if is_down { self.0.or(Some(now)) } else { None };
+        self.done = self.is_done(now);
+        self.since = if is_down { self.since.or(Some(now)) } else { None };
     }
 
     pub fn is_done(&self, now: Instant) -> bool {
-        self.0.is_some_and(|since| now.duration_since(since) >= HOLD)
+        self.done || self.since.is_some_and(|since| now.duration_since(since) >= HOLD)
     }
 }
 
@@ -323,7 +328,9 @@ pub(crate) mod filter {
             assert!(!filter.unlock(at(5_900)));
             // Repeated presses are still the same one.
             assert!(!filter.lets_through(false, Press(ESC), at(5_900)));
-            assert!(filter.unlock(at(6_000)));
+            // Let go just before we look.
+            assert!(!filter.lets_through(false, Release(ESC), at(6_010)));
+            assert!(filter.unlock(at(6_050)));
         }
 
         #[test]

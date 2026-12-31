@@ -145,11 +145,12 @@ impl Device {
         [keys::ESC, keys::Q, keys::M, keys::SPACE].iter().all(|key| has(&self.keys, *key))
     }
 
-    /// Everything that can get in the way. Not the power button, which is another way out.
+    /// Everything that can get in the way. Not the computer's power button, which is another way out.
     fn matters(&self) -> bool {
-        const POWER: u16 = 116;
-        let is_power_button = has(&self.keys, POWER) && !self.is_keyboard() && !self.moves;
-        (self.moves || self.keys.iter().any(|byte| *byte != 0)) && !is_power_button
+        /// Power, sleep and wake up. Some keyboards have these together with others, such as those for the volume.
+        const POWER: [u16; 3] = [116, 142, 143];
+        let count = self.keys.len() as u16 * 8;
+        self.moves || (0..count).any(|key| has(&self.keys, key) && !POWER.contains(&key))
     }
 
     fn path(&self) -> PathBuf {
