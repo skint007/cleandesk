@@ -177,6 +177,9 @@ pub(crate) struct Status<'a> {
     pub show_files: bool,
     /// How many files are being copied, and what part of them is done.
     pub copying: Option<(usize, f32)>,
+    pub sound: bool,
+    /// From 0 to 1.
+    pub volume: f32,
     /// Of the other computer's own keyboard and mouse, once it is known.
     pub lock: Option<InputLock>,
 }
@@ -185,6 +188,8 @@ pub(crate) enum Action {
     Leave,
     ToggleFullScreen,
     ToggleFiles,
+    ToggleSound,
+    SetVolume(f32),
     SetMode(Mode),
     SelectScreen(usize),
     /// Lock the other computer's own keyboard and mouse, or unlock them.
@@ -542,6 +547,7 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         if Clicks::on("files", &files_button(ui, status)) {
             action = Some(Action::ToggleFiles);
         }
+        action = sound_buttons(ui, status).or(action);
         toggles(ui, status.mode == Mode::Controlling, options);
         if let Some(lock) = &status.lock
             && Clicks::on("lock", &lock_button(ui, lock, status.mode == Mode::Controlling))
@@ -644,6 +650,36 @@ fn files_button(ui: &mut Ui, status: &Status) -> Response {
         ui.painter().rect_filled(done, 1.5, Color32::from_rgb(90, 165, 255));
     }
     files
+}
+
+/// Turns the sound on and off, and has a list with the volume next to that.
+fn sound_buttons(ui: &mut Ui, status: &Status) -> Option<Action> {
+    let (look, tip) = if status.sound {
+        (Look::On, "Sound: you hear what the other computer plays")
+    } else {
+        (Look::Off, "Sound: off")
+    };
+    let toggled = Clicks::on("sound", &button(ui, icons::SPEAKER, look, tip));
+    let arrow = narrow_button(ui, icons::EXPANDED, "Volume");
+    let open = Clicks::on("volume", &arrow).then_some(egui::SetOpenCommand::Toggle);
+    let mut volume = status.volume * 100.0;
+    Popup::menu(&arrow)
+        .open_memory(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(8.0)
+        .show(|ui| ui.add(egui::Slider::new(&mut volume, 0.0..=100.0).fixed_decimals(0).suffix("%")));
+    let changed = (volume != status.volume * 100.0).then_some(Action::SetVolume(volume / 100.0));
+    toggled.then_some(Action::ToggleSound).or(changed)
+}
+
+/// Belongs to the button before it.
+fn narrow_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(16.0, HEIGHT), Sense::click());
+    let (fill, color) = if response.hovered() { (HOVERED, TEXT) } else { (BACKGROUND, DIMMED) };
+    ui.painter().rect_filled(rect, 5.0, fill);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(12.0)), icon, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    response.on_hover_text(tip)
 }
 
 fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {

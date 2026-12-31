@@ -35,6 +35,11 @@ impl Files {
         (key, Allowed { files: self, _ended: ended_tx })
     }
 
+    /// Changes when the session ends that this key belongs to. `None` if that is not the open one.
+    pub fn session(&self, key: &Secret) -> Option<watch::Receiver<()>> {
+        lock(&self.0).as_ref().filter(|access| access.key == *key).map(|access| access.ended.clone())
+    }
+
     pub async fn serve(
         &self,
         key: &Secret,
@@ -43,8 +48,7 @@ impl Files {
         mut output: OwnedWriteHalf,
         place: Place<IpAddr>,
     ) {
-        let ended = lock(&self.0).as_ref().filter(|access| access.key == *key).map(|a| a.ended.clone());
-        let Some(mut ended) = ended else {
+        let Some(mut ended) = self.session(key) else {
             return cleandesk_files::refuse(&anyhow!("the session is over"), &mut input, &mut output).await;
         };
         // Only now, because anyone can get that far with a wrong key.

@@ -1,10 +1,11 @@
 //! A real server, agent and viewer client talking over loopback. Only the desktop is simulated.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_agent::desktop::{Answer, Backend, OwnKeyboard};
+use cleandesk_audio::Incoming;
 use cleandesk_proto::net;
 use cleandesk_proto::{
     Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Cursor, DIRECTORY_VERSION, Device, FileRequest,
@@ -16,6 +17,7 @@ use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event, join};
 use cleandesk_viewer::files::{Files, Status};
 use cleandesk_viewer::session::{Phase, Session};
+use cleandesk_viewer::sound::Source;
 use cleandesk_viewer::{Settings, Wake};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -525,6 +527,44 @@ async fn copying_files() {
         files.view().error.is_some_and(|error| error.contains("session is over"))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_needs_an_open_session() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let refused = async |source: &Source| {
+        let incoming = Mutex::new(Incoming::new().unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(5), source.receive(&incoming)).await.unwrap();
+        assert!(result.unwrap_err().to_string().contains("the session is over"));
+        assert_eq!(incoming.lock().unwrap().waiting(), 0);
+    };
+    let guessed = Source::new(address.clone(), Secret::generate());
+    refused(&guessed).await;
+
+    let session = Session::open(address, ticket, String::new(), wake());
+    until("the start", || session.phase() == Phase::Active).await;
+    refused(&guessed).await;
+    let source = session.sound().unwrap();
+    let incoming = Arc::new(Mutex::new(Incoming::new().unwrap()));
+    let receiving = tokio::spawn({
+        let (source, incoming) = (source.clone(), incoming.clone());
+        async move { source.receive(&incoming).await.unwrap_err() }
+    });
+    until("sound", || {
+        let mut block = [[0.0; 2]; 480];
+        incoming.lock().unwrap().read(&mut block, cleandesk_audio::RATE);
+        block.iter().any(|sample| sample[0] > 0.4)
+    })
+    .await;
+
+    // Someone at the computer ends the session. The sound stops too, and its key is worth nothing any more.
+    let (number, _) = world.tray.status.borrow().connected.clone().unwrap();
+    world.tray.choices.send(Choice::Disconnect(number)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), receiving).await.expect("goes on").unwrap();
+    refused(&source).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

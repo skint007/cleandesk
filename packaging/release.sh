@@ -7,7 +7,7 @@
 #   key=/path/to/publisher.key          from `cargo run -p cleandesk-release -- new-key FILE`
 #   server=SSH-NAME                     where the server runs, with sudo
 #   folder=/srv/cleandesk-updates       what CLEANDESK_UPDATES says there
-#   mac=SSH-NAME                        optional, a Mac with Rust and the Xcode command line tools
+#   mac=SSH-NAME                        optional, a Mac with Rust, CMake and the Xcode command line tools
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null

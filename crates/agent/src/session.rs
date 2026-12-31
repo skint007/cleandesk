@@ -13,7 +13,7 @@ use tracing::info;
 
 use crate::desktop::{Answer, Caller};
 use crate::flow::Flow;
-use crate::{Agent, Offer, lock, video};
+use crate::{Agent, Offer, lock, sound, video};
 
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -34,6 +34,7 @@ pub(crate) async fn serve(
             agent.files.serve(&key, request, reader, writer, place).await;
             return Ok(());
         }
+        ViewerToAgent::Sound { key } => return sound::serve(agent, &key, (reader, writer), place).await,
         _ => bail!("expected a ticket"),
     };
     let Some(offer) = agent.redeem(&ticket) else {
@@ -111,7 +112,7 @@ async fn session(
     if !asked && asks() {
         bail!("someone at the computer now wants to be asked first");
     }
-    let (files, _allowed) = agent.files.allow();
+    let (files, allowed) = agent.files.allow();
     tx.send(AgentToViewer::Started { files }).await?;
 
     let mut pointer = desktop.screens.pointer.clone();
@@ -147,7 +148,12 @@ async fn session(
                     }
                     Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
                     Some(ViewerToAgent::LockInput(lock)) => desktop.lock.set(lock),
-                    Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
+                    Some(
+                        ViewerToAgent::Ping
+                        | ViewerToAgent::Open { .. }
+                        | ViewerToAgent::Files { .. }
+                        | ViewerToAgent::Sound { .. },
+                    ) => {}
                     None => break Ok("the viewer left"),
                 },
                 text = desktop.clipboard.copied() => {
@@ -194,8 +200,10 @@ async fn session(
         _ = ended.wait_for(|ended| *ended == number) => Ok("the session was ended at the computer"),
         reason = work => reason,
     };
-    // Before anything else, because whoever sits there needs their keyboard and mouse back. Nobody else can connect
-    // before that either.
+    // Nobody hears or copies anything from here on, also if the rest takes a moment.
+    drop(allowed);
+    // Before the rest, because whoever sits there needs their keyboard and mouse back. Nobody else can connect before
+    // that either.
     desktop.lock.end().await;
     flow.close();
     for event in held.track(InputEvent::ReleaseAll) {

@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::Wake;
 use crate::files::Files;
+use crate::sound::Source;
 
 /// Agents send at most 3840. Graphics cards have a limit too, and going over it is fatal.
 const MAX_SIDE: usize = 4096;
@@ -47,7 +48,7 @@ struct Shared {
     pointer: Option<(u16, u16)>,
     cursor: Cursor,
     lock: Option<InputLock>,
-    /// The key for files, once the session has started.
+    /// The key for files and sound, once the session has started.
     files: Option<Secret>,
 }
 
@@ -177,6 +178,11 @@ impl Session {
     pub fn files(&self, wake: Wake, downloads: PathBuf) -> Option<Files> {
         let key = lock(&self.shared).files.clone()?;
         Some(Files::new(self.address.clone(), key, wake, downloads))
+    }
+
+    /// Access to what the computer plays, once the session has started.
+    pub fn sound(&self) -> Option<Source> {
+        Some(Source::new(self.address.clone(), lock(&self.shared).files.clone()?))
     }
 
     /// Text that was copied on the computer since the last call.

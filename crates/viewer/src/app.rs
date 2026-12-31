@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cleandesk_audio::Volume;
 use cleandesk_proto::{
     Access, Device, DeviceId, Person, PersonId, ServerInfo, ServerToViewer, ViewerToServer, You, net,
 };
@@ -28,6 +29,7 @@ use crate::keyboard::{Grab, Target};
 use crate::pointer::{self, Pointer, normalize};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
+use crate::sound::Sound;
 use crate::updates::{self, News, Updates};
 use crate::widgets::{note, primary};
 use crate::{Settings, Wake, theme, window};
@@ -35,6 +37,8 @@ use settings_page::{Code, Form, Joining, Page, State};
 
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
+/// And how long the reason why there is no sound.
+const PROBLEM_TIME: Duration = Duration::from_secs(8);
 /// The same for the lock, which can end while the user looks somewhere else.
 const LOCK_HINT_TIME: Duration = Duration::from_secs(8);
 /// How long a request to the server can take until it is on its way.
@@ -128,6 +132,11 @@ struct Remote {
     /// Once the user has asked for them. Stays when the panel is closed, so that transfers go on.
     files: Option<Files>,
     show_files: bool,
+    /// Only while the user wants to hear something. Every session starts without.
+    sound: Option<Sound>,
+    volume: Volume,
+    /// Why there is no sound any more, and since when.
+    sound_problem: Option<(String, Instant)>,
 }
 
 /// What to say if the agent on this computer could not be started.
@@ -636,6 +645,9 @@ impl Remote {
             wake,
             files: None,
             show_files: false,
+            sound: None,
+            volume: Volume::new(1.0),
+            sound_problem: None,
         }
     }
 
@@ -653,6 +665,10 @@ impl Remote {
         }
         self.pointer.follow_screens(&self.session.screens());
         self.fps.update(self.session.frames());
+        if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
+            self.sound = None;
+            self.sound_problem = Some((problem, Instant::now()));
+        }
 
         if self.show_files
             && let Some(files) = &self.files
@@ -705,6 +721,7 @@ impl Remote {
                         }
                         self.explain_mode(ui, rect, &free);
                     }
+                    self.explain_silence(ui, rect);
                     self.explain_lock(ui, rect);
                 }
                 _ => {
@@ -739,6 +756,8 @@ impl Remote {
             screens: &screens,
             show_files: self.show_files,
             copying: self.files.as_ref().and_then(Files::copying),
+            sound: self.sound.is_some(),
+            volume: self.volume.get(),
             lock: self.session.lock(),
         };
         match self.bar.show(ctx, place, &status, options, &mut self.pen) {
@@ -751,6 +770,17 @@ impl Remote {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
             Some(Action::ToggleFiles) => self.toggle_files(),
+            Some(Action::ToggleSound) => {
+                self.sound_problem = None;
+                self.sound = match self.sound {
+                    Some(_) => None,
+                    None => {
+                        let start = |source| Sound::start(source, self.volume.clone(), self.wake.clone());
+                        self.session.sound().map(start)
+                    }
+                };
+            }
+            Some(Action::SetVolume(volume)) => self.volume.set(volume),
             Some(Action::SetMode(mode)) => {
                 if self.mode == Mode::Pointing {
                     self.pen.put_away(&mut |mark| self.session.mark(mark));
@@ -847,7 +877,31 @@ impl Remote {
         self.bar.introduce(left);
         let doing = if self.mode == Mode::Pointing { "pointing" } else { "viewing" };
         let text = format!("You are only {doing}. Click the arrow in the bar above to take control.");
-        paint_hint(ui, rect, if self.mode == Mode::Pointing { 130.0 } else { 84.0 }, text);
+        paint_hint(ui, rect, self.hint_place(), text);
+    }
+
+    /// Tells the user why there is no sound.
+    fn explain_silence(&mut self, ui: &Ui, rect: Rect) {
+        // One thing at a time.
+        if self.refused.is_some_and(|at| at.elapsed() < HINT_TIME) {
+            return;
+        }
+        let Some((problem, at)) = &self.sound_problem else { return };
+        let Some(left) = PROBLEM_TIME.checked_sub(at.elapsed()) else { return };
+        ui.ctx().request_repaint_after(left);
+        self.bar.introduce(left);
+        // Those from the system have one already.
+        paint_hint(
+            ui,
+            rect,
+            self.hint_place(),
+            format!("There is no sound: {}.", problem.trim_end_matches('.')),
+        );
+    }
+
+    /// How far below the edge a hint goes, so that the bar does not cover it.
+    fn hint_place(&self) -> f32 {
+        if self.mode == Mode::Pointing { 130.0 } else { 84.0 }
     }
 
     /// Tells the user when the other computer's keyboard and mouse are not locked although they wanted that.

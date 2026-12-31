@@ -13,6 +13,7 @@ pub mod service;
 mod session;
 #[cfg(target_os = "linux")]
 pub mod setup;
+mod sound;
 pub mod update;
 mod video;
 
@@ -60,6 +61,7 @@ pub(crate) struct Agent {
     /// The session that someone at the computer wants to end.
     pub ended: watch::Sender<u64>,
     pub files: files::Files,
+    pub sound: sound::Turns,
     /// Held while someone is asked whether to quit.
     quitting: tokio::sync::Mutex<()>,
 }
@@ -171,6 +173,7 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         offers: Mutex::default(),
         active: Mutex::default(),
         files: files::Files::default(),
+        sound: sound::Turns::default(),
         quitting: tokio::sync::Mutex::default(),
     });
     let quit = Arc::new(Notify::new());

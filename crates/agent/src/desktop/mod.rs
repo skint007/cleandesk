@@ -32,11 +32,17 @@ mod marks;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "unsupported.rs")]
 pub mod native;
+#[cfg_attr(target_os = "linux", path = "linux_sound.rs")]
+#[cfg_attr(windows, path = "windows_sound.rs")]
+#[cfg_attr(target_os = "macos", path = "macos_sound.rs")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "unsupported_sound.rs")]
+mod native_sound;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
 mod outline;
 #[cfg(any(windows, target_os = "macos"))]
 mod polled_clipboard;
 mod screens;
+pub(crate) mod sound;
 mod test_pattern;
 pub mod tray;
 pub(crate) mod viewer;
@@ -64,6 +70,7 @@ pub use input_lock::InputLock;
 use marks::Marks;
 pub use screens::Screens;
 pub(crate) use screens::{ScreenId, ScreensBackend};
+use sound::Sound;
 pub use test_pattern::OwnKeyboard;
 use tokio::sync::{mpsc, watch};
 use tray::Tray;
@@ -93,7 +100,7 @@ impl Caller {
     }
 
     pub fn question(&self) -> String {
-        format!("{} wants to view and control this computer, including its files.", self.who())
+        format!("{} wants to view and control this computer, including its files and sound.", self.who())
     }
 
     /// The small print, if the question does not already say it.
@@ -201,6 +208,14 @@ impl Backend {
             Self::TestPattern { input, keyboard, .. } => {
                 Ok(test_pattern::open(input.clone(), keyboard.clone(), caller))
             }
+        }
+    }
+
+    /// Starts to capture what the computer plays, until the result is dropped.
+    pub(crate) fn listen(&self) -> Result<Sound> {
+        match self {
+            Self::Native => Sound::start(native_sound::capture),
+            Self::TestPattern { .. } => Sound::start(test_pattern::sing),
         }
     }
 
