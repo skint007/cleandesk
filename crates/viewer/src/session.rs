@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, Cursor, InputEvent, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
-    ViewerToAgent, shortened,
+    AgentToViewer, CLIPBOARD_LIMIT, Cursor, InputEvent, InputLock, Lockable, Mark, SESSION_VERSION, Screen,
+    Secret, VIDEO_LIMIT, ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
 use openh264::decoder::Decoder;
@@ -46,6 +46,7 @@ struct Shared {
     screens: Screens,
     pointer: Option<(u16, u16)>,
     cursor: Cursor,
+    lock: Option<InputLock>,
     /// The key for files, once the session has started.
     files: Option<Secret>,
 }
@@ -78,6 +79,7 @@ impl Session {
             screens: Screens::default(),
             pointer: None,
             cursor: Cursor::default(),
+            lock: None,
             files: None,
         }));
         let (input, input_rx) = mpsc::unbounded_channel();
@@ -154,6 +156,21 @@ impl Session {
     /// What the pointer looks like there.
     pub fn cursor(&self) -> Cursor {
         lock(&self.shared).cursor
+    }
+
+    /// Whether the computer's own keyboard and mouse are locked. `None` until the computer has said it.
+    pub fn lock(&self) -> Option<InputLock> {
+        lock(&self.shared).lock.clone()
+    }
+
+    /// Why they are not locked, if that is news since the last call.
+    pub fn take_lock_reason(&self) -> Option<String> {
+        lock(&self.shared).lock.as_mut()?.reason.take()
+    }
+
+    /// Asks the computer to lock its own keyboard and mouse, or to unlock them. [`Self::lock`] says what comes of it.
+    pub fn lock_input(&self, on: bool) {
+        let _ = self.messages.send(ViewerToAgent::LockInput(on));
     }
 
     /// Access to the computer's files, once the session has started.
@@ -238,6 +255,15 @@ async fn run(
                 }
                 AgentToViewer::Cursor(cursor) => {
                     lock(shared).cursor = cursor;
+                    wake();
+                    continue;
+                }
+                AgentToViewer::Lock(mut state) => {
+                    if let Lockable::OnlyMouse(why) | Lockable::Nothing(why) = &mut state.can {
+                        *why = shortened(std::mem::take(why));
+                    }
+                    state.reason = state.reason.map(shortened);
+                    lock(shared).lock = Some(state);
                     wake();
                     continue;
                 }

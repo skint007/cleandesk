@@ -39,6 +39,14 @@ impl<F: FnMut() -> Option<RECT>> Overlay<F> {
     pub fn new(selected: F) -> Self {
         Self { selected, window: None, windows: 0, attempts: Attempts::default() }
     }
+
+    /// Puts it in front of others that want to stay in front.
+    pub fn raise(&self) {
+        if let Some(window) = &self.window {
+            let keep = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE;
+            unsafe { SetWindowPos(window.handle, HWND_TOPMOST, 0, 0, 0, 0, keep) };
+        }
+    }
 }
 
 impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {

@@ -308,5 +308,6 @@ fn test_backend() -> Backend {
             info!("input: {event:?}");
         }
     });
-    Backend::TestPattern { answer: Answer::Once, input, tray: tokio::sync::mpsc::unbounded_channel().0 }
+    let tray = tokio::sync::mpsc::unbounded_channel().0;
+    Backend::TestPattern { answer: Answer::Once, input, tray, keyboard: Default::default() }
 }
