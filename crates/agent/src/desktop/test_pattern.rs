@@ -1,14 +1,17 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cleandesk_audio::{PACKET, RATE};
-use cleandesk_proto::{Cursor, InputEvent, Screen};
+use cleandesk_proto::{Cursor, InputEvent, Lockable, Screen};
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc;
 
+use super::input_lock::{EscHold, Locker, Over, Report};
 use super::marks::{Marks, Scene};
 use super::sound::Samples;
-use super::{Caller, Clipboard, Desktop, Frame, Screens};
+use super::{Caller, Clipboard, Desktop, Frame, InputLock, Screens};
 use crate::video::frame_channel;
 
 const SIZES: [(usize, usize); 2] = [(1280, 720), (800, 600)];
@@ -17,7 +20,7 @@ const CURSORS: [Cursor; 2] = [Cursor::ResizeHorizontal, Cursor::Text];
 /// Two screens that show colour bars with a moving white square, and a pointer that follows it and has
 /// another shape on each. Input goes to `observer`. Marks become part of the picture. Setting the clipboard makes it look as if someone there
 /// then copied the same text with "remote" and a number in front.
-pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Desktop {
+pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, caller: &Caller) -> Desktop {
     let (frame_tx, frames) = frame_channel();
     let (input, mut input_rx) = mpsc::channel(64);
     let (screens_side, screens) = Screens::new(None);
@@ -71,7 +74,46 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
             }
         }
     });
-    Desktop { frames, input, clipboard, screens: screens_side, marks }
+    Desktop { frames, input, clipboard, screens: screens_side, marks, lock: InputLock::new(keyboard) }
+}
+
+/// Pretends to be the computer's own keyboard, which can be locked.
+#[derive(Clone, Default)]
+pub struct OwnKeyboard {
+    esc: Arc<AtomicBool>,
+    locked: Arc<AtomicBool>,
+}
+
+impl OwnKeyboard {
+    /// As someone at the computer would.
+    pub fn press_esc(&self, is_down: bool) {
+        self.esc.store(is_down, Ordering::Relaxed);
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
+    }
+}
+
+impl Locker for OwnKeyboard {
+    fn can(&self) -> Lockable {
+        Lockable::KeyboardAndMouse
+    }
+
+    fn hold(&self, report: &Report, over: &Over) -> Result<()> {
+        let mut esc = EscHold::default();
+        self.locked.store(true, Ordering::Relaxed);
+        report.locked();
+        while !over.is_over() && !esc.is_done(Instant::now()) {
+            esc.update(self.esc.load(Ordering::Relaxed), Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.locked.store(false, Ordering::Relaxed);
+        if esc.is_done(Instant::now()) {
+            report.unlocked_here();
+        }
+        Ok(())
+    }
 }
 
 /// A tone of 440 Hz.

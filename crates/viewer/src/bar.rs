@@ -9,7 +9,7 @@ use eframe::egui::{
     vec2,
 };
 
-use cleandesk_proto::{Mark, MarkColor, Shape};
+use cleandesk_proto::{InputLock, Lockable, Mark, MarkColor, Shape};
 
 use crate::drawing::{Pen, Tool};
 use crate::icons::{self, Icon};
@@ -180,6 +180,8 @@ pub(crate) struct Status<'a> {
     pub sound: bool,
     /// From 0 to 1.
     pub volume: f32,
+    /// Of the other computer's own keyboard and mouse, once it is known.
+    pub lock: Option<InputLock>,
 }
 
 pub(crate) enum Action {
@@ -190,6 +192,8 @@ pub(crate) enum Action {
     SetVolume(f32),
     SetMode(Mode),
     SelectScreen(usize),
+    /// Lock the other computer's own keyboard and mouse, or unlock them.
+    LockInput(bool),
     /// Undo or clear.
     Mark(Mark),
 }
@@ -545,6 +549,11 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         }
         action = sound_buttons(ui, status).or(action);
         toggles(ui, status.mode == Mode::Controlling, options);
+        if let Some(lock) = &status.lock
+            && Clicks::on("lock", &lock_button(ui, lock, status.mode == Mode::Controlling))
+        {
+            action = Some(Action::LockInput(!lock.locked));
+        }
         separator(ui);
     }
     let tip = if options.pinned { "The bar stays open" } else { "Keep the bar open" };
@@ -601,6 +610,27 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
     if Clicks::on("shortcuts", &keys) {
         options.send_shortcuts = !options.send_shortcuts;
     }
+}
+
+/// Says how things are there, also if locking is not possible. A click then still asks for it, because that can change.
+fn lock_button(ui: &mut Ui, lock: &InputLock, controlling: bool) -> Response {
+    let (what, but) = match &lock.can {
+        Lockable::KeyboardAndMouse => ("keyboard and mouse", String::new()),
+        Lockable::OnlyMouse(why) => ("mouse", format!(". Its keyboard keeps working: {why}")),
+        Lockable::Nothing(why) => {
+            let tip = format!("Lock: not possible for the other computer's own keyboard and mouse: {why}");
+            return button(ui, icons::LOCK, Look::Off, &tip);
+        }
+    };
+    let (look, tip) = match (lock.locked, controlling) {
+        (true, _) => (Look::On, format!("Lock: only you can use the other computer's {what}{but}")),
+        (false, true) => (Look::Plain, format!("Lock: turn off the other computer's own {what}{but}")),
+        (false, false) => (
+            Look::Dimmed,
+            format!("Lock: turn off the other computer's own {what} once you take control{but}"),
+        ),
+    };
+    button(ui, icons::LOCK, look, &tip)
 }
 
 fn files_button(ui: &mut Ui, status: &Status) -> Response {

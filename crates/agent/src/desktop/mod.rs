@@ -5,14 +5,21 @@
 mod clipboard;
 #[cfg(windows)]
 pub mod clipboard_helper;
+mod input_lock;
 #[cfg(target_os = "linux")]
 mod linux_awake;
+#[cfg(target_os = "linux")]
+mod linux_lock;
 #[cfg(target_os = "linux")]
 mod linux_outline;
 #[cfg(target_os = "linux")]
 mod linux_overlay;
 #[cfg(target_os = "linux")]
 mod linux_tray;
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
+mod lock_note;
+#[cfg(target_os = "macos")]
+mod macos_lock;
 #[cfg(target_os = "macos")]
 mod macos_outline;
 #[cfg(target_os = "macos")]
@@ -42,6 +49,8 @@ pub(crate) mod viewer;
 #[cfg(windows)]
 mod windows_awake;
 #[cfg(windows)]
+mod windows_lock;
+#[cfg(windows)]
 mod windows_notice;
 #[cfg(windows)]
 mod windows_outline;
@@ -57,10 +66,12 @@ use anyhow::Result;
 use cleandesk_proto::InputEvent;
 pub use clipboard::Clipboard;
 pub(crate) use clipboard::ClipboardBackend;
+pub use input_lock::InputLock;
 use marks::Marks;
 pub use screens::Screens;
 pub(crate) use screens::{ScreenId, ScreensBackend};
 use sound::Sound;
+pub use test_pattern::OwnKeyboard;
 use tokio::sync::{mpsc, watch};
 use tray::Tray;
 
@@ -126,6 +137,8 @@ pub struct Desktop {
     pub screens: Screens,
     /// Shows something on top of the selected screen.
     pub marks: Marks,
+    /// Of the computer's own keyboard and mouse.
+    pub lock: InputLock,
 }
 
 /// A picture with even dimensions and 4 bytes per pixel, rows packed without padding.
@@ -183,6 +196,8 @@ pub enum Backend {
         input: mpsc::UnboundedSender<InputEvent>,
         /// Gets what a tray icon would.
         tray: mpsc::UnboundedSender<Tray>,
+        /// Stands for the one of the computer itself.
+        keyboard: OwnKeyboard,
     },
 }
 
@@ -190,7 +205,9 @@ impl Backend {
     pub async fn open(&self, caller: &Caller) -> Result<Desktop> {
         match self {
             Self::Native => native::open(caller).await,
-            Self::TestPattern { input, .. } => Ok(test_pattern::open(input.clone(), caller)),
+            Self::TestPattern { input, keyboard, .. } => {
+                Ok(test_pattern::open(input.clone(), keyboard.clone(), caller))
+            }
         }
     }
 
