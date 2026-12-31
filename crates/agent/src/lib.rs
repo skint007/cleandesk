@@ -22,14 +22,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{self, VersionMismatch, read_live, spawn_writer, tailnet_ip};
 use cleandesk_proto::{
-    Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Login, LoginReply, SESSION_VERSION, Secret,
-    ServerToAgent,
+    Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Login, LoginReply, PersonId, SESSION_VERSION,
+    Secret, ServerToAgent,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-pub use config::{Config, data_dir};
+pub use config::{Config, Trusted, data_dir};
 use desktop::Backend;
 use desktop::tray::{Choice, Tray};
 use door::{Connected, Door};
@@ -39,7 +39,10 @@ const TICKET_LIFETIME: Duration = Duration::from_secs(30);
 
 pub(crate) struct Offer {
     ticket: Secret,
+    pub person: PersonId,
+    /// Their name.
     pub viewer: String,
+    /// What the server says. Ask [`Door::asks`] what counts.
     pub access: Access,
     expires: Instant,
 }
@@ -74,6 +77,7 @@ impl Agent {
         match choice {
             Choice::Disconnect(session) => _ = self.ended.send_replace(session),
             Choice::Access(access) => self.door.choose(access),
+            Choice::AskAgain(number) => self.door.ask_again(|person| person.number == number),
             Choice::OpenViewer => desktop::viewer::open(None),
         }
     }
@@ -90,10 +94,7 @@ impl Agent {
         let mut offers = lock(&self.offers);
         offers.retain(|offer| offer.expires > Instant::now());
         let index = offers.iter().position(|offer| offer.ticket == *ticket)?;
-        let mut offer = offers.swap_remove(index);
-        // Also if it was chosen after the offer came.
-        offer.access = self.door.access(offer.access);
-        Some(offer)
+        Some(offers.swap_remove(index))
     }
 }
 
@@ -102,7 +103,7 @@ pub async fn enroll(server: &str, code: Secret, name: String, access: Access) ->
     let login = Login::Enroll { code, name, os: os_name(), access };
     match net::ask(server, DIRECTORY_VERSION, &login).await?.0 {
         LoginReply::Enrolled { id, key } => {
-            Ok(Config { server: server.to_owned(), id, key, ask_first: false })
+            Ok(Config { server: server.to_owned(), id, key, ask_first: false, always_allowed: Vec::new() })
         }
         LoginReply::Refused(reason) => bail!(reason),
         other => bail!("unexpected reply from the server: {other:?}"),
@@ -187,11 +188,15 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
     update::OTHER_PROTOCOL.store(false, Ordering::Relaxed);
     loop {
         match read_live(&mut reader, CONTROL_LIMIT).await? {
-            ServerToAgent::Ping => {}
+            ServerToAgent::Ping => agent.door.try_again(),
             ServerToAgent::Access(access) => agent.door.server_says(access),
-            ServerToAgent::Offer { offer, ticket, viewer, access } => {
+            ServerToAgent::AskAgain(people) => {
+                agent.door.ask_again(|person| people.contains(&person.id));
+                agent.door.say_allowed();
+            }
+            ServerToAgent::Offer { offer, ticket, person, viewer, access } => {
                 let expires = Instant::now() + TICKET_LIFETIME;
-                agent.add_offer(Offer { ticket, viewer, access, expires });
+                agent.add_offer(Offer { ticket, person, viewer, access, expires });
                 tx.send(AgentToServer::OfferReady { offer }).await.context("connection closed")?;
             }
         }

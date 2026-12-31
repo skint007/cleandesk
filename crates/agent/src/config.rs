@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cleandesk_proto::{Secret, write_private};
+use cleandesk_proto::{PersonId, Secret, write_private};
 use serde::{Deserialize, Serialize};
 
 /// This computer's identity, created by enrolling.
@@ -13,6 +13,16 @@ pub struct Config {
     /// Someone at the computer chose to be asked before each session. Nobody else can change that.
     #[serde(default)]
     pub ask_first: bool,
+    /// Whom someone at the computer chose to let in without asking from then on.
+    #[serde(default)]
+    pub always_allowed: Vec<Trusted>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trusted {
+    pub id: PersonId,
+    /// Only to be shown.
+    pub name: String,
 }
 
 impl Config {

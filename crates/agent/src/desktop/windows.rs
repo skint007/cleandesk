@@ -25,7 +25,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::tray::Tray;
 use super::windows_notice::{self, Shown};
 use super::windows_overlay::Overlay;
-use super::{Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, clipboard_helper, marks};
+use super::{
+    Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, clipboard_helper, marks,
+};
 use crate::video::frame_channel;
 
 const FRAME_TIME: Duration = Duration::from_millis(33);
@@ -64,7 +66,7 @@ pub fn show_tray(tray: Tray) {
     super::windows_tray::show(tray);
 }
 
-pub async fn ask(caller: &Caller) -> Result<bool> {
+pub async fn ask(caller: &Caller) -> Result<Answer> {
     let (question, origin) = (caller.question(), caller.origin());
     let (answer_tx, answer) = oneshot::channel();
     // Takes the question away when the viewer gives up and drops us.

@@ -83,6 +83,16 @@ impl Caller {
     }
 }
 
+/// What someone at the computer says to [`Caller::question`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Also if nobody answers.
+    No,
+    Once,
+    /// Now, and without asking from then on.
+    Always,
+}
+
 /// An open session with the screen and input devices. Dropping `input` ends it.
 pub struct Desktop {
     pub frames: Frames,
@@ -143,7 +153,8 @@ pub enum Backend {
     Native,
     /// A generated picture that ignores the real desktop, for trying things out and for tests.
     TestPattern {
-        approve: bool,
+        /// To every question.
+        answer: Answer,
         input: mpsc::UnboundedSender<InputEvent>,
         /// Gets what a tray icon would.
         tray: mpsc::UnboundedSender<Tray>,
@@ -171,11 +182,11 @@ impl Backend {
         matches!(self, Self::Native) && viewer::find().is_some()
     }
 
-    /// Asks whoever is at the computer to let `caller` in. No answer means no.
-    pub async fn ask(&self, caller: &Caller) -> Result<bool> {
+    /// Asks whoever is at the computer to let `caller` in.
+    pub async fn ask(&self, caller: &Caller) -> Result<Answer> {
         match self {
             Self::Native => native::ask(caller).await,
-            Self::TestPattern { approve, .. } => Ok(*approve),
+            Self::TestPattern { answer, .. } => Ok(*answer),
         }
     }
 

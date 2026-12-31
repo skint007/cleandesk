@@ -139,13 +139,21 @@ lower one by themselves.
 ## Access
 
 - **Ask first** (the default): someone at the computer has to allow each connection within 30 seconds. They
-  see your name if you have entered one in the viewer's settings, and which viewer you are connecting from.
+  see your name if you have entered one in the viewer's settings, and which viewer you are connecting from. With
+  "Always allow", the computer does not ask about that viewer again.
 - **Unattended**: connections start right away. A notification stays up while someone is connected.
 
 Admin viewers can switch between the two in a computer's menu, and rename or remove it there. The person at the
 computer can choose as well, from the CleanDesk icon in the tray (in the menu bar on a Mac). They have the last
 word: once they have chosen "Ask me first", only they can change it back. The computer remembers that itself
-and asks no matter what the server says.
+and asks no matter what the server says, except about those whom someone there always allowed.
+
+"Always allow" can only be chosen in the question at that computer. To take it back, use "Stop always allowing" in
+the icon's menu there. Admins and the computer's owner can also do it in the viewer, with "Ask again" where they
+share the computer. That works while the computer is offline too: it then hears of it when it comes back. A session that is open goes on,
+and someone who was just about to connect can still do so for up to 30 seconds. Someone who
+was removed from the server and invited again has to ask again, also with the same name. The computer relies on the
+server to say who is connecting, so whoever breaks into the server could pass for someone who is always allowed.
 
 The icon turns orange while someone is connected, and its menu can end the session. If the viewer is installed
 on the same computer, the menu also has "Open CleanDesk" (not on a Mac). It brings back the viewer's window if

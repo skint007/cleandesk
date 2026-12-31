@@ -7,7 +7,7 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cleandesk_agent::Config;
-use cleandesk_agent::desktop::{Backend, Caller};
+use cleandesk_agent::desktop::{Answer, Backend, Caller};
 use cleandesk_proto::{AGENT_PORT, Access, Secret, net};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -278,5 +278,5 @@ fn test_backend() -> Backend {
             info!("input: {event:?}");
         }
     });
-    Backend::TestPattern { approve: true, input, tray: tokio::sync::mpsc::unbounded_channel().0 }
+    Backend::TestPattern { answer: Answer::Once, input, tray: tokio::sync::mpsc::unbounded_channel().0 }
 }

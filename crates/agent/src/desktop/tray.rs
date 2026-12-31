@@ -1,6 +1,6 @@
 //! What the icon in the tray shows and offers. Each platform only has to display it.
 
-use cleandesk_proto::Access;
+use cleandesk_proto::{Access, PersonId};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use tokio::sync::{mpsc, watch};
 
@@ -20,14 +20,26 @@ pub struct Status {
     pub locked: bool,
     /// Someone here chose to let people in, but the server has not confirmed it yet.
     pub releasing: bool,
+    /// Who gets in without asking, by the choice of someone here.
+    pub always_allowed: Vec<Allowed>,
     /// The viewer is installed here too.
     pub viewer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allowed {
+    /// For [`Choice::AskAgain`]. Never used again, in case a menu is still open when someone else gets their place.
+    pub number: u64,
+    pub id: PersonId,
+    pub name: String,
 }
 
 /// What the person at the computer has chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Access(Access),
+    /// No longer let the person with this number in without asking.
+    AskAgain(u64),
     /// End the session with this number.
     Disconnect(u64),
     /// Show the window of the viewer.
@@ -101,6 +113,14 @@ impl Status {
             chosen: Some(self.access == Some(Access::Unattended) || self.releasing),
             choice: possible.then_some(Choice::Access(Access::Unattended)),
         });
+        if !self.always_allowed.is_empty() {
+            menu.push(Entry::Separator);
+        }
+        for person in &self.always_allowed {
+            let (label, choice) =
+                (format!("Stop always allowing {}", person.name), Some(Choice::AskAgain(person.number)));
+            menu.push(Entry::Action { label, chosen: None, choice });
+        }
         menu
     }
 
@@ -180,6 +200,9 @@ mod tests {
         assert!(choices(&status).iter().all(|(_, _, choice)| *choice != Some(Choice::OpenViewer)));
         status.viewer = true;
         assert_eq!(choices(&status)[1], ("Open CleanDesk".into(), None, Some(Choice::OpenViewer)));
+        status.always_allowed.push(Allowed { number: 4, id: "b".into(), name: "Ben".into() });
+        let stop = ("Stop always allowing Ben".into(), None, Some(Choice::AskAgain(4)));
+        assert_eq!(choices(&status).last(), Some(&stop));
     }
 
     #[test]

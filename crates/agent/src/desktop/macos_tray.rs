@@ -104,7 +104,9 @@ fn tag(choice: Choice) -> isize {
         Choice::Access(Access::Ask) => 0,
         Choice::Access(Access::Unattended) => 1,
         Choice::OpenViewer => 2,
-        Choice::Disconnect(session) => session as isize + 3,
+        // These two take turns.
+        Choice::Disconnect(session) => session as isize * 2 + 3,
+        Choice::AskAgain(number) => number as isize * 2 + 4,
     }
 }
 
@@ -113,7 +115,10 @@ fn choice(tag: isize) -> Option<Choice> {
         0 => Some(Choice::Access(Access::Ask)),
         1 => Some(Choice::Access(Access::Unattended)),
         2 => Some(Choice::OpenViewer),
-        _ => Some(Choice::Disconnect(u64::try_from(tag.checked_sub(3)?).ok()?)),
+        _ => {
+            let rest = u64::try_from(tag.checked_sub(3)?).ok()?;
+            Some(if rest % 2 == 0 { Choice::Disconnect(rest / 2) } else { Choice::AskAgain(rest / 2) })
+        }
     }
 }
 
@@ -157,6 +162,8 @@ mod tests {
             Choice::OpenViewer,
             Choice::Disconnect(0),
             Choice::Disconnect(41),
+            Choice::AskAgain(0),
+            Choice::AskAgain(41),
         ] {
             assert_eq!(choice(tag(original)), Some(original));
         }
