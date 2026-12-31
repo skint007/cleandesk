@@ -148,6 +148,9 @@ into the server cannot use it to take over the others. To set this up, once:
 To publish a version, change it in `Cargo.toml`, run `cargo check` to bring it into `Cargo.lock`, commit, and
 install it on the server first. Then run `packaging/release.sh`. The file says what it needs.
 
+The script also moves the branch `release`, which the package for Arch Linux is built from. So Arch computers get a
+version with `pacman -Syu` within a day after it was published, and nothing before that.
+
 If a version turns out to be bad although it stays connected, turn off "Offer updates to computers" in the viewer's
 settings under Server, so that no more computers install it. Then publish a fixed one with a higher number and turn
 it on again. If the viewer cannot connect any more, because it needs that update itself, turn it on with
