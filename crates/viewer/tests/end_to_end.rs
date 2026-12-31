@@ -7,7 +7,7 @@ use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_agent::desktop::{Answer, Backend};
 use cleandesk_proto::net;
 use cleandesk_proto::{
-    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, DIRECTORY_VERSION, Device, FileRequest,
+    Access, AgentToServer, CLIPBOARD_LIMIT, CONTROL_LIMIT, Cursor, DIRECTORY_VERSION, Device, FileRequest,
     InputEvent, Login, LoginReply, Mark, MarkColor, Purpose, SESSION_VERSION, Secret, ServerSetting,
     ServerSettings, ServerToAgent, ServerToViewer, Shape, VIDEO_LIMIT, ViewerToAgent, ViewerToServer, keys,
     read_msg, write_msg,
@@ -376,6 +376,7 @@ async fn switching_screens() {
     until("two screens", || session.screens().all.len() == 2).await;
     assert_eq!(session.screens().selected, 0);
     until("the pointer", || session.pointer().is_some()).await;
+    until("its shape", || session.cursor() == Cursor::ResizeHorizontal).await;
 
     let held = InputEvent::Key { code: keys::LEFT_SHIFT, pressed: true };
     session.input().send(held).unwrap();
@@ -388,6 +389,7 @@ async fn switching_screens() {
     })
     .await;
     assert_eq!(session.screens().selected, 1);
+    until("the shape on that screen", || session.cursor() == Cursor::Text).await;
     // Keys that were held for the first screen are let go.
     let released = InputEvent::Key { code: keys::LEFT_SHIFT, pressed: false };
     assert_eq!(world.input.recv().await, Some(released));

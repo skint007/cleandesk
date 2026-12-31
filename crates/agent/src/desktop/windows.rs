@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cleandesk_proto::{InputEvent, MouseButton, Screen, keys};
+use cleandesk_proto::{Cursor, InputEvent, MouseButton, Screen, keys};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::*;
@@ -184,6 +184,28 @@ fn report_pointer(screens: &ScreensBackend, id: ScreenId, area: &RECT) {
         known.then_some((position.0.into(), position.1.into())),
         (width.into(), height.into()),
     );
+    screens.report_cursor(if known { shape(info.hCursor) } else { Cursor::default() });
+}
+
+/// Programs that use one of the system's cursors all get the same handle.
+fn shape(cursor: HCURSOR) -> Cursor {
+    let shapes = [
+        (IDC_ARROW, Cursor::Arrow),
+        (IDC_IBEAM, Cursor::Text),
+        (IDC_HAND, Cursor::Hand),
+        (IDC_WAIT, Cursor::Wait),
+        (IDC_APPSTARTING, Cursor::Progress),
+        (IDC_CROSS, Cursor::Cross),
+        (IDC_HELP, Cursor::Help),
+        (IDC_NO, Cursor::NotAllowed),
+        (IDC_SIZEALL, Cursor::Move),
+        (IDC_SIZEWE, Cursor::ResizeHorizontal),
+        (IDC_SIZENS, Cursor::ResizeVertical),
+        (IDC_SIZENWSE, Cursor::ResizeNwSe),
+        (IDC_SIZENESW, Cursor::ResizeNeSw),
+    ];
+    let found = shapes.into_iter().find(|(name, _)| unsafe { LoadCursorW(null_mut(), *name) } == cursor);
+    found.map(|(_, shape)| shape).unwrap_or_default()
 }
 
 /// Publishes the selected screen whenever it changes, until nobody is watching.
@@ -458,5 +480,14 @@ mod tests {
         assert_eq!(Key::from_evdev(keys::F23), Some(Key::Scan(0x6e)));
         assert_eq!(Key::from_evdev(keys::DELETE), Some(Key::Extended(0x53)));
         assert_eq!(Key::from_evdev(0), None);
+    }
+
+    #[test]
+    fn shapes_of_the_pointer() {
+        let system = |name| shape(unsafe { LoadCursorW(null_mut(), name) });
+        assert_eq!(system(IDC_SIZEWE), Cursor::ResizeHorizontal);
+        assert_eq!(system(IDC_IBEAM), Cursor::Text);
+        assert_eq!(system(IDC_UPARROW), Cursor::Arrow);
+        assert_eq!(shape(null_mut()), Cursor::Arrow);
     }
 }

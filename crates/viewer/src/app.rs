@@ -22,7 +22,7 @@ use crate::drawing::{Pen, Tool};
 use crate::files::Files;
 use crate::files_panel;
 use crate::keyboard::{Grab, Target};
-use crate::pointer::{Pointer, normalize};
+use crate::pointer::{self, Pointer, normalize};
 use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::updates::{self, News, Updates};
@@ -567,6 +567,12 @@ impl Remote {
                         let (events, latest) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
                         let send = |event| _ = self.session.input().send(event);
                         self.pointer.control(&events, latest, rect, free, send);
+                        // The arrow is what it is anyway, unless something here wants another one, such as the edge
+                        // of the files.
+                        let icon = pointer::icon(self.session.cursor());
+                        if icon != egui::CursorIcon::Default && self.pointer.is_there(free) {
+                            ctx.set_cursor_icon(icon);
+                        }
                     } else {
                         self.pointer.rest(ctx.pointer_latest_pos());
                         if self.mode == Mode::Pointing {

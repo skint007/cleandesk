@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, InputEvent, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
+    AgentToViewer, CLIPBOARD_LIMIT, Cursor, InputEvent, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
     ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
@@ -45,6 +45,7 @@ struct Shared {
     copied: Option<String>,
     screens: Screens,
     pointer: Option<(u16, u16)>,
+    cursor: Cursor,
     /// The key for files, once the session has started.
     files: Option<Secret>,
 }
@@ -76,6 +77,7 @@ impl Session {
             copied: None,
             screens: Screens::default(),
             pointer: None,
+            cursor: Cursor::default(),
             files: None,
         }));
         let (input, input_rx) = mpsc::unbounded_channel();
@@ -147,6 +149,11 @@ impl Session {
     /// there.
     pub fn pointer(&self) -> Option<(u16, u16)> {
         lock(&self.shared).pointer
+    }
+
+    /// What the pointer looks like there.
+    pub fn cursor(&self) -> Cursor {
+        lock(&self.shared).cursor
     }
 
     /// Access to the computer's files, once the session has started.
@@ -226,6 +233,11 @@ async fn run(
                 }
                 AgentToViewer::Pointer(pointer) => {
                     lock(shared).pointer = pointer;
+                    wake();
+                    continue;
+                }
+                AgentToViewer::Cursor(cursor) => {
+                    lock(shared).cursor = cursor;
                     wake();
                     continue;
                 }

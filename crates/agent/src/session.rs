@@ -112,6 +112,7 @@ async fn session(
 
     let mut pointer = desktop.screens.pointer.clone();
     let mut next_pointer = tokio::time::Instant::now();
+    let mut cursor = desktop.screens.cursor.clone();
 
     let flow = Arc::new(Flow::new());
     let mut encoder = video::spawn(desktop.frames, flow.clone(), tx.clone());
@@ -159,6 +160,10 @@ async fn session(
                         (Some(_), Err(_)) => pointer.mark_changed(),
                         (None, _) => {}
                     }
+                }
+                Ok(()) = cursor.changed() => {
+                    let shape = *cursor.borrow_and_update();
+                    let _ = tx.send(AgentToViewer::Cursor(shape)).await;
                 }
                 // The encoder may be waiting for the viewer and not notice either of these.
                 () = tx.closed() => break Ok("the viewer stopped receiving"),

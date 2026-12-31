@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use cleandesk_proto::{InputEvent, MouseButton, Point};
-use eframe::egui::{Event, MouseWheelUnit, PointerButton, Pos2, Rect, Vec2};
+use cleandesk_proto::{Cursor, InputEvent, MouseButton, Point};
+use eframe::egui::{CursorIcon, Event, MouseWheelUnit, PointerButton, Pos2, Rect, Vec2};
 
 use crate::session::Screens;
 
@@ -126,6 +126,30 @@ impl Pointer {
         }
         self.position = latest;
     }
+
+    /// Whether what the user does with the pointer goes to the other computer. `free` as in [`Self::control`].
+    pub fn is_there(&self, free: impl Fn(Pos2) -> bool) -> bool {
+        !self.held.is_empty() || self.position.is_some_and(free)
+    }
+}
+
+/// How this computer shows such a pointer.
+pub(crate) fn icon(cursor: Cursor) -> CursorIcon {
+    match cursor {
+        Cursor::Arrow => CursorIcon::Default,
+        Cursor::Text => CursorIcon::Text,
+        Cursor::Hand => CursorIcon::PointingHand,
+        Cursor::Wait => CursorIcon::Wait,
+        Cursor::Progress => CursorIcon::Progress,
+        Cursor::Cross => CursorIcon::Crosshair,
+        Cursor::Help => CursorIcon::Help,
+        Cursor::NotAllowed => CursorIcon::NotAllowed,
+        Cursor::Move => CursorIcon::Move,
+        Cursor::ResizeHorizontal => CursorIcon::ResizeHorizontal,
+        Cursor::ResizeVertical => CursorIcon::ResizeVertical,
+        Cursor::ResizeNwSe => CursorIcon::ResizeNwSe,
+        Cursor::ResizeNeSw => CursorIcon::ResizeNeSw,
+    }
 }
 
 fn remote(button: PointerButton) -> MouseButton {
@@ -242,6 +266,18 @@ mod tests {
         assert_eq!(frame(&mut pointer, &[button(LEFT, true, 5, 500)]), ["5,500", "Left down"]);
         let events = [button(RIGHT, true, 5, 50), button(RIGHT, false, 5, 50), button(LEFT, false, 5, 60)];
         assert_eq!(frame(&mut pointer, &events), ["5,60", "Left up"]);
+    }
+
+    #[test]
+    fn is_there_on_the_picture_and_while_something_is_held() {
+        let mut pointer = Pointer::default();
+        assert!(!pointer.is_there(free));
+        frame(&mut pointer, &[moved(5, 500)]);
+        assert!(pointer.is_there(free));
+        frame(&mut pointer, &[button(LEFT, true, 5, 500), moved(5, 50)]);
+        assert!(pointer.is_there(free));
+        frame(&mut pointer, &[button(LEFT, false, 5, 50)]);
+        assert!(!pointer.is_there(free));
     }
 
     #[test]

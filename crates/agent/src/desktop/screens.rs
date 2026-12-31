@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cleandesk_proto::{Point, Screen};
+use cleandesk_proto::{Cursor, Point, Screen};
 use tokio::sync::watch;
 
 use super::Frame;
@@ -18,6 +18,8 @@ pub struct Screens {
     seen: Vec<ScreenId>,
     /// Where the pointer is on the shown screen.
     pub pointer: watch::Receiver<Option<Point>>,
+    /// What it looks like.
+    pub cursor: watch::Receiver<Cursor>,
 }
 
 /// The platform's side of [`Screens`].
@@ -25,6 +27,7 @@ pub struct Screens {
 pub(crate) struct ScreensBackend {
     state: Arc<watch::Sender<State>>,
     pointer: Arc<watch::Sender<Option<Point>>>,
+    cursor: Arc<watch::Sender<Cursor>>,
 }
 
 #[derive(Default)]
@@ -58,9 +61,10 @@ impl Screens {
         let mut changes = state.subscribe();
         changes.mark_changed();
         let (pointer_tx, pointer) = watch::channel(None);
+        let (cursor_tx, cursor) = watch::channel(Cursor::default());
         (
-            Self { state: state.clone(), changes, seen: Vec::new(), pointer },
-            ScreensBackend { state, pointer: pointer_tx.into() },
+            Self { state: state.clone(), changes, seen: Vec::new(), pointer, cursor },
+            ScreensBackend { state, pointer: pointer_tx.into(), cursor: cursor_tx.into() },
         )
     }
 
@@ -165,6 +169,10 @@ impl ScreensBackend {
         let scale = |v: f64, size: f64| (v / (size - 1.0).max(1.0) * f64::from(u16::MAX)) as u16;
         let pointer = inside.map(|(x, y)| (scale(x, width), scale(y, height)));
         self.pointer.send_if_modified(|current| std::mem::replace(current, pointer) != pointer);
+    }
+
+    pub fn report_cursor(&self, cursor: Cursor) {
+        self.cursor.send_if_modified(|current| std::mem::replace(current, cursor) != cursor);
     }
 }
 
