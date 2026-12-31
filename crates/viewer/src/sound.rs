@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use cleandesk_audio::{Incoming, MAX_IN_FLIGHT, Player, Volume};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{SESSION_VERSION, SOUND_LIMIT, Secret, SoundMsg, ViewerToAgent, shortened};
@@ -86,7 +86,11 @@ async fn play(source: &Source, volume: Volume) -> Result<Infallible> {
     let _player = Player::start(incoming.clone(), volume, |e| _ = failed_tx.send(e))?;
     tokio::select! {
         result = source.receive(&incoming) => result,
-        Ok(e) = failed => Err(e.context("it cannot be played on your side")),
+        // Without a reason if its thread has crashed.
+        failed = failed => {
+            let e = failed.unwrap_or_else(|_| anyhow!("something went wrong in CleanDesk"));
+            Err(e.context("it cannot be played on your side"))
+        }
     }
 }
 
