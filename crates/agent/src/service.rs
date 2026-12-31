@@ -41,7 +41,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -333,6 +335,8 @@ enum Event {
     Stop,
     /// Run the agent, also if someone has quit it.
     Run,
+    /// The screen belongs to another user now.
+    Switched,
 }
 
 /// Reaches [`supervise`].
@@ -356,6 +360,14 @@ fn supervise() -> Result<()> {
         // The agent comes back at the next login.
         ServiceControl::SessionChange(change) if change.reason == SessionChangeReason::SessionLogon => {
             tell(Event::Run)
+        }
+        ServiceControl::SessionChange(change)
+            if matches!(
+                change.reason,
+                SessionChangeReason::ConsoleConnect | SessionChangeReason::ConsoleDisconnect
+            ) =>
+        {
+            tell(Event::Switched)
         }
         ServiceControl::SessionChange(_) | ServiceControl::Interrogate => {
             ServiceControlHandlerResult::NoError
@@ -541,7 +553,8 @@ fn keep_running(
         }
         // Also the delay before trying again after a failure.
         match events.recv_timeout(Duration::from_secs(1)) {
-            Err(RecvTimeoutError::Timeout) => {}
+            // For the second, looking at once is enough.
+            Err(RecvTimeoutError::Timeout) | Ok(Event::Switched) => {}
             Ok(Event::Run) => {
                 quit = false;
                 // It has just ended because someone quit it, but this came after that.
@@ -606,7 +619,7 @@ impl Drop for Acting {
     }
 }
 
-/// The answer to who is signed in at this computer's screen.
+/// The answer to who is signed in where the agent runs.
 pub(crate) enum UserToken {
     Token(Token),
     Nobody,
@@ -615,10 +628,15 @@ pub(crate) enum UserToken {
 }
 
 impl UserToken {
+    /// Asks about our own session, not about the one that has the screen. Right after someone has switched to another
+    /// user, that one is somebody else's, until the service has noticed and ends us.
     pub fn signed_in() -> Self {
-        let mut token = null_mut();
+        let (mut session, mut token) = (NO_SESSION, null_mut());
         unsafe {
-            if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut token) != 0 {
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+                return Self::Nobody;
+            }
+            if WTSQueryUserToken(session, &mut token) != 0 {
                 return Self::Token(Token(Owned(token)));
             }
             if GetLastError() == ERROR_PRIVILEGE_NOT_HELD { Self::NotAllowed } else { Self::Nobody }
