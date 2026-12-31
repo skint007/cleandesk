@@ -466,8 +466,11 @@ impl Room {
     }
 
     fn tell_window(&self, msg: ToWindow) {
-        if let Some(window) = &self.window {
-            window.tell(msg);
+        let Some(window) = &self.window else { return };
+        match msg {
+            // There can be any number of these, as the viewer likes.
+            ToWindow::Sound(_) | ToWindow::Theirs(_) => window.tell(msg),
+            ToWindow::Accepted | ToWindow::Connected | ToWindow::TurnOn => window.tell_surely(msg),
         }
     }
 

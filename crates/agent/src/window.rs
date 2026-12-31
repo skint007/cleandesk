@@ -33,6 +33,8 @@ pub(crate) enum Missing {
 /// The agent's side of a window, which gets and says these messages. The process ends when this is dropped.
 pub(crate) struct Window<To, From> {
     queue: mpsc::Sender<To>,
+    /// Goes first, and has no limit.
+    important: mpsc::UnboundedSender<To>,
     /// Ends when the window does.
     pub said: mpsc::Receiver<From>,
     process: Box<dyn Running>,
@@ -68,13 +70,19 @@ where
         process: impl Running + 'static,
     ) -> Self {
         let (queue, mut queued) = mpsc::channel(WAITING);
+        let (important, mut important_queued) = mpsc::unbounded_channel();
         // On its own, because the program can take a while until it reads what we say.
         tokio::spawn(async move {
             write_msg(&mut input, &start).await?;
-            while let Some(msg) = queued.recv().await {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    Some(msg) = important_queued.recv() => msg,
+                    Some(msg) = queued.recv() => msg,
+                    else => return anyhow::Ok(()),
+                };
                 write_msg::<To>(&mut input, &msg).await?;
             }
-            anyhow::Ok(())
         });
         let (said_tx, said) = mpsc::channel(32);
         tokio::spawn(async move {
@@ -84,7 +92,7 @@ where
                 }
             }
         });
-        Self { queue, said, process: Box::new(process) }
+        Self { queue, important, said, process: Box::new(process) }
     }
 
     /// Starts a process with it: this program with `command`, which gets `start` first.
@@ -133,6 +141,11 @@ where
     /// Does not wait for a window that hangs. If this gets lost, the window has not said that it is there either.
     pub fn tell(&self, msg: To) {
         let _ = self.queue.try_send(msg);
+    }
+
+    /// The same for what must not get lost. Only for what the viewer cannot cause any number of times.
+    pub fn tell_surely(&self, msg: To) {
+        let _ = self.important.send(msg);
     }
 
     /// To be called before telling it to come to the front.
