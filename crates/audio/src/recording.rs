@@ -7,7 +7,7 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, Sample, SampleFormat, StreamConfig};
 
 use crate::device::Input;
-use crate::playback::{Value, goes_on};
+use crate::playback::goes_on;
 use crate::{RATE, Resampler, milliseconds};
 
 /// How often to look whether the microphone should be on.
@@ -196,7 +196,7 @@ fn open(
     let channels = usize::from(config.channels.max(1));
     let (mut resampler, mut count) = (Resampler::default(), 0);
     let (hear, still_on, works) = (hear.clone(), switch.clone(), events.clone());
-    let record = move |data: &[Value], _: &cpal::InputCallbackInfo| {
+    let record = move |data: &[f32], _: &cpal::InputCallbackInfo| {
         // Right away, because closing the stream takes a moment.
         if !still_on.is_on() {
             return;
