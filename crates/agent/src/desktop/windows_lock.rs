@@ -111,14 +111,17 @@ impl Locker for WindowsLocker {
     }
 }
 
-/// Whether something covers every window, also those in front: a game that has the screen for itself, or the picture that
-/// Windows shows while the screen is locked. That one is on the same desktop as the programs, until someone wants to sign
+/// Whether something covers every window, also those in front: a game that has the screen for itself, a screen saver, or
+/// the picture that Windows shows while the screen is locked. That one is on the same desktop as the programs, until someone wants to sign
 /// in.
 pub(super) fn is_hidden() -> bool {
-    let mut state = 0;
-    // SAFETY: Windows writes one number there.
-    let result = unsafe { SHQueryUserNotificationState(&mut state) };
-    (result >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN) || !is_unlocked()
+    let (mut state, mut has_saver) = (0, FALSE);
+    // SAFETY: Windows writes one number to each.
+    let result = unsafe {
+        SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, (&raw mut has_saver).cast(), 0);
+        SHQueryUserNotificationState(&mut state)
+    };
+    (result >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN) || has_saver != FALSE || !is_unlocked()
 }
 
 /// Whether Windows says that our session is not locked. If it does not say, that counts as locked.
