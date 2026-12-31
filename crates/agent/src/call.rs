@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::info;
 
-use crate::desktop::{Backend, Question};
+use crate::desktop::{Backend, Caller, Question};
 use crate::window::Missing;
 use crate::{Agent, lock};
 use window::{FromWindow, Start, ToWindow, Window};
@@ -76,13 +76,13 @@ pub(crate) enum News {
 }
 
 impl Call {
-    /// `viewer` is the name of who is connected.
-    pub fn new(lines: Arc<Lines>, backend: Backend, viewer: String) -> Self {
+    /// `caller` is who is connected.
+    pub fn new(lines: Arc<Lines>, backend: Backend, caller: Caller) -> Self {
         let (requests, requests_rx) = mpsc::channel(32);
         let (news_tx, news) = mpsc::unbounded_channel();
         let room = Room {
             backend,
-            viewer,
+            caller,
             stage: Stage::Off,
             question: None,
             questions: 0,
@@ -183,7 +183,7 @@ struct Asked {
 
 struct Room {
     backend: Backend,
-    viewer: String,
+    caller: Caller,
     stage: Stage,
     question: Option<Asked>,
     /// Counts them.
@@ -222,9 +222,23 @@ impl Room {
                     None => std::future::pending().await,
                 }
             };
+            let (heard, connected) = match &mut self.line {
+                Some(line) => (Some(&mut line.heard), Some((&line.queue, &mut line.ended))),
+                None => (None, None),
+            };
             let heard = async {
-                match &mut self.line {
-                    Some(line) => line.hear().await,
+                match heard {
+                    Some(heard) => heard.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let lost = async {
+                match connected {
+                    // It can also only show when we send something.
+                    Some((queue, ended)) => tokio::select! {
+                        _ = ended => {}
+                        () = queue.closed() => {}
+                    },
                     None => std::future::pending().await,
                 }
             };
@@ -242,6 +256,17 @@ impl Room {
             };
             let done = tokio::select! {
                 biased;
+                // What ends the call comes first. The viewer decides how much there is of the rest.
+                () = late => match self.stage {
+                    Stage::Opening { .. } => self.end("the window for the call did not open there"),
+                    Stage::Offered => self.end("nobody has answered on your side"),
+                    _ => self.end("the viewer did not connect"),
+                },
+                said = said => match said {
+                    Some(said) => self.hear_window(said),
+                    None => self.end("the window that shows the call there was closed"),
+                },
+                () = lost => self.end("the connection for the voices was lost"),
                 request = requests.recv() => match request {
                     Some(Request::Viewer(request)) => self.hear_viewer(request),
                     Some(Request::Open) if self.stage == Stage::Off => self.prepare(Why::Here),
@@ -262,22 +287,12 @@ impl Room {
                     Ok(())
                 }
                 answer = answer => self.answered(answer),
-                said = said => match said {
-                    Some(said) => self.hear_window(said),
-                    None => self.end("the window that shows the call there was closed"),
-                },
-                heard = heard => match heard {
-                    Some(SoundMsg::Failed(reason)) => self.end(&shortened(reason)),
-                    Some(msg) => {
+                Some(msg) = heard => match msg {
+                    SoundMsg::Failed(reason) => self.end(&shortened(reason)),
+                    msg => {
                         self.tell_window(ToWindow::Sound(msg));
                         Ok(())
                     }
-                    None => self.end("the connection for the voices was lost"),
-                },
-                () = late => match self.stage {
-                    Stage::Opening { .. } => self.end("the window for the call did not open there"),
-                    Stage::Offered => self.end("nobody has answered on your side"),
-                    _ => self.end("the viewer did not connect"),
                 },
             };
             if done.is_err() {
@@ -323,9 +338,9 @@ impl Room {
         if let Some(question) = self.question.as_mut().filter(|question| question.number == number) {
             let backend = self.backend.clone();
             let text = match question.why {
-                Why::Viewer => Question::call_from(&self.viewer),
-                Why::Here => Question::call_to(&self.viewer),
-                Why::Again => Question::microphone_again(&self.viewer),
+                Why::Viewer => Question::call_from(&self.caller),
+                Why::Here => Question::call_to(&self.caller),
+                Why::Again => Question::microphone_again(&self.caller),
             };
             question.answer = Some(Box::pin(async move {
                 tokio::time::sleep(SETTLE).await;
@@ -361,7 +376,7 @@ impl Room {
 
     fn open_window(&mut self, offer: bool) -> Result<(), Over> {
         self.microphone = Microphone::default();
-        match self.backend.call_window(Start { viewer: self.viewer.clone() }) {
+        match self.backend.call_window(Start { viewer: self.caller.who().to_owned() }) {
             Ok(window) => {
                 self.window = Some(window);
                 self.stage = Stage::Opening { offer };
@@ -470,8 +485,9 @@ impl Drop for Room {
 /// The connection for the voices, until dropped.
 struct Line {
     queue: mpsc::Sender<SoundMsg>,
-    /// Ends when the connection does.
     heard: mpsc::Receiver<SoundMsg>,
+    /// Is done when nothing can be heard any more, also if there is something left in `heard`.
+    ended: oneshot::Receiver<()>,
 }
 
 impl Line {
@@ -481,7 +497,9 @@ impl Line {
         let (queue, queued) = mpsc::channel(WAITING);
         spawn_writer(writer, queued, SoundMsg::Ping);
         let (heard_tx, heard) = mpsc::channel(WAITING);
+        let (until_the_end, ended) = oneshot::channel();
         tokio::spawn(async move {
+            let _until_the_end = until_the_end;
             // Would wait for the next message otherwise, although nobody listens any more.
             let work = async {
                 while let Ok(msg) = read_live(&mut reader, SOUND_LIMIT).await {
@@ -495,15 +513,7 @@ impl Line {
                 () = work => {}
             }
         });
-        Self { queue, heard }
-    }
-
-    /// What the viewer says. `None` if the connection is lost, also if that only shows when we send something.
-    async fn hear(&mut self) -> Option<SoundMsg> {
-        tokio::select! {
-            msg = self.heard.recv() => msg,
-            () = self.queue.closed() => None,
-        }
+        Self { queue, heard, ended }
     }
 
     /// Does not wait. There is room for everything, unless the viewer is gone.

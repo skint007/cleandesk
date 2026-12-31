@@ -121,7 +121,7 @@ async fn session(
     }
     let (files, allowed) = agent.files.allow();
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
-    let mut call = Call::new(agent.lines.clone(), agent.backend.clone(), caller.who().to_owned());
+    let mut call = Call::new(agent.lines.clone(), agent.backend.clone(), caller.clone());
     // Whoever is there is asked something that the viewer must not answer, and whether there is a call or one is about
     // to be.
     let (mut is_asking, mut is_calling) = (false, false);

@@ -127,6 +127,8 @@ impl Caller {
 #[derive(Debug, Clone)]
 pub(crate) struct Question {
     pub text: String,
+    /// The small print, see [`Caller::origin`].
+    pub origin: Option<String>,
     pub no: &'static str,
     pub yes: &'static str,
     /// What happens without an answer, which is the same as after a no.
@@ -143,6 +145,7 @@ impl Question {
     pub fn quit(name: &str) -> Self {
         Self {
             text: format!("{name} is connected to this computer. Quit CleanDesk and end the session?"),
+            origin: None,
             no: "Cancel",
             yes: "Quit",
             silence: "Without an answer, CleanDesk keeps running.",
@@ -150,27 +153,33 @@ impl Question {
         }
     }
 
-    const SILENCE: &str = "Without an answer, the microphone stays off.";
-
-    /// `name` wants to talk.
-    pub fn call_from(name: &str) -> Self {
+    /// `caller` wants to talk.
+    pub fn call_from(caller: &Caller) -> Self {
+        let who = caller.who();
         let text = format!(
-            "{name} wants to talk to you. If you accept, they can hear the microphone of this computer."
+            "{who} wants to talk to you. If you accept, they can hear the microphone of this computer."
         );
-        Self { text, no: "Decline", yes: "Accept", silence: Self::SILENCE, only_here: true }
+        Self::microphone(caller, text, "Decline", "Accept")
     }
 
-    /// Someone has chosen in the tray to talk to `name`, who can click there too.
-    pub fn call_to(name: &str) -> Self {
+    /// Someone has chosen in the tray to talk to `caller`, who can click there too.
+    pub fn call_to(caller: &Caller) -> Self {
+        let who = caller.who();
         let text =
-            format!("Do you want to talk to {name}? They can then hear the microphone of this computer.");
-        Self { text, no: "Cancel", yes: "Call", silence: Self::SILENCE, only_here: true }
+            format!("Do you want to talk to {who}? They can then hear the microphone of this computer.");
+        Self::microphone(caller, text, "Cancel", "Call")
     }
 
     /// The microphone was turned off during a call.
-    pub fn microphone_again(name: &str) -> Self {
-        let text = format!("Turn the microphone of this computer on again? {name} can then hear you.");
-        Self { text, no: "Cancel", yes: "Turn on", silence: Self::SILENCE, only_here: true }
+    pub fn microphone_again(caller: &Caller) -> Self {
+        let who = caller.who();
+        let text = format!("Turn the microphone of this computer on again? {who} can then hear you.");
+        Self::microphone(caller, text, "Cancel", "Turn on")
+    }
+
+    fn microphone(caller: &Caller, text: String, no: &'static str, yes: &'static str) -> Self {
+        let silence = "Without an answer, the microphone stays off.";
+        Self { text, origin: caller.origin(), no, yes, silence, only_here: true }
     }
 }
 

@@ -151,15 +151,20 @@ pub fn show_tray(tray: Tray) {
 }
 
 pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let message = match caller.origin() {
-        Some(origin) => format!("{}\n\n{origin}", caller.question()),
-        None => caller.question(),
-    };
+    let message = with_origin(caller.question(), caller.origin());
     question(message, ["Decline", "Allow"], Some("Always allow")).await
 }
 
 pub(super) async fn confirm(asked: Question) -> Result<bool> {
-    Ok(question(asked.text, [asked.no, asked.yes], None).await? == Answer::Once)
+    let message = with_origin(asked.text, asked.origin);
+    Ok(question(message, [asked.no, asked.yes], None).await? == Answer::Once)
+}
+
+fn with_origin(text: String, origin: Option<String>) -> String {
+    match origin {
+        Some(origin) => format!("{text}\n\n{origin}"),
+        None => text,
+    }
 }
 
 /// `buttons` are for no and yes, and `always` is for that.

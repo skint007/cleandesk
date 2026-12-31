@@ -798,10 +798,7 @@ pub fn show_tray(tray: Tray) {
 }
 
 pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let mut body = escape(&caller.question());
-    if let Some(origin) = caller.origin() {
-        body = format!("{body}\n{}", escape(&origin));
-    }
+    let body = with_origin(&caller.question(), caller.origin());
     let answer = question(&body, &["allow", "Allow", "always", "Always allow", "deny", "Decline"]).await?;
     Ok(match answer.as_deref() {
         Some("allow") => Answer::Once,
@@ -811,8 +808,16 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
 }
 
 pub(super) async fn confirm(asked: Question) -> Result<bool> {
-    let answer = question(&escape(&asked.text), &["yes", asked.yes, "no", asked.no]).await?;
+    let body = with_origin(&asked.text, asked.origin);
+    let answer = question(&body, &["yes", asked.yes, "no", asked.no]).await?;
     Ok(answer.as_deref() == Some("yes"))
+}
+
+fn with_origin(text: &str, origin: Option<String>) -> String {
+    match origin {
+        Some(origin) => format!("{}\n{}", escape(text), escape(&origin)),
+        None => escape(text),
+    }
 }
 
 /// Returns the name of the action that was chosen, if any. `actions` has a name and a label for each.

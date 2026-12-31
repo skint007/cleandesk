@@ -99,7 +99,7 @@ pub(super) async fn confirm(question: Question) -> Result<bool> {
     let (answer_tx, answer) = oneshot::channel();
     let _shown = Shown::new(move |ready| {
         let form = windows_notice::Form::new(&question);
-        let _ = answer_tx.send(windows_notice::ask(&question.text, None, form, ready));
+        let _ = answer_tx.send(windows_notice::ask(&question.text, question.origin.as_deref(), form, ready));
     });
     Ok(answer.await?.context("could not ask at the computer")? == Answer::Once)
 }
