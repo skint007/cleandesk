@@ -168,9 +168,9 @@ fn format() -> Result<Vec<u8>> {
 fn follow_default(metadata: &Metadata, graph: Weak<RefCell<Graph>>) -> MetadataListener {
     metadata
         .add_listener_local()
-        .property(move |_, key, _, value| {
-            // Without a key, everything was removed.
-            if key.is_none_or(|key| key == "default.audio.sink") {
+        .property(move |subject, key, _, value| {
+            // Others are about single streams. Without a key, everything about the subject was removed.
+            if subject == pw::core::PW_ID_CORE && key.is_none_or(|key| key == "default.audio.sink") {
                 let value = value.and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
                 let name = value.and_then(|value| Some(value.get("name")?.as_str()?.to_owned()));
                 if let Some(graph) = graph.upgrade() {
