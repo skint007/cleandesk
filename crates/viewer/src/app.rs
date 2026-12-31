@@ -444,6 +444,8 @@ impl App {
 
     /// Remembers where the window is. While it is minimized, the desktop does not say that.
     fn note_place(&mut self, ctx: &egui::Context) {
+        // The new window starts without it.
+        let zoom = ctx.zoom_factor();
         ctx.input(|input| {
             let (viewport, place) = (input.viewport(), &mut self.place);
             place.minimized = viewport.minimized == Some(true);
@@ -456,10 +458,10 @@ impl App {
                 return;
             }
             if let Some(outer) = viewport.outer_rect {
-                place.position = Some((outer.min.x, outer.min.y));
+                place.position = Some((outer.min.x * zoom, outer.min.y * zoom));
             }
             // Wayland does not even say how large the window is.
-            let size = input.content_rect().size();
+            let size = input.content_rect().size() * zoom;
             place.size = Some((size.x, size.y));
         });
     }
@@ -477,7 +479,8 @@ impl App {
             && self.joining.is_none()
             && self.dialog.is_none()
             && self.page.is_none()
-            && self.filter.is_empty()
+            && (self.filter.is_empty() || !self.place.focused)
+            && !egui::Popup::is_any_open(ctx)
             && (self.directory.is_some() || !self.has_unsaved())
             && !(self.place.focused && ctx.text_edit_focused())
             && self.sent.get().is_none_or(|sent| sent.elapsed() > SEND_TIME)
