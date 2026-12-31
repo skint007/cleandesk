@@ -238,6 +238,7 @@ async fn run(cli: Cli) -> Result<()> {
 
 /// Ends the agent in a way that nobody starts it again right away.
 async fn leave() -> Result<std::convert::Infallible> {
+    cleandesk_agent::update::quit();
     #[cfg(windows)]
     std::process::exit(cleandesk_agent::service::QUIT);
     #[cfg(not(windows))]

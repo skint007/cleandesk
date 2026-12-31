@@ -541,7 +541,11 @@ fn keep_running(
         // Also the delay before trying again after a failure.
         match events.recv_timeout(Duration::from_secs(1)) {
             Err(RecvTimeoutError::Timeout) => {}
-            Ok(Event::Run) => quit = false,
+            Ok(Event::Run) => {
+                quit = false;
+                // It has just ended because someone quit it, but this came after that.
+                agent.take_if(|(_, process)| process.exit_code() == Some(QUIT as u32));
+            }
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 stopping()?;
                 return Ok(End::Stopped);

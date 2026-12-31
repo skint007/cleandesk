@@ -387,6 +387,19 @@ async fn check(agent: &Agent, program: &Program) -> Result<()> {
     Ok(())
 }
 
+/// To be called when someone quits the agent. A new version that still has to prove itself has not failed then.
+pub fn quit() {
+    let Some(program) = PROGRAM.get() else { return };
+    let _changing = lock(&CHANGING);
+    let mut state = State::load(&program.state);
+    if let Some(trial) = state.trial.as_mut().filter(|trial| trial.version == current()) {
+        // At least one, which says that it was started at all.
+        trial.starts = trial.starts.saturating_sub(1).max(1);
+        // It only counts a little too much otherwise.
+        let _ = state.save(&program.state);
+    }
+}
+
 /// Returns whether the new version is in place. Nobody can connect from then on.
 async fn install(
     agent: &Agent,
@@ -428,10 +441,10 @@ async fn install(
     Ok(true)
 }
 
-/// Returns `false` if someone is connected, or about to be.
+/// Returns `false` if someone is connected, or about to be, or has quit the agent.
 fn take_over(agent: &Agent, program: &Program, unit: &Path, new: &Path, version: &Version) -> Result<bool> {
     let active = lock(&agent.active);
-    if active.is_some() || agent.is_expecting() {
+    if active.is_some() || agent.is_expecting() || agent.door.is_closed() {
         return Ok(false);
     }
     let _changing = lock(&CHANGING);
@@ -646,7 +659,7 @@ mod replaced {
             }
             // Held so that nobody can connect in between.
             let active = lock(&agent.active);
-            if active.is_none() {
+            if active.is_none() && !agent.door.is_closed() {
                 info!("continuing as the updated program");
                 restart(program);
             }

@@ -103,17 +103,22 @@ impl Agent {
                 }
             }
         }
+        // Waits while an update is being put in place. That ends us itself.
+        let active = lock(&self.active);
+        self.door.close();
+        drop(active);
         // In good order, or a key that the viewer holds down would stay pressed.
         let end = async {
-            while let Some((session, _)) = connected() {
-                self.ended.send_replace(session);
+            while lock(&self.active).is_some() {
+                if let Some((session, _)) = connected() {
+                    self.ended.send_replace(session);
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
         if tokio::time::timeout(Duration::from_secs(5), end).await.is_err() {
             warn!("the session does not end, quitting anyway");
         }
-        self.door.close();
         // For the icon.
         tokio::time::sleep(Duration::from_millis(300)).await;
         true

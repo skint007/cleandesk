@@ -117,13 +117,17 @@ struct Remote {
     show_files: bool,
 }
 
+/// What to say if the agent on this computer could not be started.
+pub fn agent_problem(error: &anyhow::Error) -> String {
+    format!("Nobody can connect to this computer, because the agent did not start: {error:#}")
+}
+
 /// Waits for the start of the agent without holding up the window.
 fn problem_of(agent: JoinHandle<anyhow::Result<bool>>, wake: Wake) -> Receiver<String> {
     let (tx, problem) = channel();
     std::thread::spawn(move || {
         if let Ok(Err(e)) = agent.join() {
-            let _ = tx
-                .send(format!("Nobody can connect to this computer, because the agent did not start: {e:#}"));
+            let _ = tx.send(agent_problem(&e));
             wake();
         }
     });

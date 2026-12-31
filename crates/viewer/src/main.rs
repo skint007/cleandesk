@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use cleandesk_viewer::app::App;
+use cleandesk_viewer::app::{App, agent_problem};
 use cleandesk_viewer::keyboard::{Grab, WithKeyboard};
 use cleandesk_viewer::{Settings, updates, window};
 use eframe::{NativeOptions, UserEvent, egui};
@@ -40,10 +40,12 @@ fn main() -> Result<()> {
         let token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|token| !token.is_empty());
         if runtime.block_on(window::show_existing(&settings, token)) {
             // It would end together with us.
-            return match agent.join() {
-                Ok(Err(e)) => Err(e.context("could not start the agent")),
-                _ => Ok(()),
-            };
+            if let Ok(Err(e)) = agent.join() {
+                let dialog =
+                    rfd::MessageDialog::new().set_title("CleanDesk").set_level(rfd::MessageLevel::Warning);
+                dialog.set_description(agent_problem(&e)).show();
+            }
+            return Ok(());
         }
     }
 

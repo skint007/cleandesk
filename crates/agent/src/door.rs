@@ -190,9 +190,19 @@ impl Door {
         Online(self)
     }
 
-    /// Takes the icon away, because the agent is about to end.
+    /// Lets nobody in any more and takes the icon away, because the agent is about to end.
     pub fn close(&self) {
         self.status.send_modify(|status| status.closing = true);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.status.borrow().closing
+    }
+
+    /// Returns once [`Self::close`] was called.
+    pub async fn closed(&self) {
+        // Fails only when we are gone.
+        let _ = self.status().wait_for(|status| status.closing).await;
     }
 
     /// Notes that someone is connected until the result is dropped. `session` is its number.

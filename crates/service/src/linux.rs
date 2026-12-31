@@ -12,7 +12,8 @@ pub fn start() -> Result<bool> {
     }
     // Someone who has disabled it does not want it. Without systemd, there is nothing to start either.
     let enabled = systemctl(&["is-enabled", NAME]).output();
-    if !enabled.is_ok_and(|output| output.stdout.trim_ascii() == b"enabled") {
+    // Also `enabled-runtime`.
+    if !enabled.is_ok_and(|output| output.stdout.starts_with(b"enabled")) {
         return Ok(false);
     }
     let output = systemctl(&["start", NAME]).output().context("could not run systemctl")?;
