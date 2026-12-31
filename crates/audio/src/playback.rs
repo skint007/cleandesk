@@ -9,14 +9,6 @@ use cpal::{BufferSize, ErrorKind, StreamConfig};
 
 use crate::{Incoming, Output, Patience, RATE, Sample};
 
-/// On a Mac, cpal changes the format of the device for all programs to the one that we ask for, and does not change it
-/// back. It leaves out the kind of number for this one, which no device has, and the system converts it. The rate is
-/// up to us, see [`open`].
-#[cfg(target_os = "macos")]
-pub(crate) type Value = f64;
-#[cfg(not(target_os = "macos"))]
-pub(crate) type Value = f32;
-
 const RETRY: Duration = Duration::from_millis(500);
 
 /// From 0 to 1. Every copy changes the same one, also while something plays.
@@ -127,7 +119,9 @@ fn open(
     events: &Sender<Event>,
 ) -> Result<(Output, cpal::Stream)> {
     let output = Output::find()?;
-    // The other systems convert it for each program.
+    // On a Mac, cpal sets the device to the format that we ask for, for all programs, and does not set it back. With its
+    // own rate and the kind of number that Macs use themselves, there is nothing to change. The other systems convert
+    // it for each program.
     let rate = if cfg!(target_os = "macos") {
         output.device().default_output_config().context("could not ask for the sound format")?.sample_rate()
     } else {
@@ -137,7 +131,7 @@ fn open(
     let (incoming, volume, events) = (incoming.clone(), volume.clone(), events.clone());
     let listener = listener.clone();
     let mut samples = Vec::new();
-    let play = move |data: &mut [Value], _: &cpal::OutputCallbackInfo| {
+    let play = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
         let block = data.as_chunks_mut::<2>().0;
         samples.resize(block.len(), [0.0; 2]);
         incoming.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read(&mut samples, rate);
@@ -145,7 +139,7 @@ fn open(
         let volume = volume.get().powi(2);
         for (values, sample) in block.iter_mut().zip(&mut samples) {
             *sample = sample.map(|value| (value * volume).clamp(-1.0, 1.0));
-            *values = sample.map(|value| value as Value);
+            *values = *sample;
         }
         if let Some(listener) = &listener {
             listener(&samples, rate);
