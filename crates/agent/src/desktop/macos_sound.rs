@@ -14,6 +14,10 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_audio_types::{
+    AudioBuffer, AudioBufferList, kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat,
+    kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM,
+};
 use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::*;
@@ -183,11 +187,15 @@ impl Output {
 
 /// Can be empty. Fails with what the viewer is told if it is not in the format that we asked for.
 fn copy(sample: &CMSampleBuffer) -> Result<Vec<Sample>, String> {
-    const FLOAT: u32 = 1;
-    const ONE_AFTER_THE_OTHER: u32 = 1 << 5;
-    let Some(data) = (unsafe { sample.data_buffer() }) else { return Ok(Vec::new()) };
-    let length = unsafe { data.data_length() };
-    if length == 0 {
+    /// Like an [`AudioBufferList`], with room for two.
+    #[repr(C)]
+    struct Buffers {
+        count: u32,
+        buffers: [AudioBuffer; 2],
+    }
+
+    let length = usize::try_from(unsafe { sample.num_samples() }).unwrap_or(0);
+    if length == 0 || unsafe { sample.data_buffer() }.is_none() {
         return Ok(Vec::new());
     }
     let description = unsafe { sample.format_description() };
@@ -197,7 +205,8 @@ fn copy(sample: &CMSampleBuffer) -> Result<Vec<Sample>, String> {
     });
     let format = format.ok_or("macOS did not say which format the sound has")?;
     let (channels, bits, flags) = (format.mChannelsPerFrame, format.mBitsPerChannel, format.mFormatFlags);
-    if flags & FLOAT == 0
+    if format.mFormatID != kAudioFormatLinearPCM
+        || flags & (kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian) != kAudioFormatFlagIsFloat
         || bits != 32
         || format.mSampleRate != f64::from(RATE)
         || !(1..=2).contains(&channels)
@@ -208,21 +217,35 @@ fn copy(sample: &CMSampleBuffer) -> Result<Vec<Sample>, String> {
              flags {flags:#x})"
         ));
     }
-    let mut values = vec![0f32; length / size_of::<f32>()];
-    // SAFETY: there is room for as much as we ask for, and every pattern of bits is a number.
+    // Each channel in a buffer of its own, or all in one.
+    let separate = channels == 2 && flags & kAudioFormatFlagIsNonInterleaved != 0;
+    let together = if separate { 1 } else { channels };
+    let mut values = vec![0f32; length * channels as usize];
+    let mut parts = values.chunks_exact_mut(length * together as usize);
+    let mut buffer = || {
+        let part = parts.next().unwrap_or_default();
+        AudioBuffer {
+            mNumberChannels: together,
+            mDataByteSize: size_of_val(part) as u32,
+            mData: part.as_mut_ptr().cast(),
+        }
+    };
+    let mut list = Buffers { count: if separate { 2 } else { 1 }, buffers: [buffer(), buffer()] };
+    // SAFETY: the list has as many buffers as it says, each with room for that many samples, and every pattern of bits
+    // is a number.
     let result = unsafe {
-        data.copy_data_bytes(0, size_of_val(values.as_slice()), NonNull::from(values.as_mut_slice()).cast())
+        let list: NonNull<AudioBufferList> = NonNull::from(&mut list).cast();
+        sample.copy_pcm_data_into_audio_buffer_list(0, length as i32, list)
     };
     if result != 0 {
         return Err(format!("macOS did not hand it over (error {result})"));
     }
-    Ok(if channels == 1 {
-        values.iter().map(|value| [*value; 2]).collect()
-    } else if flags & ONE_AFTER_THE_OTHER != 0 {
-        // First everything on the left, and then everything on the right.
-        let (left, right) = values.split_at(values.len() / 2);
-        left.iter().zip(right).map(|(left, right)| [*left, *right]).collect()
-    } else {
-        values.as_chunks::<2>().0.to_vec()
+    Ok(match (channels, separate) {
+        (1, _) => values.iter().map(|value| [*value; 2]).collect(),
+        (_, true) => {
+            let (left, right) = values.split_at(length);
+            left.iter().zip(right).map(|(left, right)| [*left, *right]).collect()
+        }
+        (_, false) => values.as_chunks::<2>().0.to_vec(),
     })
 }
