@@ -3,11 +3,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use anyhow::{Context, Result, anyhow};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, StreamConfig};
 
-use crate::{Incoming, Patience, RATE};
+use crate::{Incoming, Output, Patience, RATE};
 
 /// On a Mac, cpal changes the format of the device for all programs to the one that we ask for, and does not change it
 /// back. It leaves out the kind of number for this one, which no device has, and the system converts it. The rate is
@@ -59,7 +59,7 @@ impl Player {
             let mut patience = Patience::new(Duration::ZERO);
             loop {
                 let e = match open(&incoming, &volume, &events) {
-                    Ok(_stream) => match run(&received, &mut patience) {
+                    Ok((output, _stream)) => match run(&received, &output, &mut patience) {
                         Some(e) => e,
                         None => return,
                     },
@@ -88,12 +88,15 @@ impl Drop for Player {
 }
 
 /// Waits until the open stream fails, and returns why. `None` if it has to stop.
-fn run(received: &Receiver<Event>, patience: &mut Patience) -> Option<anyhow::Error> {
+fn run(received: &Receiver<Event>, output: &Output, patience: &mut Patience) -> Option<anyhow::Error> {
     loop {
         patience.runs();
-        match received.recv_timeout(Duration::from_secs(1)) {
+        match received.recv_timeout(Duration::from_millis(500)) {
             Ok(Event::Failed(e)) if goes_on(e.kind()) => {}
             Ok(Event::Failed(e)) => return Some(e.into()),
+            Err(RecvTimeoutError::Timeout) if output.is_replaced() => {
+                return Some(anyhow!("there is another sound output now"));
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
         }
@@ -105,11 +108,15 @@ fn goes_on(error: ErrorKind) -> bool {
     matches!(error, ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged)
 }
 
-fn open(incoming: &Arc<Mutex<Incoming>>, volume: &Volume, events: &Sender<Event>) -> Result<cpal::Stream> {
-    let device = cpal::default_host().default_output_device().context("no sound output was found")?;
+fn open(
+    incoming: &Arc<Mutex<Incoming>>,
+    volume: &Volume,
+    events: &Sender<Event>,
+) -> Result<(Output, cpal::Stream)> {
+    let output = Output::find()?;
     // The other systems convert it for each program.
     let rate = if cfg!(target_os = "macos") {
-        device.default_output_config().context("could not ask for the sound format")?.sample_rate()
+        output.device.default_output_config().context("could not ask for the sound format")?.sample_rate()
     } else {
         RATE
     };
@@ -126,9 +133,10 @@ fn open(incoming: &Arc<Mutex<Incoming>>, volume: &Volume, events: &Sender<Event>
             *value = (sample * volume).clamp(-1.0, 1.0) as Value;
         }
     };
-    let stream = device
+    let stream = output
+        .device
         .build_output_stream(config, play, move |e| _ = events.send(Event::Failed(e)), None)
         .context("the sound output did not open")?;
     stream.play().context("the sound output did not open")?;
-    Ok(stream)
+    Ok((output, stream))
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# Plays sound. Agents on Linux do without, because this needs another library there.
+# Plays sound, and finds the output for that. Agents on Linux do without, because this needs another library there.
 playback = ["dep:cpal"]
 
 [dependencies]
