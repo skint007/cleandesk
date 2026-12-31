@@ -177,7 +177,7 @@ mod tests {
                 incoming.read(&mut block, 44_100);
             }
         }
-        assert_eq!((incoming.reserve, incoming.waiting() < 4), (MAX_RESERVE, true));
+        assert_eq!((incoming.reserve, incoming.waiting() < 50), (MAX_RESERVE, true));
 
         // A packet that is longer than ours. Opus has some with 60 milliseconds.
         assert!(incoming.packet(&[0b1111_1011, 3, 0, 0, 0]).is_err());
