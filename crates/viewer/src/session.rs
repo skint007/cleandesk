@@ -270,6 +270,11 @@ impl Session {
         self.wish(Wish::End, CallRequest::End);
     }
 
+    /// Whether the user has ended a call and the other computer has not confirmed that yet.
+    pub(crate) fn is_hanging_up(&self) -> bool {
+        lock(&self.shared).wish == Wish::End
+    }
+
     /// Hangs up, because it does not work on this side.
     pub(crate) fn fail_call(&self, reason: String) {
         self.end_call();
@@ -527,7 +532,9 @@ mod tests {
         // It has not heard yet that the user has hung up, and then ends it.
         session.end_call();
         assert_eq!(after(on()), CallState::Off);
+        assert!(session.is_hanging_up());
         assert_eq!(after(CallState::Off), CallState::Off);
+        assert!(!session.is_hanging_up());
         assert_eq!(after(on()), CallState::Off);
         // An offer runs out just when the user accepts it. That must not keep them from the next one.
         assert_eq!(after(CallState::Offered), CallState::Offered);

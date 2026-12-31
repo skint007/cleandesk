@@ -177,7 +177,7 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
         event_loop_builder: Some(window::prepare(false)),
         ..Default::default()
     };
-    let corner = Corner::new(runtime.handle());
+    let (corner, still_shared) = (Corner::new(runtime.handle()), shared.clone());
     let result = corner.map_err(|e| format!("{e:#}")).and_then(|corner| {
         let app = |cc: &eframe::CreationContext<'_>| {
             #[cfg(target_os = "macos")]
@@ -197,6 +197,8 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
         };
         eframe::run_native("CleanDesk", options, Box::new(app)).map_err(|e| e.to_string())
     });
+    // It can also be closed without the button, for example with Alt+F4. Nobody can see any more that it is on.
+    lock(&still_shared).guard.hang_up();
     let _ = said.send(match result {
         Ok(()) => FromWindow::HangUp,
         Err(e) => FromWindow::Failed(format!("the window for the call did not open there: {e}")),

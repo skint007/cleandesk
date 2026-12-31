@@ -710,7 +710,9 @@ impl Remote {
             }
         } else {
             (self.call, self.call_failed) = (None, None);
-            if std::mem::take(&mut self.sound_waits) {
+            // The other computer refuses it until it knows that the call is over.
+            if self.sound_waits && !self.session.is_hanging_up() {
+                self.sound_waits = false;
                 self.start_sound();
             }
         }
