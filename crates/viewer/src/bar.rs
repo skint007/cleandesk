@@ -9,7 +9,7 @@ use eframe::egui::{
     vec2,
 };
 
-use cleandesk_proto::{Mark, MarkColor, Shape};
+use cleandesk_proto::{InputLock, Lockable, Mark, MarkColor, Shape};
 
 use crate::drawing::{Pen, Tool};
 use crate::icons::{self, Icon};
@@ -181,6 +181,11 @@ pub(crate) struct Status<'a> {
     pub show_chat: bool,
     /// There are messages that the user has not seen.
     pub unread: bool,
+    pub sound: bool,
+    /// From 0 to 1.
+    pub volume: f32,
+    /// Of the other computer's own keyboard and mouse, once it is known.
+    pub lock: Option<InputLock>,
 }
 
 pub(crate) enum Action {
@@ -188,8 +193,12 @@ pub(crate) enum Action {
     ToggleFullScreen,
     ToggleFiles,
     ToggleChat,
+    ToggleSound,
+    SetVolume(f32),
     SetMode(Mode),
     SelectScreen(usize),
+    /// Lock the other computer's own keyboard and mouse, or unlock them.
+    LockInput(bool),
     /// Undo or clear.
     Mark(Mark),
 }
@@ -550,7 +559,13 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         if Clicks::on("chat", &chat_button(ui, status)) {
             action = Some(Action::ToggleChat);
         }
+        action = sound_buttons(ui, status).or(action);
         toggles(ui, status.mode == Mode::Controlling, options);
+        if let Some(lock) = &status.lock
+            && Clicks::on("lock", &lock_button(ui, lock, status.mode == Mode::Controlling))
+        {
+            action = Some(Action::LockInput(!lock.locked));
+        }
         separator(ui);
     }
     let tip = if options.pinned { "The bar stays open" } else { "Keep the bar open" };
@@ -609,6 +624,27 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
     }
 }
 
+/// Says how things are there, also if locking is not possible. A click then still asks for it, because that can change.
+fn lock_button(ui: &mut Ui, lock: &InputLock, controlling: bool) -> Response {
+    let (what, but) = match &lock.can {
+        Lockable::KeyboardAndMouse => ("keyboard and mouse", String::new()),
+        Lockable::OnlyMouse(why) => ("mouse", format!(". Its keyboard keeps working: {why}")),
+        Lockable::Nothing(why) => {
+            let tip = format!("Lock: not possible for the other computer's own keyboard and mouse: {why}");
+            return button(ui, icons::LOCK, Look::Off, &tip);
+        }
+    };
+    let (look, tip) = match (lock.locked, controlling) {
+        (true, _) => (Look::On, format!("Lock: only you can use the other computer's {what}{but}")),
+        (false, true) => (Look::Plain, format!("Lock: turn off the other computer's own {what}{but}")),
+        (false, false) => (
+            Look::Dimmed,
+            format!("Lock: turn off the other computer's own {what} once you take control{but}"),
+        ),
+    };
+    button(ui, icons::LOCK, look, &tip)
+}
+
 fn files_button(ui: &mut Ui, status: &Status) -> Response {
     let tip = match status.copying {
         Some((count, part)) => format!("Files: copying {count}, {:.0}%", part * 100.0),
@@ -637,6 +673,36 @@ fn chat_button(ui: &mut Ui, status: &Status) -> Response {
         ui.painter().circle(dot, 5.0, UNREAD, Stroke::new(2.0, BACKGROUND));
     }
     chat
+}
+
+/// Turns the sound on and off, and has a list with the volume next to that.
+fn sound_buttons(ui: &mut Ui, status: &Status) -> Option<Action> {
+    let (look, tip) = if status.sound {
+        (Look::On, "Sound: you hear what the other computer plays")
+    } else {
+        (Look::Off, "Sound: off")
+    };
+    let toggled = Clicks::on("sound", &button(ui, icons::SPEAKER, look, tip));
+    let arrow = narrow_button(ui, icons::EXPANDED, "Volume");
+    let open = Clicks::on("volume", &arrow).then_some(egui::SetOpenCommand::Toggle);
+    let mut volume = status.volume * 100.0;
+    Popup::menu(&arrow)
+        .open_memory(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(8.0)
+        .show(|ui| ui.add(egui::Slider::new(&mut volume, 0.0..=100.0).fixed_decimals(0).suffix("%")));
+    let changed = (volume != status.volume * 100.0).then_some(Action::SetVolume(volume / 100.0));
+    toggled.then_some(Action::ToggleSound).or(changed)
+}
+
+/// Belongs to the button before it.
+fn narrow_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(16.0, HEIGHT), Sense::click());
+    let (fill, color) = if response.hovered() { (HOVERED, TEXT) } else { (BACKGROUND, DIMMED) };
+    ui.painter().rect_filled(rect, 5.0, fill);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(12.0)), icon, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    response.on_hover_text(tip)
 }
 
 fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {

@@ -1,7 +1,7 @@
 # Cross-compiler used by build.sh.
 FROM rust:1-trixie
 RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends g++-mingw-w64-x86-64-posix nasm \
+    && apt-get install -y -qq --no-install-recommends cmake g++-mingw-w64-x86-64-posix nasm \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-pc-windows-gnu \
     # A path that does not depend on the compiler version.

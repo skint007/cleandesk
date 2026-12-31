@@ -14,6 +14,7 @@ mod pointer;
 pub mod session;
 mod settings;
 mod shortcuts;
+pub mod sound;
 mod theme;
 pub mod updates;
 mod widgets;

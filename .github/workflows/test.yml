@@ -19,7 +19,7 @@ jobs:
     steps:
       # The keys first, because the image can be older than the packages.
       - run: pacman -Sy --noconfirm archlinux-keyring
-      - run: pacman -Su --noconfirm base-devel clang git libpipewire libxkbcommon nasm rust wayland
+      - run: pacman -Su --noconfirm alsa-lib base-devel clang cmake git libpipewire libxkbcommon nasm rust wayland
       - uses: actions/checkout@v4
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings

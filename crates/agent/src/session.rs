@@ -14,7 +14,7 @@ use tracing::info;
 use crate::chat::Chat;
 use crate::desktop::{Answer, Caller};
 use crate::flow::Flow;
-use crate::{Agent, Offer, lock, video};
+use crate::{Agent, Offer, lock, sound, video};
 
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -35,6 +35,7 @@ pub(crate) async fn serve(
             agent.files.serve(&key, request, reader, writer, place).await;
             return Ok(());
         }
+        ViewerToAgent::Sound { key } => return sound::serve(agent, &key, (reader, writer), place).await,
         _ => bail!("expected a ticket"),
     };
     let Some(offer) = agent.redeem(&ticket) else {
@@ -52,6 +53,8 @@ pub(crate) async fn serve(
                 break;
             }
         }
+        // The session ends now, also if the rest takes a moment.
+        drop(incoming_tx);
         // Keep reading for a moment after the session is over. Closing a socket that has unread data
         // resets the connection, and the viewer would miss the reason it ended.
         let drain = async { while read_live::<ViewerToAgent>(&mut reader, SESSION_LIMIT).await.is_ok() {} };
@@ -111,7 +114,7 @@ async fn session(
     if !asked && asks() {
         bail!("someone at the computer now wants to be asked first");
     }
-    let (files, _allowed) = agent.files.allow();
+    let (files, allowed) = agent.files.allow();
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
     tx.send(AgentToViewer::Started { files }).await?;
 
@@ -152,7 +155,13 @@ async fn session(
                             let _ = tx.send(answer).await;
                         }
                     }
-                    Some(ViewerToAgent::Ping | ViewerToAgent::Open { .. } | ViewerToAgent::Files { .. }) => {}
+                    Some(ViewerToAgent::LockInput(lock)) => desktop.lock.set(lock),
+                    Some(
+                        ViewerToAgent::Ping
+                        | ViewerToAgent::Open { .. }
+                        | ViewerToAgent::Files { .. }
+                        | ViewerToAgent::Sound { .. },
+                    ) => {}
                     None => break Ok("the viewer left"),
                 },
                 text = desktop.clipboard.copied() => {
@@ -170,6 +179,9 @@ async fn session(
                     let _ = tx.send(AgentToViewer::Screens { all, selected: shown as u32 }).await;
                     // The viewer forgets where the pointer was, because that was on the screen before.
                     pointer.mark_changed();
+                }
+                lock = desktop.lock.changed() => {
+                    let _ = tx.send(AgentToViewer::Lock(lock)).await;
                 }
                 moved = next_change(&mut pointer, next_pointer) => {
                     next_pointer = tokio::time::Instant::now() + POINTER_INTERVAL;
@@ -204,6 +216,11 @@ async fn session(
         _ = ended.wait_for(|ended| *ended == number) => Ok("the session was ended at the computer"),
         reason = work => reason,
     };
+    // Nobody hears or copies anything from here on, also if the rest takes a moment.
+    drop(allowed);
+    // Before the rest, because whoever sits there needs their keyboard and mouse back. Nobody else can connect before
+    // that either.
+    desktop.lock.end().await;
     flow.close();
     for event in held.track(InputEvent::ReleaseAll) {
         let _ = desktop.input.send(event).await;

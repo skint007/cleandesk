@@ -66,6 +66,11 @@ pub(crate) const CLIPBOARD: Icon = &[
     Line(&[(9.0, 11.0), (15.0, 11.0)]),
     Line(&[(9.0, 15.0), (13.0, 15.0)]),
 ];
+pub(crate) const SPEAKER: Icon = &[
+    Closed(&[(3.0, 9.0), (7.0, 9.0), (12.0, 4.8), (12.0, 19.2), (7.0, 15.0), (3.0, 15.0)]),
+    Curve([(15.2, 8.8), (17.3, 10.4), (17.3, 13.6), (15.2, 15.2)]),
+    Curve([(17.8, 5.8), (22.2, 8.8), (22.2, 15.2), (17.8, 18.2)]),
+];
 pub(crate) const KEYBOARD: Icon = &[
     Box(2.5, 6.0, 19.0, 12.0, 1.8),
     Line(&[(5.8, 10.0), (6.8, 10.0)]),
@@ -213,6 +218,7 @@ mod tests {
             SCREEN,
             FOLDER,
             CLIPBOARD,
+            SPEAKER,
             KEYBOARD,
             PIN,
             FULL_SCREEN,

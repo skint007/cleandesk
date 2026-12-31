@@ -1,10 +1,11 @@
 //! A real server, agent and viewer client talking over loopback. Only the desktop is simulated.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cleandesk_agent::desktop::tray::{Choice, Tray};
-use cleandesk_agent::desktop::{Answer, Backend};
+use cleandesk_agent::desktop::{Answer, Backend, OwnKeyboard};
+use cleandesk_audio::Incoming;
 use cleandesk_chat::State;
 use cleandesk_proto::net;
 use cleandesk_proto::{
@@ -17,6 +18,7 @@ use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event, join};
 use cleandesk_viewer::files::{Files, Status};
 use cleandesk_viewer::session::{Phase, Session};
+use cleandesk_viewer::sound::Source;
 use cleandesk_viewer::{Settings, Wake};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -32,6 +34,7 @@ struct World {
     input: mpsc::UnboundedReceiver<InputEvent>,
     /// What the person at the computer sees and can do.
     tray: Tray,
+    keyboard: OwnKeyboard,
     config: tempfile::TempDir,
 }
 
@@ -51,12 +54,13 @@ async fn world(access: Access, answer: Answer) -> World {
     db.share("guest", "test pc", true).unwrap();
     let (input_tx, input) = mpsc::unbounded_channel();
     let (tray_tx, mut trays) = mpsc::unbounded_channel();
-    let backend = Backend::TestPattern { answer, input: input_tx, tray: tray_tx };
+    let keyboard = OwnKeyboard::default();
+    let backend = Backend::TestPattern { answer, input: input_tx, tray: tray_tx, keyboard: keyboard.clone() };
     let path = config_dir.path().join("agent.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
     let tray = trays.recv().await.unwrap();
-    World { server, db, admin, guest, agent, input, tray, config: config_dir }
+    World { server, db, admin, guest, agent, input, tray, keyboard, config: config_dir }
 }
 
 fn wake() -> Wake {
@@ -330,6 +334,76 @@ async fn guests_cannot_change_the_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn nothing_stays_locked() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let keyboard = &world.keyboard;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, first) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, first, String::new(), wake());
+    let says_locked = |session: &Session| session.lock().is_some_and(|lock| lock.locked);
+    until("the first state", || session.lock().is_some()).await;
+    assert!(!says_locked(&session) && !keyboard.is_locked());
+
+    session.lock_input(true);
+    until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
+    session.lock_input(false);
+    until("the end of it", || !says_locked(&session) && !keyboard.is_locked()).await;
+    // That is what the user wanted.
+    assert_eq!(session.take_lock_reason(), None);
+
+    // The viewer is gone, and later someone at the computer ends the session.
+    drop(session);
+    for is_lost in [true, false] {
+        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+        let (address, next) = ticket(&mut directory, &device).await;
+        let session = Session::open(address, next, String::new(), wake());
+        until("a session without a lock", || session.lock().is_some_and(|lock| !lock.locked)).await;
+        session.lock_input(true);
+        until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
+        if is_lost {
+            drop(session);
+        } else {
+            let number = world.tray.status.borrow().connected.clone().unwrap().0;
+            world.tray.choices.send(Choice::Disconnect(number)).unwrap();
+        }
+        until("the end of the lock", || !keyboard.is_locked()).await;
+    }
+    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    let (address, next) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, next, String::new(), wake());
+
+    // The viewer can hold Esc, but only the one at the computer counts.
+    session.lock_input(true);
+    until("the lock again", || says_locked(&session)).await;
+    session.input().send(InputEvent::Key { code: keys::ESC, pressed: true }).unwrap();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(says_locked(&session) && keyboard.is_locked());
+    keyboard.press_esc(true);
+    until("someone there to unlock it", || !says_locked(&session) && !keyboard.is_locked()).await;
+    assert!(session.take_lock_reason().unwrap().contains("someone at the computer"));
+    keyboard.press_esc(false);
+    // They need time to end the session.
+    session.lock_input(true);
+    let mut reason = None;
+    until("the refusal", || {
+        reason = session.take_lock_reason();
+        reason.is_some()
+    })
+    .await;
+    assert!(reason.unwrap().contains("just unlocked") && !keyboard.is_locked());
+
+    // Also not in another session.
+    drop(session);
+    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    let (address, next) = ticket(&mut directory, &device).await;
+    let session = Session::open(address, next, String::new(), wake());
+    session.lock_input(true);
+    until("the refusal again", || session.take_lock_reason().is_some()).await;
+    assert!(!keyboard.is_locked());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn clipboard_goes_both_ways_only_while_shared() {
     let world = world(Access::Unattended, Answer::No).await;
     let mut directory = viewer(&world, &world.guest);
@@ -485,6 +559,44 @@ async fn copying_files() {
         files.view().error.is_some_and(|error| error.contains("session is over"))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_needs_an_open_session() {
+    let world = world(Access::Unattended, Answer::No).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let refused = async |source: &Source| {
+        let incoming = Mutex::new(Incoming::new().unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(5), source.receive(&incoming)).await.unwrap();
+        assert!(result.unwrap_err().to_string().contains("the session is over"));
+        assert_eq!(incoming.lock().unwrap().waiting(), 0);
+    };
+    let guessed = Source::new(address.clone(), Secret::generate());
+    refused(&guessed).await;
+
+    let session = Session::open(address, ticket, String::new(), wake());
+    until("the start", || session.phase() == Phase::Active).await;
+    refused(&guessed).await;
+    let source = session.sound().unwrap();
+    let incoming = Arc::new(Mutex::new(Incoming::new().unwrap()));
+    let receiving = tokio::spawn({
+        let (source, incoming) = (source.clone(), incoming.clone());
+        async move { source.receive(&incoming).await.unwrap_err() }
+    });
+    until("sound", || {
+        let mut block = [[0.0; 2]; 480];
+        incoming.lock().unwrap().read(&mut block, cleandesk_audio::RATE);
+        block.iter().any(|sample| sample[0] > 0.4)
+    })
+    .await;
+
+    // Someone at the computer ends the session. The sound stops too, and its key is worth nothing any more.
+    let (number, _) = world.tray.status.borrow().connected.clone().unwrap();
+    world.tray.choices.send(Choice::Disconnect(number)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), receiving).await.expect("goes on").unwrap();
+    refused(&source).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -664,7 +776,8 @@ async fn always_allowing_someone() {
         let config = cleandesk_agent::Config::load(&path).unwrap();
         async move {
             let (tray_tx, mut trays) = mpsc::unbounded_channel();
-            let backend = Backend::TestPattern { answer, input: mpsc::unbounded_channel().0, tray: tray_tx };
+            let (input, keyboard) = (mpsc::unbounded_channel().0, OwnKeyboard::default());
+            let backend = Backend::TestPattern { answer, input, tray: tray_tx, keyboard };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
             (agent, trays.recv().await.unwrap())

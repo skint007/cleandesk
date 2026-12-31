@@ -327,6 +327,9 @@ pub enum ViewerToAgent {
     SelectScreen(u32),
     /// Show something on top of the chosen screen.
     Mark(Mark),
+    /// Whether the computer's own keyboard and mouse should do nothing. Off until the viewer asks for it, which it only
+    /// does while controlling. Answered with [`AgentToViewer::Lock`], which says what really happened.
+    LockInput(bool),
     /// Answered with [`AgentToViewer::ChatAnswer`], which has the same number.
     Chat {
         id: u32,
@@ -339,6 +342,13 @@ pub enum ViewerToAgent {
         key: Secret,
         request: FileRequest,
     },
+    /// Instead of [`Self::Open`]: use this connection for what the computer plays. From then on both sides send only
+    /// [`SoundMsg`]. The agent captures sound only while there is such a connection, and there is one at a time: a
+    /// new one takes the place of the one before.
+    Sound {
+        /// The same as for [`Self::Files`].
+        key: Secret,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -346,7 +356,7 @@ pub enum AgentToViewer {
     Ping,
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
-    /// `files` is the key for [`ViewerToAgent::Files`], valid until the session ends.
+    /// `files` is the key for [`ViewerToAgent::Files`] and [`ViewerToAgent::Sound`], valid until the session ends.
     Started {
         files: Secret,
     },
@@ -368,6 +378,8 @@ pub enum AgentToViewer {
     Pointer(Option<(u16, u16)>),
     /// What the pointer looks like, after every change. It starts as [`Cursor::Arrow`].
     Cursor(Cursor),
+    /// Sent once it is known what can be locked, and after every change.
+    Lock(InputLock),
     /// The person at the computer has written this. Whoever controls the computer can do that too, so nothing may
     /// depend on it.
     Chat(ChatText),
@@ -378,6 +390,24 @@ pub enum AgentToViewer {
     },
     /// The session is over; the connection closes after this.
     Ended(String),
+}
+
+/// Whether the keyboard and mouse of the computer itself do nothing, so that only the viewer's count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputLock {
+    pub can: Lockable,
+    /// What is the case, not what the viewer has asked for.
+    pub locked: bool,
+    /// Why they are not locked, if that is not what the viewer wanted.
+    pub reason: Option<String>,
+}
+
+/// What can be locked on a computer. The texts say why not everything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lockable {
+    KeyboardAndMouse,
+    OnlyMouse(String),
+    Nothing(String),
 }
 
 /// Shapes of the pointer that every system has. Any other one counts as the arrow.
@@ -472,6 +502,20 @@ impl MarkColor {
             Self::Blue => [77, 163, 255],
         }
     }
+}
+
+/// Has a connection of its own, so that large pictures do not hold it up.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum SoundMsg {
+    Ping,
+    /// 20 milliseconds in stereo, compressed with Opus.
+    Packet(Vec<u8>),
+    /// A packet has arrived. The sender leaves out sound while these take too long, which limits the delay.
+    Ack,
+    /// Nothing is playing until the next packet.
+    Quiet,
+    /// Why there is no sound. The connection closes after this.
+    Failed(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

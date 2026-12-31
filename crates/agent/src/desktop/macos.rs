@@ -31,11 +31,13 @@ use objc2_screen_capture_kit::*;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
+use super::macos_lock::{MacLocker, OURS};
 use super::macos_outline::Outline;
 use super::macos_overlay::Overlay;
 use super::tray::Tray;
 use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, ScreenId, Screens, ScreensBackend, marks, polled_clipboard,
+    Answer, Caller, Clipboard, Desktop, Frame, InputLock, ScreenId, Screens, ScreensBackend, marks,
+    polled_clipboard,
 };
 use crate::video::frame_channel;
 
@@ -101,7 +103,8 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     })?;
     let (clipboard, backend) = Clipboard::new();
     polled_clipboard::start(backend);
-    Ok(Desktop { frames, input, clipboard, screens, marks })
+    let lock = InputLock::new(MacLocker { who: caller.who().to_owned() });
+    Ok(Desktop { frames, input, clipboard, screens, marks, lock })
 }
 
 /// Makes macOS show its permission dialogs, if it has not asked before.
@@ -118,7 +121,7 @@ pub fn request_permissions() {
 
 /// Whether we are allowed to send input. With `ask`, macOS adds us to that list and tells the
 /// user, unless we already are.
-fn controls_input(ask: bool) -> bool {
+pub(super) fn controls_input(ask: bool) -> bool {
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         static kAXTrustedCheckOptionPrompt: &'static CFString;
@@ -500,7 +503,7 @@ fn find(
     }
 }
 
-fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
+pub(super) fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
     /// ScreenCaptureKit hands this over on another thread and does not touch it again.
     struct Handover(Retained<SCShareableContent>);
     unsafe impl Send for Handover {}
@@ -750,6 +753,8 @@ impl Injector {
         // Replaces the flags that macOS filled in. Those include leftovers of earlier events, such as
         // the Fn flag of an arrow key, which would turn Command-A into something else.
         CGEvent::set_flags(Some(&event), flags | self.modifiers());
+        // So that it still works while the Mac's own keyboard and mouse are locked.
+        set_field(Some(&event), CGEventField::EventSourceUserData, OURS);
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     }
 
