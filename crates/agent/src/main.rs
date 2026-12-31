@@ -219,6 +219,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Screen sharing is approved.");
         }
         Command::Run { bind, port, test_pattern, .. } => {
+            info!("this is CleanDesk {}", env!("CARGO_PKG_VERSION"));
             let config = Config::load(&path)?;
             let listener = listen(bind, port).await;
             let backend = if test_pattern { test_backend() } else { Backend::Native };

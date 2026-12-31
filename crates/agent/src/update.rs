@@ -630,6 +630,8 @@ mod macos {
 mod replaced {
     use std::os::unix::fs::MetadataExt;
 
+    use tokio::signal::unix::{SignalKind, signal};
+
     use super::*;
 
     /// Also how long a new program has to be there before it is used, so that an update can finish.
@@ -645,24 +647,47 @@ mod replaced {
         }
     }
 
-    /// Continues as the new program once this one has been replaced and nobody is connected.
+    /// Continues as the new program once this one has been replaced and nobody is connected. A package can say that
+    /// its update is complete, see packaging/cleandesk.hook. Otherwise that takes a little longer to notice.
     pub async fn follow(agent: Arc<Agent>) {
         let (Some(program), Some(running)) = (PROGRAM.get(), RUNNING.get()) else { return };
+        let mut complete = signal(SignalKind::window_change()).ok();
         let mut last = *running;
         loop {
-            tokio::time::sleep(INTERVAL).await;
+            let told = async {
+                match &mut complete {
+                    Some(signal) => _ = signal.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let told = tokio::select! {
+                () = told => true,
+                () = tokio::time::sleep(INTERVAL) => false,
+            };
             // Missing for a moment, or for good if it was uninstalled.
             let Some(now) = identity(&program.path) else { continue };
             let settled = now == std::mem::replace(&mut last, now);
-            if now == *running || !settled {
+            if now == *running || !(settled || told) {
                 continue;
             }
-            // Held so that nobody can connect in between.
-            let active = lock(&agent.active);
-            if active.is_none() && !agent.door.is_closed() {
-                info!("continuing as the updated program");
-                restart(program);
+            info!("the program was updated, waiting until nobody is connected");
+            continue_as_new(&agent, program).await;
+        }
+    }
+
+    async fn continue_as_new(agent: &Agent, program: &Program) -> ! {
+        loop {
+            nobody_connected(agent).await;
+            {
+                // Held so that nobody can connect in between.
+                let active = lock(&agent.active);
+                if active.is_none() && !agent.is_expecting() && !agent.door.is_closed() {
+                    info!("continuing as the updated program");
+                    restart(program);
+                }
             }
+            // Someone may just be asked whether to let them in.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 

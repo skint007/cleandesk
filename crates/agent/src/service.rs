@@ -339,6 +339,7 @@ enum Event {
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
 
 fn supervise() -> Result<()> {
+    info!("this is the service of CleanDesk {}", env!("CARGO_PKG_VERSION"));
     let (events_tx, events) = channel();
     let _ = EVENTS.set(events_tx);
     let tell = |event| {

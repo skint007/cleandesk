@@ -10,7 +10,7 @@ license=('MIT' 'LicenseRef-Ubuntu-font')
 # The viewer loads some of these only while it runs: libglvnd, libxkbcommon and wayland, and on X11 also
 # libx11, libxcursor, libxi and libxkbcommon-x11.
 depends=('glibc' 'libgcc' 'libglvnd' 'libpipewire' 'libstdc++' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon'
-         'libxkbcommon-x11' 'systemd' 'tailscale' 'wayland' 'xdg-desktop-portal')
+         'libxkbcommon-x11' 'procps-ng' 'systemd' 'tailscale' 'wayland' 'xdg-desktop-portal')
 makedepends=('clang' 'git' 'nasm' 'rust')
 optdepends=('xdg-desktop-portal-kde: let this computer be controlled on KDE Plasma')
 # The bundled video encoder is C++, which the Rust linker cannot read if it was built for LTO.
@@ -42,6 +42,7 @@ package() {
     cd "$srcdir/$pkgname"
     install -Dm755 -t "$pkgdir/usr/bin" target/release/cleandesk-{agent,viewer} packaging/cleandesk
     install -Dm644 -t "$pkgdir/usr/share/applications" packaging/dev.skint007.cleandesk{,.viewer}.desktop
+    install -Dm644 -t "$pkgdir/usr/share/libalpm/hooks" packaging/cleandesk.hook
     # The file in the repository is for a program in the user's own folder.
     sed 's|%h/.local/bin|/usr/bin|; /^# Install as/d' packaging/app-dev.skint007.cleandesk.service |
         install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/app-dev.skint007.cleandesk.service"

@@ -61,7 +61,8 @@ the desktop:
 
 The desktop asks for permission to share the screen. On KDE, leave "Allow the application to do this without
 asking next time" ticked, or it will ask every time. Updates come with `pacman -Syu`. The agent switches to the
-new version by itself within a few minutes, once nobody is connected.
+new version right after that, or once nobody is connected any more. Its log says which version runs:
+`journalctl --user -u app-dev.skint007.cleandesk`.
 
 If CleanDesk was installed by hand before, remove `~/.local/bin/cleandesk-*`,
 `~/.config/systemd/user/app-dev.skint007.cleandesk.service` and
@@ -129,8 +130,9 @@ may start the service, but only administrators may stop it.
 
 Agents and viewers can get new versions from your server by themselves. They look every ten minutes. An agent
 installs a new version as soon as nobody is connected, and goes back to the one before if the new one does not stay
-connected to the server. A viewer installs it right away and uses it the next time it starts. What a package manager
-has installed stays with the package manager. The server itself is not updated this way.
+connected to the server. A viewer installs it right away. Its window then starts again by itself, but not during a
+session or while you are typing or in the settings. What a package manager has installed stays with the package manager,
+but both start again after its updates too. The server itself is not updated this way.
 
 The programs only accept updates that you have signed. The key stays on your own computer, so someone who breaks
 into the server cannot use it to take over the others. To set this up, once:

@@ -141,12 +141,14 @@ struct Fps {
 }
 
 impl App {
-    /// `agent` starts the one on this computer.
+    /// `agent` starts the one on this computer. `before` is the window of the version before, if this one takes its
+    /// place.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         settings_path: PathBuf,
         grab: Grab,
         agent: JoinHandle<anyhow::Result<bool>>,
+        before: Option<updates::Window>,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
@@ -178,12 +180,15 @@ impl App {
             searched: String::new(),
             filter: String::new(),
             requested: None,
-            notice: None,
+            notice: before.as_ref().and_then(|before| before.notice.clone()),
             agent_problem: problem_of(agent, wake),
             dialog: None,
             remote: None,
         };
         app.connect();
+        if before.is_some_and(|before| before.minimized) {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         app
     }
 
@@ -417,14 +422,41 @@ impl App {
                         ui.add(primary("Restart now")).clicked()
                     });
                     if restart.inner {
-                        match updates::start_again() {
-                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                            Err(e) => self.notice = Some(format!("Could not start it: {e:#}")),
-                        }
+                        self.restart(ui.ctx());
                     }
                 });
             }
         }
+    }
+
+    /// Whether starting again would interrupt nothing: no session, nothing that is typed, and nothing to read, such as
+    /// a code for someone else.
+    fn is_idle(&self, ctx: &egui::Context) -> bool {
+        self.remote.is_none()
+            && self.requested.is_none()
+            && self.joining.is_none()
+            && self.dialog.is_none()
+            && self.page.is_none()
+            && self.filter.is_empty()
+            && !ctx.egui_wants_keyboard_input()
+    }
+
+    /// Continues as the version that is installed now.
+    fn restart(&self, ctx: &egui::Context) {
+        let window = ctx.input(|input| {
+            let viewport = input.viewport();
+            let maximized = viewport.maximized == Some(true);
+            updates::Window {
+                position: viewport.outer_rect.filter(|_| !maximized).map(|rect| (rect.min.x, rect.min.y)),
+                size: viewport.inner_rect.filter(|_| !maximized).map(|rect| (rect.width(), rect.height())),
+                maximized,
+                minimized: viewport.minimized == Some(true),
+                focused: viewport.focused == Some(true),
+                notice: self.notice.clone(),
+            }
+        });
+        updates::plan_start(window);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn capture_shortcuts(&mut self, on: bool) {
@@ -453,6 +485,9 @@ impl eframe::App for App {
         }
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
+        if self.updates.as_ref().and_then(Updates::news) == Some(News::Installed) && self.is_idle(ctx) {
+            self.restart(ctx);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
