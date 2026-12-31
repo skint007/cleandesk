@@ -245,6 +245,24 @@ While someone is connected, the computer and its screen do not go to sleep by th
 copy files. Afterwards, the computer's own settings apply again. Someone there can still put it to sleep. On Linux,
 the desktop has to have the Inhibit portal, as KDE does.
 
+## Chat
+
+The speech bubble in the session's bar opens a panel for writing to whoever is at the other computer, also while only
+viewing. While you are typing there, keys go to the chat and not to the other computer. Click on the picture to go back.
+If the panel is closed, a new message shows up over the picture for a moment, and a blue dot stays until you have read it.
+
+At the computer, a small window comes up with the first message, on top but without taking the keyboard away from what
+someone is doing. They can answer there, or write first with "Write to" in the menu of the CleanDesk icon. If they close
+the window, the next message brings it back. On Linux, staying out of the way needs XWayland, which KDE has. Without it,
+some desktops give the keyboard to every new window.
+
+It is only for text of up to 2000 characters. Links can be copied, but a click does not open them. Nothing is saved, and
+the chat is gone when the session ends. Whoever controls the computer can also type in the window there, so an answer
+is no proof of who wrote it.
+
+If a message could not be shown, the panel says so, for example because a Windows computer is at its login screen. On a
+computer that is locked, it is there once someone has unlocked it.
+
 ## Files
 
 The folder in the session's bar opens a panel with the other computer's files, starting in the folder of the
