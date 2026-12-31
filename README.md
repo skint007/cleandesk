@@ -258,6 +258,29 @@ The viewer can reach whatever the user who is signed in can reach. On Windows, n
 no files. A Mac may ask at first whether CleanDesk Agent may use the Desktop, Documents and Downloads
 folders.
 
+## Lock the other keyboard and mouse
+
+While you control a computer, the padlock in the session's bar makes its own keyboard and mouse do nothing, so
+that nobody there gets in your way. Yours keep working. It is off at the start of every session. Leaving
+control or the session turns it off again, and so does a lost connection, though that can take 20 seconds to
+notice.
+
+Every screen there says who has locked them and how to unlock them. Whoever sits there holds Esc for 3
+seconds. Only Esc on their own keyboard counts, so you can still use it in programs there. After that, you
+cannot lock them again for 15 seconds, which leaves time to end the session from the CleanDesk icon.
+
+If something keeps the lock or that note from working, they are unlocked, and the viewer says why. If it is
+not possible at all, the padlock is crossed out, and hovering over it says the reason.
+
+- **Windows**: Ctrl+Alt+Del unlocks them too, and so does the question for an administrator. It does not work
+  on the login screen. A touchscreen may keep working.
+- **Mac**: it ends when a password field or the lock screen opens, because macOS hides the keyboard from us
+  then. The pointer may still move, but clicks do nothing.
+- **Linux**: the user there has to be in the group `input`, and the desktop needs the layer shell protocol, as
+  KDE has. It ends when the screen is locked. To add the user, run `sudo usermod -aG input USER` there and
+  restart the computer. Every program of that user can then read everything that is typed on that computer, so
+  decide whether that is worth it. The power button keeps working.
+
 ## Shortcuts
 
 While you control a computer, shortcuts such as Alt+Tab go there instead of to your own desktop. Tap Right
