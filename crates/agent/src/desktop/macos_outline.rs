@@ -53,17 +53,21 @@ impl Outline {
         DispatchQueue::main().exec_async(move || {
             let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
             let number = WINDOW.with_borrow_mut(|window| {
+                if window.as_ref().is_some_and(|(owner, _)| *owner > id) {
+                    // There is a new session already, and ours is about to end.
+                    return None;
+                }
                 if let Some((_, old)) = window.take_if(|(owner, _)| *owner != id) {
                     old.close();
                 }
                 let (_, window) = window.get_or_insert_with(|| (id, open(main, look)));
                 window.setFrame_display(frame(area, main_height), true);
                 window.orderFrontRegardless();
-                window.windowNumber()
+                window.windowNumber().try_into().ok()
             });
             let _ = number_tx.send(number);
         });
-        self.window = number.recv_timeout(SHOW_TIME).ok().and_then(|number| number.try_into().ok());
+        self.window = number.recv_timeout(SHOW_TIME).ok().flatten();
         if self.window.is_none() {
             warn!("cannot show an outline around the screen for now");
         }

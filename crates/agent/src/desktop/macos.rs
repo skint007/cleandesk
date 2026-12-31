@@ -459,7 +459,7 @@ fn find(
     window: Option<CGWindowID>,
 ) -> Result<(Retained<SCDisplay>, Retained<NSArray<SCWindow>>)> {
     let mut attempts = 5;
-    let mut content = shareable_content()?;
+    let mut content = shareable_content(Duration::from_secs(10))?;
     loop {
         let displays = unsafe { content.displays() };
         let found = displays.iter().find(|other| unsafe { other.displayID() } == display);
@@ -472,7 +472,7 @@ fn find(
             if attempts > 0 {
                 std::thread::sleep(Duration::from_millis(50));
                 // The display is there already, so the picture does not depend on this.
-                match shareable_content() {
+                match shareable_content(Duration::from_millis(500)) {
                     Ok(newer) => content = newer,
                     Err(_) => attempts = 0,
                 }
@@ -484,7 +484,7 @@ fn find(
     }
 }
 
-fn shareable_content() -> Result<Retained<SCShareableContent>> {
+fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
     /// ScreenCaptureKit hands this over on another thread and does not touch it again.
     struct Handover(Retained<SCShareableContent>);
     unsafe impl Send for Handover {}
@@ -499,7 +499,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
     });
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&on_content) };
     let content = rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(patience)
         .context("macOS did not list the displays")?
         .map_err(|e| anyhow!(e.unwrap_or_else(|| "macOS did not list the displays".into())))?;
     Ok(content.0)
