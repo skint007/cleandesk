@@ -118,7 +118,7 @@ struct Remote {
 }
 
 /// What to say if the agent on this computer could not be started.
-pub fn agent_problem(error: &anyhow::Error) -> String {
+fn agent_problem(error: &anyhow::Error) -> String {
     format!("Nobody can connect to this computer, because the agent did not start: {error:#}")
 }
 

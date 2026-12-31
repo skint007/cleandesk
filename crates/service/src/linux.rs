@@ -1,4 +1,5 @@
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 
@@ -16,8 +17,14 @@ pub fn start() -> Result<bool> {
     if !enabled.is_ok_and(|output| output.stdout.starts_with(b"enabled")) {
         return Ok(false);
     }
+    if is_active() {
+        return Ok(true);
+    }
     let output = systemctl(&["start", NAME]).output().context("could not run systemctl")?;
     ensure!(output.status.success(), "{}", crate::complaint(&output));
+    // Long enough to notice that it does not keep running, which systemd does not wait for.
+    std::thread::sleep(Duration::from_secs(1));
+    ensure!(is_active(), "it does not keep running, see `journalctl --user -u {NAME}`");
     Ok(true)
 }
 
@@ -32,6 +39,10 @@ pub fn stop() -> Result<bool> {
     let output = systemctl(&["stop", "--no-block", NAME]).output().context("could not run systemctl")?;
     ensure!(output.status.success(), "{}", crate::complaint(&output));
     Ok(true)
+}
+
+fn is_active() -> bool {
+    systemctl(&["is-active", "--quiet", NAME]).status().is_ok_and(|status| status.success())
 }
 
 fn runs_in_service(group: &str) -> bool {
