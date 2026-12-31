@@ -145,6 +145,21 @@ impl InputLock {
         }
     }
 
+    /// Whether they are locked, or about to be.
+    pub fn is_wanted(&self) -> bool {
+        self.wanted.is_some() && self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// Unlocks if they are locked, waits until that is done, and tells the viewer why they cannot be locked now.
+    pub async fn refuse(&mut self, reason: &str) {
+        self.end().await;
+        self.state.send_modify(|state| {
+            if let Some(state) = state {
+                (state.locked, state.reason) = (false, Some(reason.to_owned()));
+            }
+        });
+    }
+
     /// Unlocks and waits until that is done.
     pub async fn end(&mut self) {
         self.wanted = None;

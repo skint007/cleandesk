@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use cleandesk_audio::Volume;
 use cleandesk_chat::{History, Message, Pace, State};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, ChatText, Cursor, InputEvent, InputLock, Lockable, Mark, SESSION_VERSION,
-    Screen, Secret, VIDEO_LIMIT, ViewerToAgent, shortened,
+    AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, Cursor, InputEvent, InputLock,
+    Lockable, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT, ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
 use openh264::decoder::Decoder;
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 use crate::Wake;
 use crate::files::Files;
 use crate::sound::Source;
+use crate::voice::Call;
 
 /// Agents send at most 3840. Graphics cards have a limit too, and going over it is fatal.
 const MAX_SIDE: usize = 4096;
@@ -51,8 +53,41 @@ struct Shared {
     pointer: Option<(u16, u16)>,
     cursor: Cursor,
     lock: Option<InputLock>,
-    /// The key for files and sound, once the session has started.
+    /// The key for files, sound and voices, once the session has started.
     files: Option<Secret>,
+    call: CallState,
+    wish: Wish,
+}
+
+/// What the user wants with a call. The other computer cannot start one without this.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wish {
+    Nothing,
+    /// They have started or accepted one.
+    Talk,
+    /// They have ended it. What the other computer says until it knows that is about the old one.
+    End,
+}
+
+impl Shared {
+    /// The other computer says how things are with a call.
+    fn hear_call(&mut self, state: CallState) {
+        let is_over = matches!(state, CallState::Off | CallState::Over(_));
+        self.call = match (state, self.wish) {
+            // What the user sees by now stays.
+            (_, Wish::End) => self.call.clone(),
+            // Nobody here has agreed to that.
+            (CallState::On { .. }, Wish::Nothing) => return,
+            (CallState::On { microphone }, Wish::Talk) => {
+                CallState::On { microphone: microphone.shortened() }
+            }
+            (CallState::Over(reason), _) => CallState::Over(shortened(reason)),
+            (state, _) => state,
+        };
+        if is_over {
+            self.wish = Wish::Nothing;
+        }
+    }
 }
 
 /// The computer's screens, and which of them is shown.
@@ -88,6 +123,8 @@ impl Session {
             cursor: Cursor::default(),
             lock: None,
             files: None,
+            call: CallState::Off,
+            wish: Wish::Nothing,
         }));
         let (input, input_rx) = mpsc::unbounded_channel();
         let (messages, messages_rx) = mpsc::unbounded_channel();
@@ -201,13 +238,65 @@ impl Session {
         let _ = self.messages.send(ViewerToAgent::LockInput(on));
     }
 
+    /// How things are with the call. It is only ever [`CallState::On`] after [`Self::start_call`] or
+    /// [`Self::accept_call`].
+    pub fn call(&self) -> CallState {
+        lock(&self.shared).call.clone()
+    }
+
+    /// Asks whoever is at the computer to talk. [`Self::call`] says what comes of it.
+    pub fn start_call(&self) {
+        if net::is_this_computer(&self.address) {
+            let reason = "this is the computer that you are using";
+            lock(&self.shared).call = CallState::Over(reason.into());
+            return;
+        }
+        self.wish(Wish::Talk, CallRequest::Start);
+    }
+
+    pub fn accept_call(&self) {
+        self.wish(Wish::Talk, CallRequest::Accept);
+    }
+
+    /// Cancels, declines or hangs up.
+    pub fn end_call(&self) {
+        self.wish(Wish::End, CallRequest::End);
+    }
+
+    /// Hangs up, because it does not work on this side.
+    pub(crate) fn fail_call(&self, reason: String) {
+        self.end_call();
+        lock(&self.shared).call = CallState::Over(reason);
+    }
+
+    fn wish(&self, wish: Wish, request: CallRequest) {
+        let mut shared = lock(&self.shared);
+        let is_over = matches!(shared.call, CallState::Off | CallState::Over(_));
+        match wish {
+            // The one before has to be over first.
+            Wish::Talk if shared.wish == Wish::End => return,
+            Wish::End if is_over && shared.wish == Wish::Nothing => return,
+            Wish::End => shared.call = CallState::Off,
+            Wish::Talk if is_over => shared.call = CallState::Asking,
+            _ => {}
+        }
+        shared.wish = wish;
+        drop(shared);
+        let _ = self.messages.send(ViewerToAgent::Call(request));
+    }
+
+    /// Talks until the result is dropped, while [`Self::call`] is on.
+    pub(crate) fn talk(&self, volume: Volume, wake: Wake) -> Option<Call> {
+        Some(Call::start(self.sound()?, volume, self.messages.clone(), wake))
+    }
+
     /// Access to the computer's files, once the session has started.
     pub fn files(&self, wake: Wake, downloads: PathBuf) -> Option<Files> {
         let key = lock(&self.shared).files.clone()?;
         Some(Files::new(self.address.clone(), key, wake, downloads))
     }
 
-    /// Access to what the computer plays, once the session has started.
+    /// Access to what the computer plays and to the voices of a call, once the session has started.
     pub fn sound(&self) -> Option<Source> {
         Some(Source::new(self.address.clone(), lock(&self.shared).files.clone()?))
     }
@@ -314,6 +403,11 @@ async fn run(
                     wake();
                     continue;
                 }
+                AgentToViewer::Call(state) => {
+                    lock(shared).hear_call(state);
+                    wake();
+                    continue;
+                }
                 AgentToViewer::AwaitingApproval => Phase::AwaitingApproval,
                 AgentToViewer::Started { files } => {
                     lock(shared).files = Some(files);
@@ -377,4 +471,35 @@ fn decode(
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use cleandesk_proto::Microphone;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_other_computer_cannot_start_a_call_by_itself() {
+        // The microphone here goes on with `CallState::On`.
+        let session = Session::open("127.0.0.1:1".into(), Secret::generate(), String::new(), Arc::new(|| {}));
+        let on = || CallState::On { microphone: Microphone::On };
+        let after = |state| {
+            lock(&session.shared).hear_call(state);
+            session.call()
+        };
+        assert_eq!(after(on()), CallState::Off);
+        assert_eq!(after(CallState::Offered), CallState::Offered);
+        assert_eq!(after(on()), CallState::Offered);
+        session.accept_call();
+        assert_eq!(after(on()), on());
+        // It has not heard yet that the user has hung up, and then ends it.
+        session.end_call();
+        assert_eq!(after(on()), CallState::Off);
+        assert_eq!(after(CallState::Off), CallState::Off);
+        assert_eq!(after(on()), CallState::Off);
+        session.start_call();
+        assert_eq!(after(CallState::Over("no".into())), CallState::Over("no".into()));
+        assert_eq!(after(on()), CallState::Over("no".into()));
+    }
 }

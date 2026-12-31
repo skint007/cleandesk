@@ -26,7 +26,9 @@ use super::linux_overlay::{Layers, Overlay};
 use super::marks;
 use super::outline::Outline;
 use super::tray::Tray;
-use super::{Answer, Caller, Clipboard, Desktop, Frame, InputLock, ScreenId, Screens, ScreensBackend};
+use super::{
+    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend,
+};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -808,9 +810,9 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
     })
 }
 
-pub async fn confirm_quit(text: &str) -> Result<bool> {
-    let answer = question(&escape(text), &["quit", "Quit", "cancel", "Cancel"]).await?;
-    Ok(answer.as_deref() == Some("quit"))
+pub(super) async fn confirm(asked: Question) -> Result<bool> {
+    let answer = question(&escape(&asked.text), &["yes", asked.yes, "no", asked.no]).await?;
+    Ok(answer.as_deref() == Some("yes"))
 }
 
 /// Returns the name of the action that was chosen, if any. `actions` has a name and a label for each.

@@ -19,8 +19,8 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::Answer;
 use super::native::{check, wide};
+use super::{Answer, Question};
 use crate::service::UserToken;
 
 const ASK_TIME: Duration = Duration::from_secs(30);
@@ -31,22 +31,29 @@ const IDALWAYS: i32 = 100;
 /// The part of a question that is always the same.
 pub(super) struct Form {
     /// From right to left, with their widths. The keyboard goes through them in the same order.
-    buttons: &'static [(i32, &'static str, i32)],
+    buttons: Vec<(i32, &'static str, i32)>,
     silence: &'static str,
 }
 
-/// Whether to let someone in.
-pub(super) const ACCESS: Form = Form {
-    buttons: &[(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)],
-    silence: "Without an answer, nobody is let in.",
-};
-/// Whether to quit although someone is connected.
-pub(super) const QUIT: Form = Form {
-    buttons: &[(IDNO, "Cancel", 104), (IDYES, "Quit", 104)],
-    silence: "Without an answer, CleanDesk keeps running.",
-};
-/// Not a question.
-const NOTE: Form = Form { buttons: &[], silence: "" };
+impl Form {
+    /// Whether to let someone in.
+    pub fn access() -> Self {
+        let buttons = vec![(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)];
+        Self { buttons, silence: "Without an answer, nobody is let in." }
+    }
+
+    pub fn new(question: &Question) -> Self {
+        Self {
+            buttons: vec![(IDNO, question.no, 104), (IDYES, question.yes, 104)],
+            silence: question.silence,
+        }
+    }
+
+    /// Not a question.
+    fn note() -> Self {
+        Self { buttons: Vec::new(), silence: "" }
+    }
+}
 
 /// Takes a window away when dropped.
 pub(super) struct Shown {
@@ -80,7 +87,7 @@ impl Drop for Shown {
 pub(super) fn ask(
     question: &str,
     origin: Option<&str>,
-    form: &'static Form,
+    form: Form,
     ready: oneshot::Sender<u32>,
 ) -> io::Result<Answer> {
     let deadline = Some(Instant::now() + ASK_TIME);
@@ -99,7 +106,7 @@ pub(super) fn ask(
             })?;
         let top = height - padding - button_height;
         let mut right = width - padding;
-        for &(id, label, button_width) in form.buttons {
+        for (id, label, button_width) in notice.form.buttons.clone() {
             let button_width = notice.scale(button_width);
             let left = right - button_width;
             right = left - gap;
@@ -132,7 +139,7 @@ pub(super) fn ask(
 
 /// Shows a line above the taskbar until it is taken away.
 pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()> {
-    let mut notice = Notice::new(text, "", &NOTE, None);
+    let mut notice = Notice::new(text, "", Form::note(), None);
     let (size, margin) = ((notice.scale(340), notice.scale(34)), notice.scale(12));
     unsafe {
         let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -207,7 +214,7 @@ struct Notice {
     dpi: i32,
     text: Vec<u16>,
     origin: String,
-    form: &'static Form,
+    form: Form,
     /// `None` if this is not a question.
     deadline: Option<Instant>,
     answer: Option<Answer>,
@@ -216,7 +223,7 @@ struct Notice {
 }
 
 impl Notice {
-    fn new(text: &str, origin: &str, form: &'static Form, deadline: Option<Instant>) -> Self {
+    fn new(text: &str, origin: &str, form: Form, deadline: Option<Instant>) -> Self {
         dpi_aware();
         let dpi = main_screen_dpi();
         let font = |percent: i32, weight: i32| unsafe {

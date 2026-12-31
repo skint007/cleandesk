@@ -7,7 +7,7 @@ use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use cleandesk_agent::Config;
-use cleandesk_agent::desktop::{Answer, Backend, Caller};
+use cleandesk_agent::desktop::{Answer, Backend, Caller, OwnPhone};
 use cleandesk_proto::{AGENT_PORT, Access, Secret, net};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -96,6 +96,9 @@ enum Command {
     /// Used by the agent, to show the chat to whoever is at the computer
     #[command(hide = true)]
     Chat,
+    /// Used by the agent, to talk to whoever is at the computer
+    #[command(hide = true)]
+    Call,
 }
 
 fn main() -> Result<()> {
@@ -132,7 +135,7 @@ fn main() -> Result<()> {
         // Their output goes to the agent, so nothing may be logged there.
         #[cfg(windows)]
         Command::Clipboard | Command::Files => {}
-        Command::Chat => {}
+        Command::Chat | Command::Call => {}
         Command::Run { log_file: Some(path), .. } => {
             let log = open_log(path).with_context(|| format!("opening {}", path.display()))?;
             log_to(log);
@@ -143,6 +146,9 @@ fn main() -> Result<()> {
     if matches!(cli.command, Command::Chat) {
         // On the main thread, where a Mac wants its windows.
         cleandesk_agent::chat::window::run(&runtime)?;
+    }
+    if matches!(cli.command, Command::Call) {
+        cleandesk_agent::call::window::run(&runtime)?;
     }
     #[cfg(target_os = "macos")]
     if matches!(cli.command, Command::Run { test_pattern: false, .. }) {
@@ -240,7 +246,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Files => cleandesk_agent::files::helper::run().await?,
         #[cfg(windows)]
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
-        Command::Start | Command::Chat => unreachable!("handled in main"),
+        Command::Start | Command::Chat | Command::Call => unreachable!("handled in main"),
     }
     Ok(())
 }
@@ -317,5 +323,16 @@ fn test_backend() -> Backend {
         }
     });
     let tray = tokio::sync::mpsc::unbounded_channel().0;
-    Backend::TestPattern { answer: Answer::Once, input, tray, keyboard: Default::default() }
+    let (keyboard, phone) = <(_, OwnPhone)>::default();
+    // Someone who agrees to every call after a moment. Nothing is recorded, it is only a tone.
+    tokio::spawn({
+        let phone = phone.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                phone.answer(true);
+            }
+        }
+    });
+    Backend::TestPattern { answer: Answer::Once, input, tray, keyboard, phone }
 }

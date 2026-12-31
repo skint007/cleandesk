@@ -12,11 +12,11 @@ use tokio::task::AbortHandle;
 
 use crate::Wake;
 
-/// Where the sound of a session comes from.
+/// Where the sound of a session comes from, and the voice in a call.
 #[derive(Clone)]
 pub struct Source {
-    address: String,
-    key: Secret,
+    pub(crate) address: String,
+    pub(crate) key: Secret,
 }
 
 impl Source {

@@ -30,7 +30,7 @@ use super::windows_notice::{self, Shown};
 use super::windows_outline::EdgeWindows;
 use super::windows_overlay::Overlay;
 use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, InputLock, ScreenId, Screens, ScreensBackend,
+    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend,
     clipboard_helper, marks,
 };
 use crate::video::frame_channel;
@@ -85,17 +85,21 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
     let (answer_tx, answer) = oneshot::channel();
     // Takes the question away when the viewer gives up and drops us.
     let _shown = Shown::new(move |ready| {
-        let _ =
-            answer_tx.send(windows_notice::ask(&question, origin.as_deref(), &windows_notice::ACCESS, ready));
+        let _ = answer_tx.send(windows_notice::ask(
+            &question,
+            origin.as_deref(),
+            windows_notice::Form::access(),
+            ready,
+        ));
     });
     answer.await?.context("could not ask for permission at the computer")
 }
 
-pub async fn confirm_quit(text: &str) -> Result<bool> {
-    let text = text.to_owned();
+pub(super) async fn confirm(question: Question) -> Result<bool> {
     let (answer_tx, answer) = oneshot::channel();
     let _shown = Shown::new(move |ready| {
-        let _ = answer_tx.send(windows_notice::ask(&text, None, &windows_notice::QUIT, ready));
+        let form = windows_notice::Form::new(&question);
+        let _ = answer_tx.send(windows_notice::ask(&question.text, None, form, ready));
     });
     Ok(answer.await?.context("could not ask at the computer")? == Answer::Once)
 }
@@ -124,9 +128,9 @@ impl Default for InputDesktop {
 
 impl InputDesktop {
     /// The desktop that has the display, and its name.
-    fn front() -> Option<(HDESK, Vec<u16>)> {
+    fn front(access: u32) -> Option<(HDESK, Vec<u16>)> {
         unsafe {
-            let handle = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+            let handle = OpenInputDesktop(0, FALSE, access);
             if handle.is_null() {
                 // Not running as SYSTEM and the secure desktop is showing, or a switch in progress.
                 return None;
@@ -145,7 +149,7 @@ impl InputDesktop {
 
     /// The same, unless that is the one that we follow already.
     fn other(&self) -> Option<(HDESK, Vec<u16>)> {
-        let (handle, name) = Self::front()?;
+        let (handle, name) = Self::front(GENERIC_ALL)?;
         if name == self.name {
             unsafe { CloseDesktop(handle) };
             return None;
@@ -155,14 +159,14 @@ impl InputDesktop {
 
     /// Whether the one that we follow still has the display. If Windows does not say, it does not.
     pub fn is_in_front(&self) -> bool {
-        let Some((handle, name)) = Self::front() else { return false };
+        let Some((handle, name)) = Self::front(GENERIC_ALL) else { return false };
         unsafe { CloseDesktop(handle) };
         name == self.name
     }
 
     /// Whether the one that we follow is where the programs are.
     pub fn is_normal(&self) -> bool {
-        String::from_utf16_lossy(&self.name).trim_end_matches('\0').eq_ignore_ascii_case("Default")
+        is_normal(&self.name)
     }
 
     /// Whether [`Self::follow`] has something to do. A thread that has windows cannot follow.
@@ -199,6 +203,18 @@ impl Drop for InputDesktop {
             unsafe { CloseDesktop(self.handle) };
         }
     }
+}
+
+fn is_normal(desktop: &[u16]) -> bool {
+    String::from_utf16_lossy(desktop).trim_end_matches('\0').eq_ignore_ascii_case("Default")
+}
+
+/// Whether the screen shows the desktop where the programs are, and not the lock screen or a question for an
+/// administrator. Also works with the rights of a user, who may not even look at the others.
+pub(super) fn is_normal_desktop_in_front() -> bool {
+    let Some((handle, name)) = InputDesktop::front(DESKTOP_READOBJECTS) else { return false };
+    unsafe { CloseDesktop(handle) };
+    is_normal(&name)
 }
 
 /// Where the screens are on the desktop that they form together, from left to right.

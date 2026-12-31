@@ -106,9 +106,10 @@ fn tag(choice: Choice) -> isize {
         Choice::OpenViewer => 2,
         Choice::Quit => 3,
         // These take turns.
-        Choice::Disconnect(session) => session as isize * 3 + 4,
-        Choice::AskAgain(number) => number as isize * 3 + 5,
-        Choice::Chat(session) => session as isize * 3 + 6,
+        Choice::Disconnect(session) => session as isize * 4 + 4,
+        Choice::AskAgain(number) => number as isize * 4 + 5,
+        Choice::Chat(session) => session as isize * 4 + 6,
+        Choice::Call(session) => session as isize * 4 + 7,
     }
 }
 
@@ -120,10 +121,11 @@ fn choice(tag: isize) -> Option<Choice> {
         3 => Some(Choice::Quit),
         _ => {
             let rest = u64::try_from(tag.checked_sub(4)?).ok()?;
-            Some(match rest % 3 {
-                0 => Choice::Disconnect(rest / 3),
-                1 => Choice::AskAgain(rest / 3),
-                _ => Choice::Chat(rest / 3),
+            Some(match rest % 4 {
+                0 => Choice::Disconnect(rest / 4),
+                1 => Choice::AskAgain(rest / 4),
+                2 => Choice::Chat(rest / 4),
+                _ => Choice::Call(rest / 4),
             })
         }
     }

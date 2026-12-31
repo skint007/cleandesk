@@ -1,6 +1,6 @@
 //! Screen capture, input injection and user prompts for each platform.
 //!
-//! To support a platform, add a module with `open`, `ask`, `confirm_quit`, `announce` and `show_tray`, and select it as `native`.
+//! To support a platform, add a module with `open`, `ask`, `confirm`, `announce` and `show_tray`, and select it as `native`.
 
 mod clipboard;
 #[cfg(windows)]
@@ -32,6 +32,11 @@ mod marks;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "unsupported.rs")]
 pub mod native;
+#[cfg_attr(target_os = "linux", path = "linux_corner.rs")]
+#[cfg_attr(windows, path = "windows_corner.rs")]
+#[cfg_attr(target_os = "macos", path = "macos_corner.rs")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), path = "unsupported_corner.rs")]
+mod native_corner;
 #[cfg_attr(target_os = "linux", path = "linux_sound.rs")]
 #[cfg_attr(windows, path = "windows_sound.rs")]
 #[cfg_attr(target_os = "macos", path = "macos_sound.rs")]
@@ -68,15 +73,17 @@ pub use clipboard::Clipboard;
 pub(crate) use clipboard::ClipboardBackend;
 pub use input_lock::InputLock;
 use marks::Marks;
+pub(crate) use native_corner::Corner;
 pub use screens::Screens;
 pub(crate) use screens::{ScreenId, ScreensBackend};
 use sound::Sound;
-pub use test_pattern::OwnKeyboard;
+
+pub use test_pattern::{Button, OwnKeyboard, OwnPhone};
 use tokio::sync::{mpsc, watch};
 use tray::Tray;
 
-use crate::chat::window::{Start, Window};
 use crate::window::Missing;
+use crate::{call, chat};
 
 /// Holds the newest frame. Closes when capture ends.
 pub type Frames = watch::Receiver<Option<Arc<Frame>>>;
@@ -116,10 +123,51 @@ impl Caller {
     }
 }
 
-/// Before the agent ends together with the session of whoever is connected. They could be the one who has clicked on
-/// "Quit", by accident.
-fn quit_question(name: &str) -> String {
-    format!("{name} is connected to this computer. Quit CleanDesk and end the session?")
+/// Something that needs a yes from whoever is at the computer.
+#[derive(Debug, Clone)]
+pub(crate) struct Question {
+    pub text: String,
+    pub no: &'static str,
+    pub yes: &'static str,
+    /// What happens without an answer, which is the same as after a no.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub silence: &'static str,
+}
+
+impl Question {
+    /// Before the agent ends together with the session of whoever is connected. They could be the one who has clicked
+    /// on "Quit", by accident.
+    pub fn quit(name: &str) -> Self {
+        Self {
+            text: format!("{name} is connected to this computer. Quit CleanDesk and end the session?"),
+            no: "Cancel",
+            yes: "Quit",
+            silence: "Without an answer, CleanDesk keeps running.",
+        }
+    }
+
+    const SILENCE: &str = "Without an answer, the microphone stays off.";
+
+    /// `name` wants to talk.
+    pub fn call_from(name: &str) -> Self {
+        let text = format!(
+            "{name} wants to talk to you. If you accept, they can hear the microphone of this computer."
+        );
+        Self { text, no: "Decline", yes: "Accept", silence: Self::SILENCE }
+    }
+
+    /// Someone has chosen in the tray to talk to `name`, who can click there too.
+    pub fn call_to(name: &str) -> Self {
+        let text =
+            format!("Do you want to talk to {name}? They can then hear the microphone of this computer.");
+        Self { text, no: "Cancel", yes: "Call", silence: Self::SILENCE }
+    }
+
+    /// The microphone was turned off during a call.
+    pub fn microphone_again(name: &str) -> Self {
+        let text = format!("Turn the microphone of this computer on again? {name} can then hear you.");
+        Self { text, no: "Cancel", yes: "Turn on", silence: Self::SILENCE }
+    }
 }
 
 /// What someone at the computer says to [`Caller::question`].
@@ -201,6 +249,8 @@ pub enum Backend {
         tray: mpsc::UnboundedSender<Tray>,
         /// Stands for the one of the computer itself.
         keyboard: OwnKeyboard,
+        /// Stands for whoever is there, when it is about calls.
+        phone: OwnPhone,
     },
 }
 
@@ -208,8 +258,8 @@ impl Backend {
     pub async fn open(&self, caller: &Caller) -> Result<Desktop> {
         match self {
             Self::Native => native::open(caller).await,
-            Self::TestPattern { input, keyboard, .. } => {
-                Ok(test_pattern::open(input.clone(), keyboard.clone(), caller))
+            Self::TestPattern { input, keyboard, phone, .. } => {
+                Ok(test_pattern::open(input.clone(), keyboard.clone(), phone.clone(), caller))
             }
         }
     }
@@ -246,16 +296,32 @@ impl Backend {
     /// Asks whether to quit although someone with this name is connected.
     pub(crate) async fn confirm_quit(&self, name: &str) -> Result<bool> {
         match self {
-            Self::Native => native::confirm_quit(&quit_question(name)).await,
+            Self::Native => native::confirm(Question::quit(name)).await,
             Self::TestPattern { answer, .. } => Ok(*answer != Answer::No),
         }
     }
 
-    /// Opens the window for the chat.
-    pub(crate) fn chat_window(&self, start: Start) -> Result<Window, Missing> {
+    /// Asks about the microphone. No answer means no, and dropping the result takes the question away.
+    pub(crate) async fn confirm(&self, question: Question) -> Result<bool> {
         match self {
-            Self::Native => Window::open("chat", start),
+            Self::Native => native::confirm(question).await,
+            Self::TestPattern { phone, .. } => Ok(phone.ask(question).await),
+        }
+    }
+
+    /// Opens the window for the chat.
+    pub(crate) fn chat_window(&self, start: chat::window::Start) -> Result<chat::window::Window, Missing> {
+        match self {
+            Self::Native => chat::window::Window::open("chat", start),
             Self::TestPattern { .. } => Ok(test_pattern::chat_window(start)),
+        }
+    }
+
+    /// Opens the window that a call needs. The microphone is off at first.
+    pub(crate) fn call_window(&self, start: call::window::Start) -> Result<call::window::Window, Missing> {
+        match self {
+            Self::Native => call::window::Window::open("call", start),
+            Self::TestPattern { phone, .. } => Ok(test_pattern::call_window(start, phone.clone())),
         }
     }
 

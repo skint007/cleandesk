@@ -36,7 +36,7 @@ use super::macos_outline::Outline;
 use super::macos_overlay::Overlay;
 use super::tray::Tray;
 use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, InputLock, ScreenId, Screens, ScreensBackend, marks,
+    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend, marks,
     polled_clipboard,
 };
 use crate::video::frame_channel;
@@ -158,8 +158,8 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
     question(message, ["Decline", "Allow"], Some("Always allow")).await
 }
 
-pub async fn confirm_quit(text: &str) -> Result<bool> {
-    Ok(question(text.to_owned(), ["Cancel", "Quit"], None).await? == Answer::Once)
+pub(super) async fn confirm(asked: Question) -> Result<bool> {
+    Ok(question(asked.text, [asked.no, asked.yes], None).await? == Answer::Once)
 }
 
 /// `buttons` are for no and yes, and `always` is for that.

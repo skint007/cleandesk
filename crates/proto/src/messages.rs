@@ -335,6 +335,8 @@ pub enum ViewerToAgent {
         id: u32,
         text: ChatText,
     },
+    /// About talking to whoever is at the computer. See [`CallState`] for what comes of it.
+    Call(CallRequest),
     /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
     /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
     Files {
@@ -349,6 +351,13 @@ pub enum ViewerToAgent {
         /// The same as for [`Self::Files`].
         key: Secret,
     },
+    /// Instead of [`Self::Open`]: use this connection for the voices of a call. From then on both sides send only
+    /// [`SoundMsg`]. The microphone at the computer is only on while there is such a connection, and the call ends with
+    /// it. The agent refuses it unless the call is [`CallState::On`].
+    Voice {
+        /// The same as for [`Self::Files`].
+        key: Secret,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -356,7 +365,8 @@ pub enum AgentToViewer {
     Ping,
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
-    /// `files` is the key for [`ViewerToAgent::Files`] and [`ViewerToAgent::Sound`], valid until the session ends.
+    /// `files` is the key for [`ViewerToAgent::Files`], [`ViewerToAgent::Sound`] and [`ViewerToAgent::Voice`], valid
+    /// until the session ends.
     Started {
         files: Secret,
     },
@@ -388,8 +398,64 @@ pub enum AgentToViewer {
         id: u32,
         problem: Option<ChatProblem>,
     },
+    /// Sent after every change.
+    Call(CallState),
     /// The session is over; the connection closes after this.
     Ended(String),
+}
+
+/// What the viewer wants with a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallRequest {
+    /// Start one. Someone at the computer is asked, always.
+    Start,
+    /// The user of the viewer has accepted a [`CallState::Offered`].
+    Accept,
+    /// Cancel, decline or hang up.
+    End,
+    /// How things are with the viewer's own microphone.
+    Microphone(Microphone),
+}
+
+/// How things are with the call between the viewer and whoever is at the computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallState {
+    /// There is none.
+    #[default]
+    Off,
+    /// The same, and why it is over or did not start.
+    Over(String),
+    /// Someone at the computer is asked whether to turn on the microphone there.
+    Asking,
+    /// Someone at the computer wants to talk, and has agreed to turn on the microphone there.
+    Offered,
+    /// Both sides want to talk. The viewer now has to open a [`ViewerToAgent::Voice`].
+    On {
+        /// The one at the computer.
+        microphone: Microphone,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Microphone {
+    /// It is about to be turned on.
+    #[default]
+    Starting,
+    On,
+    /// Whoever it belongs to has turned it off.
+    Muted,
+    /// Nobody can hear them, and why.
+    Broken(String),
+}
+
+impl Microphone {
+    /// For one of the other side, which can say anything.
+    pub fn shortened(self) -> Self {
+        match self {
+            Self::Broken(why) => Self::Broken(shortened(why)),
+            other => other,
+        }
+    }
 }
 
 /// Whether the keyboard and mouse of the computer itself do nothing, so that only the viewer's count.
@@ -504,15 +570,16 @@ impl MarkColor {
     }
 }
 
-/// Has a connection of its own, so that large pictures do not hold it up.
+/// What a computer plays, or the voices of a call. Has a connection of its own, so that large pictures do not hold it
+/// up. In a call, both sides send all of these.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SoundMsg {
     Ping,
-    /// 20 milliseconds in stereo, compressed with Opus.
+    /// 20 milliseconds, compressed with Opus.
     Packet(Vec<u8>),
     /// A packet has arrived. The sender leaves out sound while these take too long, which limits the delay.
     Ack,
-    /// Nothing is playing until the next packet.
+    /// There is nothing to hear until the next packet.
     Quiet,
     /// Why there is no sound. The connection closes after this.
     Failed(String),
