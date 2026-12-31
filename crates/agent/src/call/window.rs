@@ -113,10 +113,8 @@ impl Guard {
 
     /// Turns the microphone on or off. Has to be called often, because it only stays on for a moment.
     fn update(&mut self) -> Microphone {
-        let left = self.seen.and_then(|seen| HIDDEN.checked_sub(seen.elapsed()));
-        if self.allowed
-            && let Some(left) = left
-        {
+        let left = self.seen.map_or(Duration::ZERO, |seen| HIDDEN.saturating_sub(seen.elapsed()));
+        if self.allowed && !left.is_zero() {
             if self.announced {
                 self.switch.keep_on(left);
             }
