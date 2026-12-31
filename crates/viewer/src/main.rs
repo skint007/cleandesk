@@ -26,6 +26,8 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).init();
     let cli = Cli::parse();
     updates::enable();
+    // Someone who opens CleanDesk wants this computer to be reachable too, if it is set up for that.
+    let agent = std::thread::spawn(cleandesk_service::start);
     let settings = match cli.config {
         Some(path) => path,
         None => Settings::default_path()?,
@@ -37,7 +39,11 @@ fn main() -> Result<()> {
     if cli.show {
         let token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|token| !token.is_empty());
         if runtime.block_on(window::show_existing(&settings, token)) {
-            return Ok(());
+            // It would end together with us.
+            return match agent.join() {
+                Ok(Err(e)) => Err(e.context("could not start the agent")),
+                _ => Ok(()),
+            };
         }
     }
 
@@ -55,7 +61,7 @@ fn main() -> Result<()> {
         options,
         Box::new({
             let grab = grab.clone();
-            move |cc| Ok(Box::new(App::new(cc, settings, grab)))
+            move |cc| Ok(Box::new(App::new(cc, settings, grab, agent)))
         }),
         &event_loop,
     );

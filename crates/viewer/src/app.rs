@@ -6,6 +6,8 @@ mod settings_page;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleandesk_proto::{
@@ -64,6 +66,8 @@ pub struct App {
     /// The computer we asked the server to connect us to.
     requested: Option<Device>,
     notice: Option<String>,
+    /// Why the agent on this computer could not be started, if that is so.
+    agent_problem: Receiver<String>,
     dialog: Option<Dialog>,
     remote: Option<Remote>,
     clipboard: LocalClipboard,
@@ -113,6 +117,19 @@ struct Remote {
     show_files: bool,
 }
 
+/// Waits for the start of the agent without holding up the window.
+fn problem_of(agent: JoinHandle<anyhow::Result<bool>>, wake: Wake) -> Receiver<String> {
+    let (tx, problem) = channel();
+    std::thread::spawn(move || {
+        if let Ok(Err(e)) = agent.join() {
+            let _ = tx
+                .send(format!("Nobody can connect to this computer, because the agent did not start: {e:#}"));
+            wake();
+        }
+    });
+    problem
+}
+
 struct Fps {
     since: Instant,
     frames: u64,
@@ -120,7 +137,13 @@ struct Fps {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings_path: PathBuf, grab: Grab) -> Self {
+    /// `agent` starts the one on this computer.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings_path: PathBuf,
+        grab: Grab,
+        agent: JoinHandle<anyhow::Result<bool>>,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load(&settings_path);
@@ -130,7 +153,7 @@ impl App {
             shortcuts: Some(Shortcuts::new(cc)),
             requests: Some(window::listen(&settings_path, wake.clone())),
             clipboard: LocalClipboard::start(wake.clone()),
-            wake,
+            wake: wake.clone(),
             grab,
             settings_path,
             form: Form::new(settings.as_ref()),
@@ -152,6 +175,7 @@ impl App {
             filter: String::new(),
             requested: None,
             notice: None,
+            agent_problem: problem_of(agent, wake),
             dialog: None,
             remote: None,
         };
@@ -194,6 +218,9 @@ impl App {
 
     fn receive(&mut self) {
         self.finish_joining();
+        if let Ok(problem) = self.agent_problem.try_recv() {
+            self.notice = Some(problem);
+        }
         while let Some(event) = self.directory.as_mut().and_then(|d| d.events.try_recv().ok()) {
             match event {
                 Event::Connected(you) => {

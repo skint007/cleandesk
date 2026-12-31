@@ -71,9 +71,19 @@ pub async fn ask(caller: &Caller) -> Result<Answer> {
     let (answer_tx, answer) = oneshot::channel();
     // Takes the question away when the viewer gives up and drops us.
     let _shown = Shown::new(move |ready| {
-        let _ = answer_tx.send(windows_notice::ask(&question, origin.as_deref(), ready));
+        let _ =
+            answer_tx.send(windows_notice::ask(&question, origin.as_deref(), &windows_notice::ACCESS, ready));
     });
     answer.await?.context("could not ask for permission at the computer")
+}
+
+pub async fn confirm_quit(text: &str) -> Result<bool> {
+    let text = text.to_owned();
+    let (answer_tx, answer) = oneshot::channel();
+    let _shown = Shown::new(move |ready| {
+        let _ = answer_tx.send(windows_notice::ask(&text, None, &windows_notice::QUIT, ready));
+    });
+    Ok(answer.await?.context("could not ask at the computer")? == Answer::Once)
 }
 
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {

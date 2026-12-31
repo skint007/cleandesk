@@ -43,7 +43,12 @@ pub(super) fn show(mut tray: Tray) {
         let Ok(window) = window.await else { return };
         let post = |msg| unsafe { PostMessageW(window as HWND, msg, 0, 0) };
         while tray.status.changed().await.is_ok() {
-            *lock(&status) = tray.status.borrow_and_update().clone();
+            let new = tray.status.borrow_and_update().clone();
+            if new.closing {
+                // Windows would keep the icon until someone points at it.
+                break;
+            }
+            *lock(&status) = new;
             post(WM_STATUS);
         }
         post(WM_CLOSE);

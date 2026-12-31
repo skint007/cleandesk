@@ -2,7 +2,12 @@
 Type=Application
 Name=CleanDesk
 Comment=See and control your computers
-Exec=cleandesk-viewer
+Exec=cleandesk-viewer --show
 Icon=preferences-desktop-remote-desktop
 Categories=Network;RemoteAccess;
 StartupWMClass=cleandesk
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New window
+Exec=cleandesk-viewer

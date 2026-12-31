@@ -190,6 +190,11 @@ impl Door {
         Online(self)
     }
 
+    /// Takes the icon away, because the agent is about to end.
+    pub fn close(&self) {
+        self.status.send_modify(|status| status.closing = true);
+    }
+
     /// Notes that someone is connected until the result is dropped. `session` is its number.
     pub fn connected(&self, session: u64, name: &str) -> Connected<'_> {
         self.status.send_modify(|status| status.connected = Some((session, name.to_owned())));

@@ -80,6 +80,14 @@ cat >"$plist" <<EOF
 </plist>
 EOF
 launchctl bootstrap "gui/$UID" "$plist"
+
+# Starts the agent again after someone has quit it, like opening the app does.
+for folder in /opt/homebrew/bin /usr/local/bin; do
+    if [ -w "$folder" ]; then
+        ln -sf "$app/Contents/MacOS/cleandesk-agent" "$folder/cleandesk"
+        break
+    fi
+done
 echo "Running. If this is a new installation, allow CleanDesk Agent in System Settings, under Privacy & Security:"
 echo "  - Screen & System Audio Recording"
 echo "  - System & App Protection Override (called Accessibility before macOS 27)"

@@ -7,6 +7,8 @@ mod door;
 pub mod files;
 mod flow;
 #[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
 pub mod service;
 mod session;
 #[cfg(target_os = "linux")]
@@ -26,7 +28,7 @@ use cleandesk_proto::{
     Secret, ServerToAgent,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{info, warn};
 
 pub use config::{Config, Trusted, data_dir};
@@ -58,6 +60,8 @@ pub(crate) struct Agent {
     /// The session that someone at the computer wants to end.
     pub ended: watch::Sender<u64>,
     pub files: files::Files,
+    /// Held while someone is asked whether to quit.
+    quitting: tokio::sync::Mutex<()>,
 }
 
 impl Agent {
@@ -72,14 +76,47 @@ impl Agent {
         lock(&self.offers).iter().any(|offer| offer.expires > Instant::now())
     }
 
-    /// Does what someone at the computer has chosen.
+    /// Does what someone at the computer has chosen, except for quitting.
     fn choose(&self, choice: Choice) {
         match choice {
             Choice::Disconnect(session) => _ = self.ended.send_replace(session),
             Choice::Access(access) => self.door.choose(access),
             Choice::AskAgain(number) => self.door.ask_again(|person| person.number == number),
             Choice::OpenViewer => desktop::viewer::open(None),
+            Choice::Quit => {}
         }
+    }
+
+    /// Gets ready to end, because someone at the computer wants that. Returns `false` if they have changed their mind.
+    async fn quit(&self) -> bool {
+        // They may click again while the question is there.
+        let Ok(_asking) = self.quitting.try_lock() else { return false };
+        let status = self.door.status();
+        let connected = || status.borrow().connected.clone();
+        if let Some((_, name)) = connected() {
+            match self.backend.confirm_quit(&name).await {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(e) => {
+                    warn!("not quitting while {name} is connected: {e:#}");
+                    return false;
+                }
+            }
+        }
+        // In good order, or a key that the viewer holds down would stay pressed.
+        let end = async {
+            while let Some((session, _)) = connected() {
+                self.ended.send_replace(session);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), end).await.is_err() {
+            warn!("the session does not end, quitting anyway");
+        }
+        self.door.close();
+        // For the icon.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        true
     }
 
     /// Shows in the tray that someone is connected until the result is dropped.
@@ -110,7 +147,7 @@ pub async fn enroll(server: &str, code: Secret, name: String, access: Access) ->
     }
 }
 
-/// Runs forever. `path` is where the configuration comes from.
+/// Runs until someone at the computer quits. `path` is where the configuration comes from.
 pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: Backend) -> Result<()> {
     let mut address = listener.local_addr()?;
     if address.ip().is_unspecified() {
@@ -129,10 +166,22 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         offers: Mutex::default(),
         active: Mutex::default(),
         files: files::Files::default(),
+        quitting: tokio::sync::Mutex::default(),
     });
+    let quit = Arc::new(Notify::new());
     let choose = async {
         while let Some(choice) = choices.recv().await {
-            agent.choose(choice);
+            if choice == Choice::Quit {
+                let (agent, quit) = (agent.clone(), quit.clone());
+                // Other choices still count while someone is asked.
+                tokio::spawn(async move {
+                    if agent.quit().await {
+                        quit.notify_one();
+                    }
+                });
+            } else {
+                agent.choose(choice);
+            }
         }
         // There is no icon.
         std::future::pending().await
@@ -146,6 +195,10 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         never = sessions => match never {},
         () = stay_connected(&agent, &address) => unreachable!("reconnects forever"),
         () = choose => unreachable!("never ends"),
+        () = quit.notified() => {
+            info!("someone here has quit CleanDesk");
+            Ok(())
+        }
     }
 }
 

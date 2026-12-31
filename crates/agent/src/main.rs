@@ -4,7 +4,7 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use anyhow::bail;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use cleandesk_agent::Config;
 use cleandesk_agent::desktop::{Answer, Backend, Caller};
@@ -59,6 +59,8 @@ enum Command {
     },
     /// Approve screen sharing in the desktop's own dialog now, so it does not appear later
     Authorize,
+    /// Start the agent again after someone has quit it, if this computer is set up to be controlled
+    Start,
     /// Run the agent
     Run {
         /// Address to accept sessions on [default: this computer's Tailscale address]
@@ -95,8 +97,18 @@ enum Command {
 
 fn main() -> Result<()> {
     cleandesk_agent::update::enable();
-    let cli = Cli::parse();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    if cfg!(target_os = "macos") && args.len() == 1 {
+        // Someone has opened the app, or typed `cleandesk`.
+        args.push("start".into());
+    }
+    let cli = Cli::parse_from(args);
     match &cli.command {
+        Command::Start => {
+            ensure!(cleandesk_service::start()?, "this computer is not set up to be controlled");
+            println!("The CleanDesk agent is running.");
+            return Ok(());
+        }
         #[cfg(windows)]
         Command::Install => {
             cleandesk_agent::service::install()?;
@@ -211,6 +223,7 @@ async fn run(cli: Cli) -> Result<()> {
             let listener = listen(bind, port).await;
             let backend = if test_pattern { test_backend() } else { Backend::Native };
             cleandesk_agent::run(config, path, listener, backend).await?;
+            leave().await?;
         }
         #[cfg(windows)]
         Command::Clipboard => cleandesk_agent::desktop::clipboard_helper::run().await?,
@@ -218,8 +231,23 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Files => cleandesk_agent::files::helper::run().await?,
         #[cfg(windows)]
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
+        Command::Start => unreachable!("handled in main"),
     }
     Ok(())
+}
+
+/// Ends the agent in a way that nobody starts it again right away.
+async fn leave() -> Result<std::convert::Infallible> {
+    #[cfg(windows)]
+    std::process::exit(cleandesk_agent::service::QUIT);
+    #[cfg(not(windows))]
+    {
+        if cleandesk_service::stop().context("could not stop the service, so the agent comes back")? {
+            // The end comes from there.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        std::process::exit(0);
+    }
 }
 
 async fn enroll(

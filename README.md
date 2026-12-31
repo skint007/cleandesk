@@ -68,8 +68,8 @@ If CleanDesk was installed by hand before, remove `~/.local/bin/cleandesk-*`,
 `~/.local/share/applications/dev.skint007.cleandesk*` first, because these come before the package. Then run
 `cleandesk-agent setup` without options. The computer keeps its place in the directory.
 
-On any other Linux computer to control, copy the program to `~/.local/bin` and the files in `packaging` to
-where their comments say. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,
+On any other Linux computer to control, copy the program and `packaging/cleandesk` to `~/.local/bin`, and the files
+in `packaging` to where their comments say. The `.desktop` files go to `~/.local/share/applications`. Then use the same command,
 or do it step by step:
 
     cleandesk-agent enroll --server SERVER --code CODE   # add --unattended to skip approval
@@ -88,7 +88,8 @@ On each Windows computer, as an administrator:
 
 This installs a service that runs as SYSTEM, which it needs to show the login screen. It accepts
 connections only from Tailscale addresses. Its key and logs are in `C:\ProgramData\CleanDesk`. If
-`cleandesk-viewer.exe` is in the same folder, it is installed too, and the icon's menu can open it.
+`cleandesk-viewer.exe` is in the same folder, it is installed too, and the icon's menu can open it. CleanDesk is then
+in the Start menu.
 
 On each Mac to control, from a copy of this repository and with Rust and the Xcode command line tools
 installed:
@@ -108,7 +109,21 @@ display. If the Mac is set to unlock with an Apple Watch, that can unlock it. Ru
 Mac, so the permissions carry over. Anyone who can read `~/Library/Application Support/cleandesk` could
 sign a program that inherits them.
 
-Then start `cleandesk-viewer` and enter the server and the access token, or an invite code and your name.
+Then start CleanDesk and enter the server and the access token, or an invite code and your name.
+
+## Start and quit
+
+Start CleanDesk from the application menu or the Start menu, or with the command `cleandesk`. That opens the viewer, or
+brings back its window if one is already open. For another window, use `cleandesk-viewer`, or "New window" in the menu of
+the icon on Linux. If the computer is set up to be controlled and its agent is not running, any of these also starts the
+agent. On a Mac, where there is only the agent, use `cleandesk` or open CleanDesk Agent in Applications.
+
+"Quit" in the menu of the tray icon closes the agent, so that nobody can connect to the computer. It asks first if someone
+is connected. The agent comes back at the next login, when the computer is restarted, or when someone starts CleanDesk.
+On Windows, this is for everyone who uses the computer, and it cannot be reached at the login screen either until then.
+
+On Windows, a terminal only knows the command `cleandesk` after signing in again. Everyone who is signed in at the computer
+may start the service, but only administrators may stop it.
 
 ## Updates
 
