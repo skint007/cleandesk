@@ -17,6 +17,10 @@ use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSSessionInfoEx,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
@@ -107,12 +111,32 @@ impl Locker for WindowsLocker {
     }
 }
 
-/// Whether a game has the screen for itself, which covers every window, also those in front.
+/// Whether something covers every window, also those in front: a game that has the screen for itself, or the picture that
+/// Windows shows while the screen is locked. That one is on the same desktop as the programs, until someone wants to sign
+/// in.
 pub(super) fn is_hidden() -> bool {
     let mut state = 0;
     // SAFETY: Windows writes one number there.
     let result = unsafe { SHQueryUserNotificationState(&mut state) };
-    result >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN
+    (result >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN) || !is_unlocked()
+}
+
+/// Whether Windows says that our session is not locked. If it does not say, that counts as locked.
+fn is_unlocked() -> bool {
+    let (mut info, mut size) = (null_mut(), 0);
+    // SAFETY: Windows returns this structure for this question, and it is there until we free it.
+    unsafe {
+        let session = WTS_CURRENT_SESSION;
+        if WTSQuerySessionInformationW(null_mut(), session, WTSSessionInfoEx, &mut info, &mut size) == 0 {
+            return false;
+        }
+        let answer = info.cast::<WTSINFOEXW>();
+        let is_unlocked = size as usize >= size_of::<WTSINFOEXW>()
+            && (*answer).Level == 1
+            && (*answer).Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_UNLOCK;
+        WTSFreeMemory(info.cast());
+        is_unlocked
+    }
 }
 
 thread_local! {
