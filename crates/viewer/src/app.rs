@@ -19,6 +19,7 @@ use eframe::egui::{
 };
 
 use crate::bar::{Action, Bar, Mode, Options, Status};
+use crate::chat_panel::ChatPanel;
 use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
 use crate::drawing::{Pen, Tool};
@@ -119,11 +120,13 @@ struct Remote {
     fps: Fps,
     /// What the computer was last told about sharing the clipboard.
     sharing: Option<bool>,
-    focused: bool,
+    /// Whether the user was doing something on this computer the last time, and not on the other one.
+    away: bool,
     wake: Wake,
     /// Once the user has asked for them. Stays when the panel is closed, so that transfers go on.
     files: Option<Files>,
     show_files: bool,
+    chat: ChatPanel,
 }
 
 /// What to say if the agent on this computer could not be started.
@@ -529,6 +532,9 @@ impl eframe::App for App {
         // Here, because it also has to happen while the window is hidden. News would pile up.
         self.receive();
         self.leave_ended(ctx);
+        if let Some(remote) = &mut self.remote {
+            remote.chat.announce(ctx, &remote.session);
+        }
         self.note_place(ctx);
         // Nothing is drawn while nobody can see the window. On Wayland, that is the only sign of it.
         // With the focus, it is just coming back.
@@ -561,8 +567,12 @@ impl eframe::App for App {
                 remote.refused = Some(Instant::now());
             }
             let controlling = phase == Phase::Active && remote.mode == Mode::Controlling;
+            // Then keys are for the chat, also while controlling. The clipboard stays shared meanwhile, because
+            // starting to share it again would replace what was copied on the other computer.
+            let typing = remote.chat.has_keyboard();
             // Dialog keys must keep working until there is something to see.
             self.grab.set(match phase {
+                Phase::Active if typing => Target::App,
                 Phase::Active if controlling => Target::Remote(remote.session.input().clone()),
                 Phase::Active => Target::Nowhere,
                 _ => Target::App,
@@ -570,7 +580,9 @@ impl eframe::App for App {
             if phase == Phase::Active {
                 remote.sync_clipboard(&ctx, &mut self.clipboard, controlling && options.share_clipboard);
             }
-            self.capture_shortcuts(controlling && options.send_shortcuts && !options.shortcuts_released);
+            self.capture_shortcuts(
+                controlling && !typing && options.send_shortcuts && !options.shortcuts_released,
+            );
             if let Some(settings) = &mut self.settings
                 && (settings.share_clipboard, settings.send_shortcuts, settings.pin_bar)
                     != (options.share_clipboard, options.send_shortcuts, options.pinned)
@@ -627,10 +639,11 @@ impl Remote {
             bar: Bar::new(),
             fps,
             sharing: None,
-            focused: false,
+            away: true,
             wake,
             files: None,
             show_files: false,
+            chat: ChatPanel::default(),
         }
     }
 
@@ -655,6 +668,7 @@ impl Remote {
             let panel = egui::Panel::right("files").default_size(360.0).min_size(300.0);
             self.show_files = !panel.show(ui, |ui| files_panel::show(ui, files, frame)).inner;
         }
+        self.chat.show(ui, &self.session, &self.name);
         let mut place = Rect::NOTHING;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
             place = ui.max_rect();
@@ -700,6 +714,7 @@ impl Remote {
                         }
                         self.explain_mode(ui, rect, &free);
                     }
+                    self.chat.paint_preview(ui, area, &self.name);
                 }
                 _ => {
                     ui.centered_and_justified(|ui| {
@@ -733,6 +748,8 @@ impl Remote {
             screens: &screens,
             show_files: self.show_files,
             copying: self.files.as_ref().and_then(Files::copying),
+            show_chat: self.chat.is_open(),
+            unread: self.chat.unread(&self.session),
         };
         match self.bar.show(ctx, place, &status, options, &mut self.pen) {
             None => {}
@@ -744,6 +761,11 @@ impl Remote {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
             Some(Action::ToggleFiles) => self.toggle_files(),
+            Some(Action::ToggleChat) => {
+                self.chat.toggle();
+                // Both would leave too little of the picture. Transfers go on.
+                self.show_files = false;
+            }
             Some(Action::SetMode(mode)) => {
                 if self.mode == Mode::Pointing {
                     self.pen.put_away(&mut |mark| self.session.mark(mark));
@@ -762,6 +784,7 @@ impl Remote {
 
     fn toggle_files(&mut self) {
         self.show_files = !self.show_files;
+        self.chat.close();
         if self.files.is_none() {
             let downloads = downloads(dirs::download_dir(), dirs::home_dir());
             self.files = self.session.files(self.wake.clone(), downloads);
@@ -772,7 +795,8 @@ impl Remote {
     }
 
     fn sync_clipboard(&mut self, ctx: &egui::Context, local: &mut LocalClipboard, share: bool) {
-        let focused = ctx.input(|i| i.focused);
+        // Text from the chat can be copied here too.
+        let away = !ctx.input(|i| i.focused) || self.chat.has_keyboard();
         let started = self.sharing.replace(share) != Some(share);
         if started {
             self.session.share_clipboard(share);
@@ -780,10 +804,10 @@ impl Remote {
         }
         // Looking only when the user comes back is enough. Nobody can copy something here while they
         // work on the other computer.
-        if share && (started || (focused && !self.focused)) {
+        if share && (started || (!away && self.away)) {
             local.check();
         }
-        self.focused = focused;
+        self.away = away;
         if share && let Some(text) = self.session.take_copied() {
             local.write(text);
         }
