@@ -1,10 +1,13 @@
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
+use cleandesk_audio::{PACKET, RATE};
 use cleandesk_proto::{Cursor, InputEvent, Screen};
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc;
 
 use super::marks::{Marks, Scene};
+use super::sound::Samples;
 use super::{Caller, Clipboard, Desktop, Frame, Screens};
 use crate::video::frame_channel;
 
@@ -69,6 +72,24 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, caller: &Caller) -> Des
         }
     });
     Desktop { frames, input, clipboard, screens: screens_side, marks }
+}
+
+/// A tone of 440 Hz.
+pub fn sing(samples: &Samples) -> Result<()> {
+    let started = Instant::now();
+    for number in 0.. {
+        let first = number * PACKET;
+        let tone = (first..first + PACKET).map(|index| {
+            let time = index as f64 / f64::from(RATE);
+            [(time * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.5; 2]
+        });
+        if !samples.send(tone.collect()) {
+            break;
+        }
+        let next = Duration::from_millis(20) * number as u32;
+        std::thread::sleep(next.saturating_sub(started.elapsed()));
+    }
+    Ok(())
 }
 
 fn blend(frame: &mut Frame, canvas: &Pixmap) {

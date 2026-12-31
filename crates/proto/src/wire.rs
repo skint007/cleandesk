@@ -6,6 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const CONTROL_LIMIT: usize = 64 * 1024;
 /// Largest message accepted from a viewer in a session. Its largest is copied text.
 pub const SESSION_LIMIT: usize = crate::CLIPBOARD_LIMIT + 1024;
+/// Largest message accepted on a connection for sound. Its largest is a reason why there is none.
+pub const SOUND_LIMIT: usize = 4 * 1024;
 /// Largest message accepted where the peer sends video or a whole directory.
 pub const VIDEO_LIMIT: usize = 16 * 1024 * 1024;
 

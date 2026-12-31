@@ -334,6 +334,13 @@ pub enum ViewerToAgent {
         key: Secret,
         request: FileRequest,
     },
+    /// Instead of [`Self::Open`]: use this connection for what the computer plays. From then on both sides send only
+    /// [`SoundMsg`]. The agent captures sound only while there is such a connection, and there is one at a time: a
+    /// new one takes the place of the one before.
+    Sound {
+        /// The same as for [`Self::Files`].
+        key: Secret,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -341,7 +348,7 @@ pub enum AgentToViewer {
     Ping,
     /// Someone at the computer is being asked to approve.
     AwaitingApproval,
-    /// `files` is the key for [`ViewerToAgent::Files`], valid until the session ends.
+    /// `files` is the key for [`ViewerToAgent::Files`] and [`ViewerToAgent::Sound`], valid until the session ends.
     Started {
         files: Secret,
     },
@@ -459,6 +466,20 @@ impl MarkColor {
             Self::Blue => [77, 163, 255],
         }
     }
+}
+
+/// Has a connection of its own, so that large pictures do not hold it up.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum SoundMsg {
+    Ping,
+    /// 20 milliseconds in stereo, compressed with Opus.
+    Packet(Vec<u8>),
+    /// A packet has arrived. The sender leaves out sound while these take too long, which limits the delay.
+    Ack,
+    /// Nothing is playing until the next packet.
+    Quiet,
+    /// Why there is no sound. The connection closes after this.
+    Failed(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

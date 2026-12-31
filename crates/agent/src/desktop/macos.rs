@@ -500,7 +500,7 @@ fn find(
     }
 }
 
-fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
+pub(super) fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
     /// ScreenCaptureKit hands this over on another thread and does not touch it again.
     struct Handover(Retained<SCShareableContent>);
     unsafe impl Send for Handover {}
