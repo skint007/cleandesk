@@ -2,25 +2,29 @@
 //! out how it arrives, and [`Player`] plays it. The delay stays limited on both sides. What a slow connection
 //! cannot carry is left out.
 //!
+//! [`Voice`] is one side of a call. It puts these together with a microphone, and takes out what the microphone hears
+//! from the speakers.
+//!
 //! Everything here is stereo with [`RATE`] samples per second.
 
+mod device;
+mod echo;
 mod incoming;
 mod outgoing;
-#[cfg(feature = "playback")]
-mod output;
 mod patience;
-#[cfg(feature = "playback")]
 mod playback;
+mod recording;
 mod resampler;
+mod voice;
 
+pub use device::Output;
 pub use incoming::Incoming;
-pub use outgoing::{MAX_IN_FLIGHT, Outgoing, Send};
-#[cfg(feature = "playback")]
-pub use output::Output;
+pub use outgoing::{Kind, MAX_IN_FLIGHT, Outgoing, Send};
 pub use patience::Patience;
-#[cfg(feature = "playback")]
 pub use playback::{Player, Volume};
+pub use recording::Switch;
 pub use resampler::Resampler;
+pub use voice::{News, Voice};
 
 /// Left and right, from -1 to 1.
 pub type Sample = [f32; 2];

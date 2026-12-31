@@ -17,10 +17,11 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::Answer;
 use super::native::{check, wide};
+use super::{Answer, Question};
 use crate::service::UserToken;
 
 const ASK_TIME: Duration = Duration::from_secs(30);
@@ -31,22 +32,32 @@ const IDALWAYS: i32 = 100;
 /// The part of a question that is always the same.
 pub(super) struct Form {
     /// From right to left, with their widths. The keyboard goes through them in the same order.
-    buttons: &'static [(i32, &'static str, i32)],
+    buttons: Vec<(i32, &'static str, i32)>,
     silence: &'static str,
+    /// See [`Question::only_here`].
+    only_here: bool,
 }
 
-/// Whether to let someone in.
-pub(super) const ACCESS: Form = Form {
-    buttons: &[(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)],
-    silence: "Without an answer, nobody is let in.",
-};
-/// Whether to quit although someone is connected.
-pub(super) const QUIT: Form = Form {
-    buttons: &[(IDNO, "Cancel", 104), (IDYES, "Quit", 104)],
-    silence: "Without an answer, CleanDesk keeps running.",
-};
-/// Not a question.
-const NOTE: Form = Form { buttons: &[], silence: "" };
+impl Form {
+    /// Whether to let someone in.
+    pub fn access() -> Self {
+        let buttons = vec![(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)];
+        Self { buttons, silence: "Without an answer, nobody is let in.", only_here: false }
+    }
+
+    pub fn new(question: &Question) -> Self {
+        Self {
+            buttons: vec![(IDNO, question.no, 104), (IDYES, question.yes, 104)],
+            silence: question.silence,
+            only_here: question.only_here,
+        }
+    }
+
+    /// Not a question.
+    fn note() -> Self {
+        Self { buttons: Vec::new(), silence: "", only_here: false }
+    }
+}
 
 /// Takes a window away when dropped.
 pub(super) struct Shown {
@@ -80,7 +91,7 @@ impl Drop for Shown {
 pub(super) fn ask(
     question: &str,
     origin: Option<&str>,
-    form: &'static Form,
+    form: Form,
     ready: oneshot::Sender<u32>,
 ) -> io::Result<Answer> {
     let deadline = Some(Instant::now() + ASK_TIME);
@@ -99,7 +110,7 @@ pub(super) fn ask(
             })?;
         let top = height - padding - button_height;
         let mut right = width - padding;
-        for &(id, label, button_width) in form.buttons {
+        for (id, label, button_width) in notice.form.buttons.clone() {
             let button_width = notice.scale(button_width);
             let left = right - button_width;
             right = left - gap;
@@ -125,14 +136,14 @@ pub(super) fn ask(
         // Does not take the keyboard away. Someone who is typing would answer without having seen it.
         ShowWindow(window.0, SW_SHOWNOACTIVATE);
         MessageBeep(MB_ICONQUESTION);
-        run(&window, ready);
+        run(&window, ready, notice.form.only_here);
     }
     Ok(notice.answer.unwrap_or(Answer::No))
 }
 
 /// Shows a line above the taskbar until it is taken away.
 pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()> {
-    let mut notice = Notice::new(text, "", &NOTE, None);
+    let mut notice = Notice::new(text, "", Form::note(), None);
     let (size, margin) = ((notice.scale(340), notice.scale(34)), notice.scale(12));
     unsafe {
         let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -140,13 +151,13 @@ pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()
             (area.right - frame.0 - margin, area.bottom - frame.1 - margin)
         })?;
         ShowWindow(window.0, SW_SHOWNOACTIVATE);
-        run(&window, ready);
+        run(&window, ready, false);
     }
     Ok(())
 }
 
-/// Handles messages until something is answered or the window is taken away.
-unsafe fn run(window: &Window, ready: oneshot::Sender<u32>) {
+/// Handles messages until something is answered or the window is taken away. `only_here` is that of the form.
+unsafe fn run(window: &Window, ready: oneshot::Sender<u32>, only_here: bool) {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         // Creates the message queue, so that a quit message cannot arrive too early.
@@ -155,6 +166,11 @@ unsafe fn run(window: &Window, ready: oneshot::Sender<u32>) {
             return;
         }
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Here, because Windows no longer knows it by the time that a button tells us.
+            let is_input = matches!(msg.message, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST);
+            if only_here && is_input && is_injected() {
+                continue;
+            }
             if IsDialogMessageW(window.0, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -207,7 +223,7 @@ struct Notice {
     dpi: i32,
     text: Vec<u16>,
     origin: String,
-    form: &'static Form,
+    form: Form,
     /// `None` if this is not a question.
     deadline: Option<Instant>,
     answer: Option<Answer>,
@@ -216,7 +232,7 @@ struct Notice {
 }
 
 impl Notice {
-    fn new(text: &str, origin: &str, form: &'static Form, deadline: Option<Instant>) -> Self {
+    fn new(text: &str, origin: &str, form: Form, deadline: Option<Instant>) -> Self {
         dpi_aware();
         let dpi = main_screen_dpi();
         let font = |percent: i32, weight: i32| unsafe {
@@ -418,6 +434,14 @@ impl Drop for Notice {
             DeleteObject(self.small_font);
         }
     }
+}
+
+/// Whether the click or key that we have just got from Windows comes from a program, as everything that the viewer does.
+/// Those that help people, such as the keyboard on the screen, count as real ones for Windows.
+fn is_injected() -> bool {
+    let mut source = INPUT_MESSAGE_SOURCE { deviceType: IMDT_UNAVAILABLE, originId: IMO_UNAVAILABLE };
+    // SAFETY: Windows fills it in.
+    unsafe { GetCurrentInputMessageSource(&mut source) != 0 && source.originId == IMO_INJECTED }
 }
 
 unsafe fn fill(dc: HDC, area: &RECT, color: COLORREF) {

@@ -566,6 +566,15 @@ mod macos {
         let program = new.join("Contents/MacOS").join(NAME);
         source.download(file, &program).await?;
         let plist = new.join("Contents/Info.plist");
+        // What the new version has to tell macOS can be more, such as what it needs a permission for. If it does not say
+        // it, everything stays as it is.
+        let said = Command::new(&program).arg("info-plist").kill_on_drop(true).output();
+        if let Ok(Ok(said)) = tokio::time::timeout(Duration::from_secs(30), said).await
+            && said.status.success()
+            && said.stdout.starts_with(b"<?xml")
+        {
+            std::fs::write(&plist, said.stdout)?;
+        }
         for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
             let set = format!("Set :{key} {version}");
             // Not everything has to be in there.

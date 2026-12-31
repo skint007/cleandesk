@@ -37,6 +37,11 @@ pub(crate) trait Locker: Send + Sync + 'static {
     ///
     /// They may only be locked while the screen there says who did it and how to unlock them.
     fn hold(&self, report: &Report, over: &Over) -> Result<()>;
+
+    /// When someone at this computer last unlocked them.
+    fn unlocked(&self) -> &Mutex<Option<Instant>> {
+        &UNLOCKED
+    }
 }
 
 /// Says when the viewer no longer wants the lock, or is gone.
@@ -49,14 +54,15 @@ impl Over {
 }
 
 /// Tells the viewer how things are.
-pub(crate) struct Report {
+pub(crate) struct Report<'a> {
+    unlocked: &'a Mutex<Option<Instant>>,
     state: watch::Sender<Option<State>>,
     can: Lockable,
     /// Whether it worked at all.
     was_locked: AtomicBool,
 }
 
-impl Report {
+impl Report<'_> {
     fn say(&self, locked: bool, reason: Option<String>) {
         self.state.send_replace(Some(State { can: self.can.clone(), locked, reason }));
     }
@@ -70,12 +76,12 @@ impl Report {
     /// Someone at the computer did it.
     pub fn unlocked_here(&self) {
         info!("someone at the computer has unlocked the keyboard and mouse");
-        *lock(&UNLOCKED) = Some(Instant::now());
+        *lock(self.unlocked) = Some(Instant::now());
         self.say(false, Some("someone at the computer has unlocked its keyboard and mouse".into()));
     }
 }
 
-impl Drop for Report {
+impl Drop for Report<'_> {
     /// Also if the thread has panicked.
     fn drop(&mut self) {
         if self.state.borrow().as_ref().is_some_and(|state| state.locked) {
@@ -145,15 +151,37 @@ impl InputLock {
         }
     }
 
-    /// Unlocks and waits until that is done.
-    pub async fn end(&mut self) {
-        self.wanted = None;
-        if let Some(thread) = self.thread.take() {
-            let done = tokio::task::spawn_blocking(move || thread.join());
-            if tokio::time::timeout(UNLOCK_TIME, done).await.is_err() {
-                warn!("unlocking the keyboard and mouse takes long");
+    /// Whether they are locked, or about to be.
+    pub fn is_wanted(&self) -> bool {
+        self.wanted.is_some() && self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// The same as [`Self::end`], and tells the viewer why they cannot be locked now.
+    pub async fn refuse(&mut self, reason: &str) -> bool {
+        let is_free = self.end().await;
+        self.state.send_modify(|state| {
+            if let Some(state) = state {
+                (state.locked, state.reason) = (state.locked && !is_free, Some(reason.to_owned()));
             }
+        });
+        is_free
+    }
+
+    /// Unlocks, also if that has begun already, and waits until it is done. Returns `false` if it takes too long. Then
+    /// they can still be locked.
+    pub async fn end(&mut self) -> bool {
+        self.wanted = None;
+        let released = async {
+            // Each one waits for the one before.
+            while self.thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let is_free = tokio::time::timeout(UNLOCK_TIME, released).await.is_ok();
+        if !is_free {
+            warn!("unlocking the keyboard and mouse takes long");
         }
+        is_free
     }
 }
 
@@ -162,11 +190,11 @@ fn run(locker: &dyn Locker, state: watch::Sender<Option<State>>, over: &Over) {
         return;
     }
     let was_locked = AtomicBool::new(false);
-    let report = Report { state, can: locker.can(), was_locked };
+    let report = Report { unlocked: locker.unlocked(), state, can: locker.can(), was_locked };
     if let Lockable::Nothing(reason) = &report.can {
         return report.say(false, Some(format!("the keyboard and mouse there cannot be locked: {reason}")));
     }
-    if lock(&UNLOCKED).is_some_and(|at| at.elapsed() < REST) {
+    if lock(report.unlocked).is_some_and(|at| at.elapsed() < REST) {
         let reason = "someone at the computer has just unlocked its keyboard and mouse. Wait a moment before you lock \
                       them again";
         return report.say(false, Some(reason.into()));

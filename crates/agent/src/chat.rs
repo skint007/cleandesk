@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use tracing::warn;
 
 use crate::desktop::Backend;
+use crate::window::Missing;
 use window::{FromWindow, Start, ToWindow, Window};
 
 /// How long the window can take to show a message. The first one has to wait for the program to start.
@@ -45,6 +46,7 @@ impl Chat {
             waiting: Vec::new(),
             deadline: Instant::now(),
             window: None,
+            worked: false,
             restarted: false,
             pace: Pace::receiving(),
             news: news_tx,
@@ -85,6 +87,8 @@ struct Room {
     /// When the window has to have shown the next one.
     deadline: Instant,
     window: Option<Window>,
+    /// Whether the window ever got as far as [`FromWindow::Ready`].
+    worked: bool,
     /// Whether the window was started again since it last showed something.
     restarted: bool,
     /// The window belongs to the user, so it can be another program that pretends to be ours.
@@ -158,9 +162,7 @@ impl Room {
     async fn hear(&mut self, said: FromWindow) -> Result<(), Over> {
         match said {
             FromWindow::Ready => {
-                if let Some(window) = &mut self.window {
-                    window.worked = true;
-                }
+                self.worked = true;
                 Ok(())
             }
             FromWindow::Shown(id) => {
@@ -180,7 +182,8 @@ impl Room {
                 self.tell(AgentToViewer::Chat(text)).await
             }
             FromWindow::Failed(reason) => {
-                warn!("the chat window did not open: {}", cleandesk_proto::shortened(reason));
+                // It can come from another program too. Quoted, it cannot look like more than one entry.
+                warn!("the chat window did not open: {:?}", cleandesk_proto::shortened(reason));
                 self.give_up(ChatProblem::NoWindow).await
             }
         }
@@ -188,7 +191,8 @@ impl Room {
 
     /// The window has ended, most likely because someone has closed it.
     async fn replace(&mut self) -> Result<(), Over> {
-        let worked = self.window.take().is_some_and(|window| window.worked);
+        self.window = None;
+        let worked = std::mem::take(&mut self.worked);
         if self.waiting.is_empty() {
             return Ok(());
         }
@@ -208,10 +212,11 @@ impl Room {
                 if front {
                     window.allow_front();
                 }
-                self.window = Some(window);
+                (self.window, self.worked) = (Some(window), false);
                 Ok(())
             }
-            Err(problem) => self.give_up(problem).await,
+            Err(Missing::NobodySignedIn) => self.give_up(ChatProblem::NobodySignedIn).await,
+            Err(Missing::Failed) => self.give_up(ChatProblem::NoWindow).await,
         }
     }
 

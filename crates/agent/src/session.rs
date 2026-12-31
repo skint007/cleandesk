@@ -6,11 +6,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, InputEvent, MouseButton, SESSION_LIMIT, ViewerToAgent, keys, write_msg,
+    AgentToViewer, CallState, InputEvent, Mark, MarkColor, MouseButton, SESSION_LIMIT, ViewerToAgent, keys,
+    write_msg,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
+use crate::call::{self, Call};
 use crate::chat::Chat;
 use crate::desktop::{Answer, Caller};
 use crate::flow::Flow;
@@ -19,6 +21,8 @@ use crate::{Agent, Offer, lock, sound, video};
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
+/// Why the viewer cannot lock the keyboard and mouse there.
+const CALL: &str = "whoever is there needs their keyboard and mouse to answer a call, or to end it";
 const CLOSED: &str = "someone at the computer has quit CleanDesk";
 
 /// Handles a connection from a viewer, up to its end.
@@ -36,6 +40,7 @@ pub(crate) async fn serve(
             return Ok(());
         }
         ViewerToAgent::Sound { key } => return sound::serve(agent, &key, (reader, writer), place).await,
+        ViewerToAgent::Voice { key } => return call::serve(agent, &key, (reader, writer), place).await,
         _ => bail!("expected a ticket"),
     };
     let Some(offer) = agent.redeem(&ticket) else {
@@ -107,7 +112,7 @@ async fn session(
         () = agent.door.closed() => return Ok(CLOSED),
     };
     let mut ended = agent.ended.subscribe();
-    let mut open_chat = agent.chat.subscribe();
+    let (mut open_chat, mut open_call) = (agent.chat.subscribe(), agent.call.subscribe());
     let (number, _connected) = agent.show_connected(caller.who());
     let _notice = agent.backend.announce(caller).await;
     // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
@@ -116,6 +121,10 @@ async fn session(
     }
     let (files, allowed) = agent.files.allow();
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
+    let mut call = Call::new(agent.lines.clone(), agent.backend.clone(), caller.clone());
+    // Whoever is there is asked something that the viewer must not answer, and whether there is a call or one is about
+    // to be.
+    let (mut is_asking, mut is_calling) = (false, false);
     tx.send(AgentToViewer::Started { files }).await?;
 
     let mut pointer = desktop.screens.pointer.clone();
@@ -130,6 +139,8 @@ async fn session(
         loop {
             tokio::select! {
                 msg = incoming.recv() => match msg {
+                    // Neither can it cover the question.
+                    Some(ViewerToAgent::Input(_) | ViewerToAgent::Mark(_)) if is_asking => {}
                     Some(ViewerToAgent::Input(event)) => {
                         for event in held.track(event) {
                             if desktop.input.send(event).await.is_err() {
@@ -155,12 +166,17 @@ async fn session(
                             let _ = tx.send(answer).await;
                         }
                     }
+                    Some(ViewerToAgent::LockInput(true)) if is_asking || is_calling => {
+                        desktop.lock.refuse(CALL).await;
+                    }
                     Some(ViewerToAgent::LockInput(lock)) => desktop.lock.set(lock),
+                    Some(ViewerToAgent::Call(request)) => call.request(request),
                     Some(
                         ViewerToAgent::Ping
                         | ViewerToAgent::Open { .. }
                         | ViewerToAgent::Files { .. }
-                        | ViewerToAgent::Sound { .. },
+                        | ViewerToAgent::Sound { .. }
+                        | ViewerToAgent::Voice { .. },
                     ) => {}
                     None => break Ok("the viewer left"),
                 },
@@ -173,6 +189,34 @@ async fn session(
                 Ok(()) = open_chat.changed() => {
                     if *open_chat.borrow_and_update() == number {
                         chat.open();
+                    }
+                }
+                news = call.news() => match news {
+                    call::News::Tell(state) => {
+                        is_calling = !matches!(state, CallState::Off | CallState::Over(_));
+                        let _ = tx.send(AgentToViewer::Call(state)).await;
+                    }
+                    call::News::Ask(question) => {
+                        is_asking = true;
+                        let_go(&mut held, &desktop.input).await;
+                        desktop.marks.send(Mark::Pointer { at: None, color: MarkColor::default() });
+                        desktop.marks.send(Mark::Clear);
+                        let is_free = if desktop.lock.is_wanted() {
+                            desktop.lock.refuse(CALL).await
+                        } else {
+                            desktop.lock.end().await
+                        };
+                        if is_free {
+                            call.ask(question).await;
+                        } else {
+                            call.cannot_ask(question, "its keyboard and mouse stay locked").await;
+                        }
+                    }
+                    call::News::Answered => is_asking = false,
+                },
+                Ok(()) = open_call.changed() => {
+                    if *open_call.borrow_and_update() == number {
+                        call.open();
                     }
                 }
                 (all, shown) = desktop.screens.changed() => {
@@ -217,20 +261,26 @@ async fn session(
         reason = work => reason,
     };
     // Nobody hears or copies anything from here on, also if the rest takes a moment.
+    drop(call);
     drop(allowed);
     // Before the rest, because whoever sits there needs their keyboard and mouse back. Nobody else can connect before
     // that either.
     desktop.lock.end().await;
     flow.close();
-    for event in held.track(InputEvent::ReleaseAll) {
-        let _ = desktop.input.send(event).await;
-    }
-    // Until everything has happened that the viewer did. A click that is still waiting could answer the question
-    // about the next one, who can be the same. Does nothing itself, but once it was taken, the one before is done.
-    // This ends, because a desktop that does not respond to input ends too.
-    let _ = desktop.input.send(InputEvent::ReleaseAll).await;
-    let _ = desktop.input.reserve_many(desktop.input.max_capacity()).await;
+    // A click that is still waiting could answer the question about the next one, who can be the same.
+    let_go(&mut held, &desktop.input).await;
     reason
+}
+
+/// Lets go of what the viewer holds, and waits until everything has happened that it did.
+async fn let_go(held: &mut Held, input: &mpsc::Sender<InputEvent>) {
+    for event in held.track(InputEvent::ReleaseAll) {
+        let _ = input.send(event).await;
+    }
+    // Does nothing itself, but once it was taken, the one before is done. This ends, because a desktop that does not
+    // respond to input ends too.
+    let _ = input.send(InputEvent::ReleaseAll).await;
+    let _ = input.reserve_many(input.max_capacity()).await;
 }
 
 /// Waits for a change, but not less than until `earliest`. Never returns `None` in practice: that

@@ -13,13 +13,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleandesk_audio::Volume;
 use cleandesk_proto::{
-    Access, Device, DeviceId, Person, PersonId, ServerInfo, ServerToViewer, ViewerToServer, You, net,
+    Access, CallState, Device, DeviceId, NO_SOUND_IN_CALL, Person, PersonId, ServerInfo, ServerToViewer,
+    ViewerToServer, You, net,
 };
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
 use crate::bar::{Action, Bar, Mode, Options, Status};
+use crate::call_panel::{Answer, CallPanel};
 use crate::chat_panel::ChatPanel;
 use crate::clipboard::LocalClipboard;
 use crate::directory::{Directory, Event};
@@ -32,6 +34,7 @@ use crate::session::{Phase, Session};
 use crate::shortcuts::Shortcuts;
 use crate::sound::Sound;
 use crate::updates::{self, News, Updates};
+use crate::voice::Call;
 use crate::widgets::{note, primary};
 use crate::{Settings, Wake, theme, window};
 use settings_page::{Code, Form, Joining, Page, State};
@@ -42,6 +45,8 @@ const HINT_TIME: Duration = Duration::from_secs(3);
 const PROBLEM_TIME: Duration = Duration::from_secs(8);
 /// The same for the lock, which can end while the user looks somewhere else.
 const LOCK_HINT_TIME: Duration = Duration::from_secs(8);
+/// How long the other side has to say itself that a call is over.
+const HANG_UP_TIME: Duration = Duration::from_secs(1);
 /// How long a request to the server can take until it is on its way.
 const SEND_TIME: Duration = Duration::from_secs(2);
 /// How long the bar is there at first.
@@ -135,11 +140,18 @@ struct Remote {
     files: Option<Files>,
     show_files: bool,
     chat: ChatPanel,
-    /// Only while the user wants to hear something. Every session starts without.
+    /// Whether the user wants to hear what the computer plays. Every session starts without.
+    wants_sound: bool,
+    /// Only while they do and there is no call.
     sound: Option<Sound>,
     volume: Volume,
     /// Why there is no sound any more, and since when.
     sound_problem: Option<(String, Instant)>,
+    /// While both sides want to talk.
+    call: Option<Call>,
+    /// Since when it cannot go on.
+    call_failed: Option<Instant>,
+    call_panel: CallPanel,
 }
 
 /// What to say if the agent on this computer could not be started.
@@ -547,6 +559,7 @@ impl eframe::App for App {
         self.leave_ended(ctx);
         if let Some(remote) = &mut self.remote {
             remote.chat.announce(ctx, &remote.session);
+            remote.follow_call(ctx);
         }
         self.note_place(ctx);
         // Nothing is drawn while nobody can see the window. On Wayland, that is the only sign of it.
@@ -658,9 +671,56 @@ impl Remote {
             files: None,
             show_files: false,
             chat: ChatPanel::default(),
+            wants_sound: false,
             sound: None,
             volume: Volume::new(1.0),
             sound_problem: None,
+            call: None,
+            call_failed: None,
+            call_panel: CallPanel::new(),
+        }
+    }
+
+    /// Starts and ends what a call needs. To be called also while the window is hidden.
+    fn follow_call(&mut self, ctx: &egui::Context) {
+        let state = self.session.call();
+        if self.call_panel.update(&state) && ctx.input(|input| input.viewport().focused) != Some(true) {
+            let attention = egui::UserAttentionType::Informational;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
+        }
+        if let CallState::On { .. } = state {
+            if self.call.is_none() {
+                self.call = self.session.talk(self.volume.clone(), self.wake.clone());
+            }
+            if let Some(problem) = self.call.as_ref().and_then(Call::problem) {
+                // Usually the other side has ended it, and is about to say so on the other connection.
+                let since = *self.call_failed.get_or_insert_with(Instant::now);
+                match HANG_UP_TIME.checked_sub(since.elapsed()) {
+                    Some(left) => ctx.request_repaint_after(left),
+                    None => self.session.fail_call(problem),
+                }
+            }
+        } else {
+            (self.call, self.call_failed) = (None, None);
+        }
+        self.follow_sound();
+    }
+
+    /// Starts and ends the computer's own sound. What it plays includes the user's own voice during a call, so there is
+    /// none from the first ring until the other computer has confirmed the end.
+    fn follow_sound(&mut self) {
+        if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
+            (self.sound, self.wants_sound) = (None, false);
+            self.sound_problem = Some((problem, Instant::now()));
+        }
+        if self.has_call() || self.session.is_hanging_up() {
+            if self.sound.take().is_some() {
+                self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
+            }
+        } else if self.wants_sound && self.sound.is_none() {
+            self.sound_problem = None;
+            let start = |source| Sound::start(source, self.volume.clone(), self.wake.clone());
+            self.sound = self.session.sound().map(start);
         }
     }
 
@@ -678,10 +738,6 @@ impl Remote {
         }
         self.pointer.follow_screens(&self.session.screens());
         self.fps.update(self.session.frames());
-        if let Some(problem) = self.sound.as_ref().and_then(Sound::problem) {
-            self.sound = None;
-            self.sound_problem = Some((problem, Instant::now()));
-        }
 
         if self.show_files
             && let Some(files) = &self.files
@@ -751,7 +807,24 @@ impl Remote {
                 }
             }
         });
+        if *phase == Phase::Active {
+            match self.call_panel.show(&ctx, place, &self.name, self.call.as_ref()) {
+                Some(Answer::Accept) => self.session.accept_call(),
+                Some(Answer::End) => self.session.end_call(),
+                Some(Answer::Mute(on)) => {
+                    if let Some(call) = &self.call {
+                        call.mute(on);
+                    }
+                }
+                None => {}
+            }
+        }
         self.show_bar(&ctx, place, phase, options)
+    }
+
+    /// Whether there is a call, or about to be one.
+    fn has_call(&self) -> bool {
+        !matches!(self.session.call(), CallState::Off | CallState::Over(_))
     }
 
     /// Returns whether the user wants to disconnect.
@@ -773,7 +846,8 @@ impl Remote {
             copying: self.files.as_ref().and_then(Files::copying),
             show_chat: self.chat.is_open(),
             unread: self.chat.unread(&self.session),
-            sound: self.sound.is_some(),
+            sound: self.wants_sound,
+            call: self.has_call(),
             volume: self.volume.get(),
             lock: self.session.lock(),
         };
@@ -793,15 +867,12 @@ impl Remote {
                 self.show_files = false;
             }
             Some(Action::ToggleSound) => {
-                self.sound_problem = None;
-                self.sound = match self.sound {
-                    Some(_) => None,
-                    None => {
-                        let start = |source| Sound::start(source, self.volume.clone(), self.wake.clone());
-                        self.session.sound().map(start)
-                    }
-                };
+                self.wants_sound = !self.wants_sound;
+                (self.sound, self.sound_problem) = (None, None);
+                self.follow_sound();
             }
+            Some(Action::ToggleCall) if self.has_call() => self.session.end_call(),
+            Some(Action::ToggleCall) => self.session.start_call(),
             Some(Action::SetVolume(volume)) => self.volume.set(volume),
             Some(Action::SetMode(mode)) => {
                 if self.mode == Mode::Pointing {
@@ -994,7 +1065,7 @@ fn paint_pointer(ui: &Ui, rect: Rect, (x, y): (u16, u16)) {
 }
 
 /// Reasons start with a small letter, because they usually come after something else.
-fn sentence(reason: &str) -> String {
+pub(crate) fn sentence(reason: &str) -> String {
     let mut chars = reason.chars();
     chars.next().map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), chars.as_str()))
 }

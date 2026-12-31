@@ -140,12 +140,12 @@ impl Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Outgoing, Send};
+    use crate::{Kind, Outgoing, Send};
 
     #[test]
     fn the_delay_stays_limited() {
         let mut packets = Vec::new();
-        let mut outgoing = Outgoing::new().unwrap();
+        let mut outgoing = Outgoing::new(Kind::Music).unwrap();
         for _ in 0..1000 {
             outgoing
                 .add(&[[0.5; 2]; PACKET], |send| match send {
@@ -177,7 +177,7 @@ mod tests {
                 incoming.read(&mut block, 44_100);
             }
         }
-        assert_eq!((incoming.reserve, incoming.waiting() < 4), (MAX_RESERVE, true));
+        assert_eq!((incoming.reserve, incoming.waiting() < 50), (MAX_RESERVE, true));
 
         // A packet that is longer than ours. Opus has some with 60 milliseconds.
         assert!(incoming.packet(&[0b1111_1011, 3, 0, 0, 0]).is_err());

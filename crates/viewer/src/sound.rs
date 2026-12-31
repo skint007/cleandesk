@@ -12,15 +12,15 @@ use tokio::task::AbortHandle;
 
 use crate::Wake;
 
-/// Where the sound of a session comes from.
+/// Where the sound of a session comes from, and the voice in a call.
 #[derive(Clone)]
 pub struct Source {
-    address: String,
-    key: Secret,
+    pub(crate) address: String,
+    pub(crate) key: Secret,
 }
 
 impl Source {
-    /// `key` is from [`cleandesk_proto::AgentToViewer::Started`].
+    /// `key` is from [`cleandesk_proto::AgentToViewer::Started`], or from [`cleandesk_proto::CallState::On`] for a voice.
     pub fn new(address: String, key: Secret) -> Self {
         Self { address, key }
     }

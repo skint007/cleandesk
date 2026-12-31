@@ -7,15 +7,15 @@ use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, StreamConfig};
 
-use crate::{Incoming, Output, Patience, RATE};
+use crate::{Incoming, Output, Patience, RATE, Sample};
 
 /// On a Mac, cpal changes the format of the device for all programs to the one that we ask for, and does not change it
 /// back. It leaves out the kind of number for this one, which no device has, and the system converts it. The rate is
 /// up to us, see [`open`].
 #[cfg(target_os = "macos")]
-type Value = f64;
+pub(crate) type Value = f64;
 #[cfg(not(target_os = "macos"))]
-type Value = f32;
+pub(crate) type Value = f32;
 
 const RETRY: Duration = Duration::from_millis(500);
 
@@ -37,6 +37,9 @@ impl Volume {
     }
 }
 
+/// Gets everything that is played, also silence, and how many samples per second that is.
+pub(crate) type Listener = Arc<dyn Fn(&[Sample], u32) + Send + Sync>;
+
 /// Plays sound until dropped, on what the system uses for that, also if this changes.
 pub struct Player(Sender<Event>);
 
@@ -52,13 +55,22 @@ impl Player {
         volume: Volume,
         failed: impl FnOnce(anyhow::Error) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with(incoming, volume, None, failed)
+    }
+
+    pub(crate) fn start_with(
+        incoming: Arc<Mutex<Incoming>>,
+        volume: Volume,
+        listener: Option<Listener>,
+        failed: impl FnOnce(anyhow::Error) + Send + 'static,
+    ) -> Result<Self> {
         let (events, received) = channel();
         let player = Self(events.clone());
         // Opening a device can take a while, and not every system lets another thread close it.
         std::thread::Builder::new().name("playback".into()).spawn(move || {
             let mut patience = Patience::new(Duration::ZERO);
             loop {
-                let e = match open(&incoming, &volume, &events) {
+                let e = match open(&incoming, &volume, &listener, &events) {
                     Ok((output, _stream)) => match run(&received, &output, &mut patience) {
                         Some(e) => e,
                         None => return,
@@ -104,24 +116,26 @@ fn run(received: &Receiver<Event>, output: &Output, patience: &mut Patience) -> 
 }
 
 /// Whether the stream still works after this.
-fn goes_on(error: ErrorKind) -> bool {
+pub(crate) fn goes_on(error: ErrorKind) -> bool {
     matches!(error, ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged)
 }
 
 fn open(
     incoming: &Arc<Mutex<Incoming>>,
     volume: &Volume,
+    listener: &Option<Listener>,
     events: &Sender<Event>,
 ) -> Result<(Output, cpal::Stream)> {
     let output = Output::find()?;
     // The other systems convert it for each program.
     let rate = if cfg!(target_os = "macos") {
-        output.device.default_output_config().context("could not ask for the sound format")?.sample_rate()
+        output.device().default_output_config().context("could not ask for the sound format")?.sample_rate()
     } else {
         RATE
     };
     let config = StreamConfig { channels: 2, sample_rate: rate, buffer_size: BufferSize::Default };
     let (incoming, volume, events) = (incoming.clone(), volume.clone(), events.clone());
+    let listener = listener.clone();
     let mut samples = Vec::new();
     let play = move |data: &mut [Value], _: &cpal::OutputCallbackInfo| {
         let block = data.as_chunks_mut::<2>().0;
@@ -129,12 +143,16 @@ fn open(
         incoming.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read(&mut samples, rate);
         // Loudness is not heard in proportion. This makes the middle of a slider sound like half.
         let volume = volume.get().powi(2);
-        for (value, sample) in block.as_flattened_mut().iter_mut().zip(samples.as_flattened()) {
-            *value = (sample * volume).clamp(-1.0, 1.0) as Value;
+        for (values, sample) in block.iter_mut().zip(&mut samples) {
+            *sample = sample.map(|value| (value * volume).clamp(-1.0, 1.0));
+            *values = sample.map(|value| value as Value);
+        }
+        if let Some(listener) = &listener {
+            listener(&samples, rate);
         }
     };
     let stream = output
-        .device
+        .device()
         .build_output_stream(config, play, move |e| _ = events.send(Event::Failed(e)), None)
         .context("the sound output did not open")?;
     stream.play().context("the sound output did not open")?;

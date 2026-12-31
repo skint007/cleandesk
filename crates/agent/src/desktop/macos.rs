@@ -36,7 +36,7 @@ use super::macos_outline::Outline;
 use super::macos_overlay::Overlay;
 use super::tray::Tray;
 use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, InputLock, ScreenId, Screens, ScreensBackend, marks,
+    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend, marks,
     polled_clipboard,
 };
 use crate::video::frame_channel;
@@ -151,15 +151,20 @@ pub fn show_tray(tray: Tray) {
 }
 
 pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let message = match caller.origin() {
-        Some(origin) => format!("{}\n\n{origin}", caller.question()),
-        None => caller.question(),
-    };
+    let message = with_origin(caller.question(), caller.origin());
     question(message, ["Decline", "Allow"], Some("Always allow")).await
 }
 
-pub async fn confirm_quit(text: &str) -> Result<bool> {
-    Ok(question(text.to_owned(), ["Cancel", "Quit"], None).await? == Answer::Once)
+pub(super) async fn confirm(asked: Question) -> Result<bool> {
+    let message = with_origin(asked.text, asked.origin);
+    Ok(question(message, [asked.no, asked.yes], None).await? == Answer::Once)
+}
+
+fn with_origin(text: String, origin: Option<String>) -> String {
+    match origin {
+        Some(origin) => format!("{text}\n\n{origin}"),
+        None => text,
+    }
 }
 
 /// `buttons` are for no and yes, and `always` is for that.

@@ -108,7 +108,7 @@ impl Locker for WindowsLocker {
 }
 
 /// Whether a game has the screen for itself, which covers every window, also those in front.
-fn is_hidden() -> bool {
+pub(super) fn is_hidden() -> bool {
     let mut state = 0;
     // SAFETY: Windows writes one number there.
     let result = unsafe { SHQueryUserNotificationState(&mut state) };

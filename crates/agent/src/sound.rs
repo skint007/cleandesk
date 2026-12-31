@@ -3,10 +3,10 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use anyhow::Result;
-use cleandesk_audio::{MAX_IN_FLIGHT, Outgoing, Send};
+use anyhow::{Result, anyhow};
+use cleandesk_audio::{Kind, MAX_IN_FLIGHT, Outgoing, Send};
 use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
-use cleandesk_proto::{SOUND_LIMIT, Secret, SoundMsg, shortened, write_msg};
+use cleandesk_proto::{NO_SOUND_IN_CALL, SOUND_LIMIT, Secret, SoundMsg, shortened, write_msg};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::sleep;
@@ -36,6 +36,7 @@ pub(crate) async fn serve(
     };
     // Only now, because anyone can get that far with a wrong key.
     drop(place);
+    let mut call = agent.lines.is_on.subscribe();
     let mut newest = agent.sound.newest.subscribe();
     let mut number = 0;
     agent.sound.newest.send_modify(|newest| {
@@ -54,6 +55,10 @@ pub(crate) async fn serve(
         biased;
         _ = ended.changed() => Ok(()),
         _ = newest.wait_for(|newest| *newest != number) => Ok(()),
+        // What the computer plays includes the voice of the viewer then.
+        _ = call.wait_for(|is_on| *is_on) => {
+            Err(anyhow!(NO_SOUND_IN_CALL))
+        }
         result = work => result,
     };
     if let Err(e) = result {
@@ -65,7 +70,7 @@ pub(crate) async fn serve(
 /// Until the viewer has heard enough.
 async fn send(backend: &Backend, reader: OwnedReadHalf, tx: &mpsc::Sender<SoundMsg>) -> Result<()> {
     let mut confirmed = confirmations(reader);
-    let mut outgoing = Outgoing::new()?;
+    let mut outgoing = Outgoing::new(Kind::Music)?;
     let mut sound = backend.listen()?;
     loop {
         // It has room for everything, unless the viewer is gone.

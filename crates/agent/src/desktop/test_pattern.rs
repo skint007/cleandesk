@@ -1,19 +1,23 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use cleandesk_audio::{PACKET, RATE};
-use cleandesk_proto::{CONTROL_LIMIT, ChatText, Cursor, InputEvent, Lockable, Screen, read_msg, write_msg};
+use cleandesk_audio::{Kind, Outgoing, PACKET, RATE, Sample, Send};
+use cleandesk_proto::{
+    CONTROL_LIMIT, ChatText, Cursor, InputEvent, Lockable, Microphone, Screen, SoundMsg, read_msg, write_msg,
+};
 use tiny_skia::Pixmap;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::input_lock::{EscHold, Locker, Over, Report};
 use super::marks::{Marks, Scene};
 use super::sound::Samples;
-use super::{Caller, Clipboard, Desktop, Frame, InputLock, Screens};
+use super::{Caller, Clipboard, Desktop, Frame, InputLock, Question, Screens};
 use crate::chat::window::{FromWindow, START_LIMIT, Start, ToWindow, Window};
 use crate::video::frame_channel;
+use crate::{call, lock};
 
 const SIZES: [(usize, usize); 2] = [(1280, 720), (800, 600)];
 const CURSORS: [Cursor; 2] = [Cursor::ResizeHorizontal, Cursor::Text];
@@ -21,7 +25,12 @@ const CURSORS: [Cursor; 2] = [Cursor::ResizeHorizontal, Cursor::Text];
 /// Two screens that show colour bars with a moving white square, and a pointer that follows it and has
 /// another shape on each. Input goes to `observer`. Marks become part of the picture. Setting the clipboard makes it look as if someone there
 /// then copied the same text with "remote" and a number in front.
-pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, caller: &Caller) -> Desktop {
+pub fn open(
+    observer: mpsc::UnboundedSender<InputEvent>,
+    keyboard: OwnKeyboard,
+    phone: OwnPhone,
+    caller: &Caller,
+) -> Desktop {
     let (frame_tx, frames) = frame_channel();
     let (input, mut input_rx) = mpsc::channel(64);
     let (screens_side, screens) = Screens::new(None);
@@ -59,7 +68,10 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, 
                     step += 1;
                 }
                 event = input_rx.recv() => match event {
-                    Some(event) => _ = observer.send(event),
+                    Some(event) => {
+                        phone.touch(event);
+                        let _ = observer.send(event);
+                    }
                     None => return,
                 }
             }
@@ -83,12 +95,20 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, 
 pub struct OwnKeyboard {
     esc: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
+    stuck: Arc<AtomicBool>,
+    /// Of its own, because tests have several computers at once.
+    unlocked: Arc<Mutex<Option<Instant>>>,
 }
 
 impl OwnKeyboard {
     /// As someone at the computer would.
     pub fn press_esc(&self, is_down: bool) {
         self.esc.store(is_down, Ordering::Relaxed);
+    }
+
+    /// Nothing unlocks it until this is over.
+    pub fn get_stuck(&self, is_stuck: bool) {
+        self.stuck.store(is_stuck, Ordering::Relaxed);
     }
 
     pub fn is_locked(&self) -> bool {
@@ -109,24 +129,182 @@ impl Locker for OwnKeyboard {
             esc.update(self.esc.load(Ordering::Relaxed), Instant::now());
             std::thread::sleep(Duration::from_millis(10));
         }
+        while self.stuck.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.locked.store(false, Ordering::Relaxed);
         if esc.is_done(Instant::now()) {
             report.unlocked_here();
         }
         Ok(())
     }
+
+    fn unlocked(&self) -> &Mutex<Option<Instant>> {
+        &self.unlocked
+    }
+}
+
+/// Pretends to be whoever is at the computer when it is about calls, and the window for them.
+#[derive(Clone, Default)]
+pub struct OwnPhone(Arc<Mutex<Phone>>);
+
+#[derive(Default)]
+struct Phone {
+    question: Option<oneshot::Sender<bool>>,
+    /// Counts them.
+    questions: usize,
+    /// The viewer has answered one.
+    is_fooled: bool,
+    is_recording: bool,
+    pressed: VecDeque<Button>,
+}
+
+/// In the window for a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    TurnOff,
+    TurnOn,
+    HangUp,
+}
+
+impl OwnPhone {
+    /// Whether a question about the microphone is open now, and how many there were so far.
+    pub fn questions(&self) -> (bool, usize) {
+        let phone = lock(&self.0);
+        (phone.question.as_ref().is_some_and(|question| !question.is_closed()), phone.questions)
+    }
+
+    pub fn answer(&self, yes: bool) {
+        if let Some(question) = lock(&self.0).question.take() {
+            let _ = question.send(yes);
+        }
+    }
+
+    /// Whether the viewer has ever got to answer a question.
+    pub fn is_fooled(&self) -> bool {
+        lock(&self.0).is_fooled
+    }
+
+    pub fn is_recording(&self) -> bool {
+        lock(&self.0).is_recording
+    }
+
+    /// Anybody can do that, also the viewer.
+    pub fn press(&self, button: Button) {
+        lock(&self.0).pressed.push_back(button);
+    }
+
+    pub(super) async fn ask(&self, _: Question) -> bool {
+        let (sender, answer) = oneshot::channel();
+        {
+            let mut phone = lock(&self.0);
+            (phone.question, phone.questions) = (Some(sender), phone.questions + 1);
+        }
+        answer.await.unwrap_or(false)
+    }
+
+    /// The viewer always hits the button for yes.
+    fn touch(&self, event: InputEvent) {
+        let is_press = matches!(
+            event,
+            InputEvent::Key { pressed: true, .. } | InputEvent::PointerButton { pressed: true, .. }
+        );
+        if is_press && self.questions().0 {
+            lock(&self.0).is_fooled = true;
+            self.answer(true);
+        }
+    }
+
+    fn record(&self, on: bool) {
+        lock(&self.0).is_recording = on;
+    }
+}
+
+/// Its microphone hears a tone. It never opens a real one, or a window.
+pub fn call_window(_: call::window::Start, phone: OwnPhone) -> call::window::Window {
+    use call::window::{FromWindow, START_LIMIT, Start, ToWindow};
+
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (mut input, mut output) = tokio::io::split(theirs);
+    let (heard_tx, mut heard) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let _: Start = read_msg(&mut input, START_LIMIT).await?;
+        while let Ok(msg) = read_msg::<ToWindow>(&mut input, CONTROL_LIMIT).await {
+            heard_tx.send(msg).await?;
+        }
+        anyhow::Ok(())
+    });
+    tokio::spawn(async move {
+        let work = async {
+            lock(&phone.0).pressed.clear();
+            write_msg(&mut output, &FromWindow::Shown).await?;
+            let mut outgoing = Outgoing::new(Kind::Voice)?;
+            let mut ticks = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tokio::select! {
+                    msg = heard.recv() => match msg {
+                        Some(ToWindow::Connected | ToWindow::TurnOn) => {
+                            phone.record(true);
+                            write_msg(&mut output, &FromWindow::Microphone(Microphone::On)).await?;
+                        }
+                        Some(ToWindow::Sound(SoundMsg::Packet(_))) => {
+                            write_msg(&mut output, &FromWindow::Sound(SoundMsg::Ack)).await?;
+                        }
+                        Some(ToWindow::Sound(SoundMsg::Ack)) => outgoing.confirmed(),
+                        Some(_) => {}
+                        None => return anyhow::Ok(()),
+                    },
+                    _ = ticks.tick() => {
+                        let button = lock(&phone.0).pressed.pop_front();
+                        match button {
+                            Some(Button::TurnOff) => {
+                                phone.record(false);
+                                write_msg(&mut output, &FromWindow::Microphone(Microphone::Muted)).await?;
+                            }
+                            Some(Button::TurnOn) => write_msg(&mut output, &FromWindow::TurnOn).await?,
+                            Some(Button::HangUp) => {
+                                return write_msg(&mut output, &FromWindow::HangUp).await;
+                            }
+                            None => {}
+                        }
+                        if phone.is_recording() {
+                            let mut packets = Vec::new();
+                            outgoing.add(&tone(0), |send| packets.push(send))?;
+                            for packet in packets {
+                                let msg = match packet {
+                                    Send::Packet(packet) => SoundMsg::Packet(packet),
+                                    Send::Quiet => SoundMsg::Quiet,
+                                };
+                                write_msg(&mut output, &FromWindow::Sound(msg)).await?;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let _ = work.await;
+        // As with the real one, which ends as a process.
+        phone.record(false);
+    });
+    let (output, input) = tokio::io::split(ours);
+    call::window::Window::new(Start { viewer: String::new() }, input, output, ())
+}
+
+/// A packet of 440 Hz.
+fn tone(number: usize) -> Vec<Sample> {
+    let first = number * PACKET;
+    let sample = |index| {
+        let time = index as f64 / f64::from(RATE);
+        [(time * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.5; 2]
+    };
+    (first..first + PACKET).map(sample).collect()
 }
 
 /// A tone of 440 Hz.
 pub fn sing(samples: &Samples) -> Result<()> {
     let started = Instant::now();
     for number in 0.. {
-        let first = number * PACKET;
-        let tone = (first..first + PACKET).map(|index| {
-            let time = index as f64 / f64::from(RATE);
-            [(time * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.5; 2]
-        });
-        if !samples.send(tone.collect()) {
+        if !samples.send(tone(number)) {
             break;
         }
         let next = Duration::from_millis(20) * number as u32;
