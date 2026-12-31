@@ -86,10 +86,17 @@ where
         });
         let (said_tx, said) = mpsc::channel(32);
         tokio::spawn(async move {
-            while let Ok(msg) = read_msg(&mut output, CONTROL_LIMIT).await {
-                if said_tx.send(msg).await.is_err() {
-                    return;
+            let work = async {
+                while let Ok(msg) = read_msg(&mut output, CONTROL_LIMIT).await {
+                    if said_tx.send(msg).await.is_err() {
+                        return;
+                    }
                 }
+            };
+            // Closes its side right away when nobody listens any more. A simulated window only ends with that.
+            tokio::select! {
+                () = said_tx.closed() => {}
+                () = work => {}
             }
         });
         Self { queue, important, said, process: Box::new(process) }

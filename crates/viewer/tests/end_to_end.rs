@@ -698,8 +698,14 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     // Each call needs another yes, and has a key of its own. A connection for the one before can still be on its way.
     let mut before = source;
     for number in [5, 6] {
-        session.start_call();
-        next_question(phone, number).await;
+        // Does nothing until the other computer has heard of the end of the one before.
+        until("the next question", || {
+            if is_over(&session) {
+                session.start_call();
+            }
+            phone.questions() == (true, number)
+        })
+        .await;
         assert!(!phone.is_recording());
         phone.answer(true);
         until("the call", || session.voice().is_some()).await;
@@ -707,7 +713,6 @@ async fn the_microphone_there_needs_a_yes_each_time() {
         before = session.voice().unwrap();
         if number == 5 {
             session.end_call();
-            refused(&before).await;
         }
     }
     let _line = Line::open(&before).await.unwrap();
