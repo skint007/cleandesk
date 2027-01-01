@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 
+use cleandesk_files::readable;
 use cleandesk_proto::{Entry, Listing};
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 
@@ -32,7 +33,7 @@ pub(crate) fn show(ui: &mut Ui, files: &Files, frame: &eframe::Frame) -> bool {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Close").clicked());
     });
     // The end says more than the beginning, and is what a narrow panel would cut off.
-    let path = if view.listing.path.is_empty() { "Drives" } else { &view.listing.path };
+    let path = if view.listing.path.is_empty() { "Drives".into() } else { readable(&view.listing.path) };
     ui.add(egui::Label::new(RichText::new(path).strong()).wrap());
     if view.stuck {
         // A Mac does this for some folders. It is visible in the picture.
@@ -79,12 +80,12 @@ fn show_entry(ui: &mut Ui, files: &Files, listing: &Listing, entry: &Entry) {
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if entry.folder {
-                let name = egui::Button::new(format!("📁 {}", entry.name)).frame(false).truncate();
+                let name = egui::Button::new(format!("📁 {}", readable(&entry.name))).frame(false).truncate();
                 if ui.add(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     files.open(Some(listing.path_of(&entry.name)));
                 }
             } else {
-                ui.add(egui::Label::new(&entry.name).truncate());
+                ui.add(egui::Label::new(readable(&entry.name)).truncate());
             }
         });
     });

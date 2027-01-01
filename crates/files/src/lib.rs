@@ -4,10 +4,10 @@
 //! another one, like "photo (1).jpg".
 
 mod list;
+mod names;
 mod receive;
 mod send;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -15,6 +15,7 @@ use cleandesk_proto::{FileMsg, FileRequest, read_msg, write_msg};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use list::{MAX_ENTRIES, list};
+pub use names::readable;
 pub use receive::{Received, receive};
 pub use send::send;
 
@@ -71,6 +72,12 @@ async fn drain(input: &mut (impl AsyncRead + Unpin)) {
     let _ = tokio::time::timeout(Duration::from_secs(5), tokio::io::copy(input, &mut nowhere)).await;
 }
 
+/// Does something that may have to wait for a disk on a thread where that holds up nothing else. It goes on if the
+/// caller is dropped, and the result is dropped then.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
 async fn answer(
     request: FileRequest,
     input: &mut (impl AsyncRead + Unpin),
@@ -78,18 +85,18 @@ async fn answer(
 ) -> Result<()> {
     match request {
         FileRequest::List { folder } => {
-            let listing = tokio::task::spawn_blocking(move || list(folder.as_deref())).await??;
+            let listing = blocking(move || list(folder.as_deref())).await?;
             write_msg(output, &FileMsg::Listing(listing)).await
         }
         FileRequest::Download { path } => {
             tokio::select! {
-                result = send(vec![PathBuf::from(path)], output, |_| ()) => result,
+                result = send(vec![names::parse(&path)?], output, |_| ()) => result,
                 // The other side says nothing during a download, so this means that it is gone.
                 _ = read_msg::<FileMsg>(input, TRANSFER_LIMIT) => Ok(()),
             }
         }
         FileRequest::Upload { folder } => {
-            let received = receive(PathBuf::from(folder), input, |_| ()).await?;
+            let received = receive(names::parse(&folder)?, input, |_| ()).await?;
             write_msg(output, &FileMsg::Done { note: received.note }).await
         }
     }
