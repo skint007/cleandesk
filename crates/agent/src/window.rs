@@ -103,7 +103,16 @@ where
     }
 
     /// Starts a process with it: this program with `command`, which gets `start` first.
-    pub fn open(command: &str, start: impl Serialize + Send + Sync + 'static) -> Result<Self, Missing> {
+    pub async fn open(
+        command: &'static str,
+        start: impl Serialize + Send + Sync + 'static,
+    ) -> Result<Self, Missing> {
+        // Windows can take a while for it, for example to check the program for viruses.
+        let opened = tokio::task::spawn_blocking(move || Self::open_now(command, start)).await;
+        opened.unwrap_or(Err(Missing::Failed))
+    }
+
+    fn open_now(command: &str, start: impl Serialize + Send + Sync + 'static) -> Result<Self, Missing> {
         #[cfg(windows)]
         match crate::service::UserToken::signed_in() {
             // Not SYSTEM, so this process already belongs to the user.

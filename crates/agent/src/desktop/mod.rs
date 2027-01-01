@@ -338,17 +338,23 @@ impl Backend {
     }
 
     /// Opens the window for the chat.
-    pub(crate) fn chat_window(&self, start: chat::window::Start) -> Result<chat::window::Window, Missing> {
+    pub(crate) async fn chat_window(
+        &self,
+        start: chat::window::Start,
+    ) -> Result<chat::window::Window, Missing> {
         match self {
-            Self::Native => chat::window::Window::open("chat", start),
+            Self::Native => chat::window::Window::open("chat", start).await,
             Self::TestPattern { .. } => Ok(test_pattern::chat_window(start)),
         }
     }
 
     /// Opens the window that a call needs. The microphone is off at first.
-    pub(crate) fn call_window(&self, start: call::window::Start) -> Result<call::window::Window, Missing> {
+    pub(crate) async fn call_window(
+        &self,
+        start: call::window::Start,
+    ) -> Result<call::window::Window, Missing> {
         match self {
-            Self::Native => call::window::Window::open("call", start),
+            Self::Native => call::window::Window::open("call", start).await,
             Self::TestPattern { phone, .. } => Ok(test_pattern::call_window(start, phone.clone())),
         }
     }
