@@ -84,6 +84,7 @@ impl Drop for Shown {
         // If the window is not there yet, the thread now notices that nobody wants it any more.
         self.ready.close();
         if let Ok(thread) = self.ready.try_recv() {
+            // SAFETY: the message carries no addresses, so it is harmless whoever gets it. For who that is, see `_thread`.
             unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
         }
     }
@@ -102,6 +103,9 @@ pub(super) fn ask(
     let button_height = notice.scale(34);
     let text = notice.measure(width - 2 * padding);
     let height = padding + text + notice.scale(20) + button_height + padding;
+    // SAFETY: the window belongs to this thread, and is there until the end of the block. The strings end with a zero and
+    // outlive the calls that they are for, which copy them. For a child, the menu is the number of the button, not a
+    // handle. Windows takes the buttons and the timer away together with the window.
     unsafe {
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let window =
@@ -147,19 +151,20 @@ pub(super) fn ask(
 pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()> {
     let notice = Rc::new(Notice::new(text, "", Form::note(), None));
     let (size, margin) = ((notice.scale(340), notice.scale(34)), notice.scale(12));
-    unsafe {
-        let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let window = notice.create(WS_POPUP | WS_BORDER, extended, size, |frame, area| {
-            (area.right - frame.0 - margin, area.bottom - frame.1 - margin)
-        })?;
-        ShowWindow(window.0, SW_SHOWNOACTIVATE);
-        run(&window, ready, false);
-    }
+    let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let window = notice.create(WS_POPUP | WS_BORDER, extended, size, |frame, area| {
+        (area.right - frame.0 - margin, area.bottom - frame.1 - margin)
+    })?;
+    // SAFETY: the window is there until the end of this function.
+    unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+    run(&window, ready, false);
     Ok(())
 }
 
 /// Handles messages until something is answered or the window is taken away. `only_here` is that of the form.
-unsafe fn run(window: &Window, ready: oneshot::Sender<u32>, only_here: bool) {
+fn run(window: &Window, ready: oneshot::Sender<u32>, only_here: bool) {
+    // SAFETY: a message has numbers and a handle, and all of them may be zero. Windows fills it in before we pass it on,
+    // and the window is there for as long as we borrow it.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         // Creates the message queue, so that a quit message cannot arrive too early.
@@ -185,6 +190,8 @@ struct Window(HWND);
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // SAFETY: nobody else destroys it. This is the thread that has made it, because a handle is a pointer, which
+        // keeps `self` from moving to another one.
         unsafe { DestroyWindow(self.0) };
         NOTICE.set(None);
     }
@@ -245,15 +252,19 @@ impl Notice {
     fn new(text: &str, origin: &str, form: Form, deadline: Option<Instant>) -> Self {
         dpi_aware();
         let dpi = main_screen_dpi();
-        let font = |percent: i32, weight: i32| unsafe {
-            let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
-            metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
-            let size = metrics.cbSize;
-            SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, size, (&raw mut metrics).cast(), 0, dpi);
-            let mut font = metrics.lfMessageFont;
-            font.lfHeight = font.lfHeight * percent / 100;
-            font.lfWeight = weight;
-            CreateFontIndirectW(&font)
+        let font = |percent: i32, weight: i32| {
+            // SAFETY: the structure only has numbers, which may be zero, and stays like that if Windows does not fill it
+            // in. It has the size that we say. The font is described completely, and its name ends with a zero.
+            unsafe {
+                let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
+                metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
+                let size = metrics.cbSize;
+                SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, size, (&raw mut metrics).cast(), 0, dpi);
+                let mut font = metrics.lfMessageFont;
+                font.lfHeight = font.lfHeight * percent / 100;
+                font.lfWeight = weight;
+                CreateFontIndirectW(&font)
+            }
         };
         let (percent, weight) = if deadline.is_some() { (125, 600) } else { (100, 400) };
         Self {
@@ -290,6 +301,7 @@ impl Notice {
 
     /// The height of the text at this width.
     fn measure(&self, width: i32) -> i32 {
+        // SAFETY: the context is there until we give it back, on the same thread.
         unsafe {
             let screen = GetDC(null_mut());
             let height =
@@ -300,7 +312,12 @@ impl Notice {
     }
 
     /// Draws the question and the small print. Returns their height.
+    ///
+    /// The context has to be one that this thread may draw with, and `extra` must not have `DT_MODIFYSTRING`.
     unsafe fn draw_text(&self, dc: HDC, area: RECT, extra: DRAW_TEXT_FORMAT) -> i32 {
+        // SAFETY: both texts end with a zero, which is what -1 stands for, and outlive the calls. Windows only changes
+        // them with `DT_MODIFYSTRING`. The fonts are there for as long as `self`, and not in use any
+        // more at the end, because the context has the one from before again.
         unsafe {
             let format = DT_WORDBREAK | DT_NOPREFIX | extra;
             let before = SelectObject(dc, self.font);
@@ -319,13 +336,16 @@ impl Notice {
 
     /// Creates a window with room for `size`. `place` says where, given its outer size and the part of the
     /// main screen that is not covered by the taskbar.
-    unsafe fn create(
+    fn create(
         self: &Rc<Self>,
         style: WINDOW_STYLE,
         extended: WINDOW_EX_STYLE,
         (width, height): (i32, i32),
         place: impl FnOnce((i32, i32), RECT) -> (i32, i32),
     ) -> io::Result<Window> {
+        // SAFETY: all structures have only numbers, handles, and a function or none, so they may be zero. The strings end
+        // with a zero and outlive the calls that they are for. Windows calls `handle` on this thread, and it is always
+        // there, because it is part of the program. Each size is that of what its pointer points to.
         unsafe {
             let class = wide("CleanDeskNotice");
             let mut description: WNDCLASSW = std::mem::zeroed();
@@ -369,7 +389,11 @@ impl Notice {
         }
     }
 
+    /// Only for `WM_PAINT`, with the window that it is for.
     unsafe fn paint(&self, window: HWND) {
+        // SAFETY: the structures only have numbers and a handle, which may be zero. We draw between `BeginPaint` and
+        // `EndPaint`, and the context has its own font again before that. The text ends with a zero, and Windows only
+        // changes it with `DT_MODIFYSTRING`, also if it shortens what it draws.
         unsafe {
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(window, &mut paint);
@@ -397,7 +421,10 @@ impl Notice {
         }
     }
 
+    /// Only for `WM_DRAWITEM`, with what Windows has passed.
     unsafe fn paint_button(&self, item: &DRAWITEMSTRUCT) {
+        // SAFETY: the context is there until the message is handled, and has everything of its own again before we
+        // delete what we have made. The label ends with a zero and outlives the call.
         unsafe {
             let colors = self.colors();
             let (dc, mut area) = (item.hDC, item.rcItem);
@@ -433,12 +460,14 @@ impl Notice {
         // away in time.
         let answer = if self.time_left().is_zero() { Answer::No } else { answer };
         self.answer.set(self.answer.get().or(Some(answer)));
+        // SAFETY: it takes nothing but a number, and only concerns this thread.
         unsafe { PostQuitMessage(0) };
     }
 }
 
 impl Drop for Notice {
     fn drop(&mut self) {
+        // SAFETY: nobody else has these two, and everyone who draws with them gives the context its own font back.
         unsafe {
             DeleteObject(self.font);
             DeleteObject(self.small_font);
@@ -454,7 +483,9 @@ fn is_injected() -> bool {
     unsafe { GetCurrentInputMessageSource(&mut source) != 0 && source.originId == IMO_INJECTED }
 }
 
+/// The context has to be one that this thread may draw with.
 unsafe fn fill(dc: HDC, area: &RECT, color: COLORREF) {
+    // SAFETY: the brush is ours, and is not selected into the context, so it can go right after.
     unsafe {
         let brush = CreateSolidBrush(color);
         FillRect(dc, area, brush);
@@ -464,7 +495,8 @@ unsafe fn fill(dc: HDC, area: &RECT, color: COLORREF) {
 
 unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let notice = NOTICE.with_borrow(Clone::clone);
-    // SAFETY: Windows calls this on the thread of the window, with what belongs to the message.
+    // SAFETY: Windows calls this on the thread of the window, with what belongs to the message. With `WM_DRAWITEM`, that
+    // is the address of such a structure, which is there until we return. Windows copies it if another program sends that.
     unsafe {
         let Some(notice) = notice else { return DefWindowProcW(window, msg, wparam, lparam) };
         match msg {
@@ -507,12 +539,14 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
 /// Without this, Windows reports scaled-down sizes on high-DPI screens and blurs our windows. Fails if it is
 /// already set.
 pub(super) fn dpi_aware() {
+    // SAFETY: it takes one of a few fixed values, and no address.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
 /// Not the one for the whole system, which stays the same until the user signs out.
 fn main_screen_dpi() -> u32 {
     let (mut dpi, mut same) = (96, 96);
+    // SAFETY: there is always a main screen, and Windows writes one number to each of the two.
     unsafe {
         let screen = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
@@ -524,14 +558,17 @@ fn main_screen_dpi() -> u32 {
 pub(super) fn prefers_dark() -> bool {
     match UserToken::signed_in() {
         // The settings of SYSTEM, which we run as, say nothing.
-        UserToken::Token(token) => token.act_as(|| unsafe {
+        UserToken::Token(token) => token.act_as(|| {
             let mut settings = null_mut();
-            if RegOpenCurrentUser(KEY_READ, &mut settings) != ERROR_SUCCESS {
-                return false;
+            // SAFETY: Windows writes the handle there. It is ours, and closed after its last use.
+            unsafe {
+                if RegOpenCurrentUser(KEY_READ, &mut settings) != ERROR_SUCCESS {
+                    return false;
+                }
+                let dark = is_dark(settings);
+                RegCloseKey(settings);
+                dark
             }
-            let dark = is_dark(settings);
-            RegCloseKey(settings);
-            dark
         }),
         UserToken::NotAllowed => is_dark(HKEY_CURRENT_USER),
         UserToken::Nobody => false,
@@ -542,6 +579,8 @@ fn is_dark(settings: HKEY) -> bool {
     let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
     let mut light = 1u32;
     let mut size = size_of::<u32>() as u32;
+    // SAFETY: both names end with a zero and outlive the call. Windows writes at most `size` bytes, and only a number of
+    // this size. It checks the handle.
     let result = unsafe {
         RegGetValueW(
             settings,

@@ -102,10 +102,12 @@ mod wayland {
         let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
             return None;
         };
-        // SAFETY: both belong to the window, which outlives us.
+        // SAFETY: winit has just told us about this connection, which it keeps until its window closes. All that we make from
+        // it is in `Shortcuts`, which goes before that, see `App::on_exit`.
         let connection = Connection::from_backend(unsafe {
             Backend::from_foreign_display(display.display.as_ptr().cast())
         });
+        // SAFETY: the same goes for the surface, which belongs to the window.
         let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) };
         let surface = WlSurface::from_id(&connection, id.ok()?).ok()?;
         Some((connection, surface))

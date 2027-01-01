@@ -285,7 +285,9 @@ pub(crate) fn show_everywhere(
     use winit::raw_window_handle::RawWindowHandle;
 
     let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
-    // SAFETY: the view is there for as long as the handle, and this is the main thread, which windows belong to.
+    // Windows belong to the main thread.
+    objc2::MainThreadMarker::new()?;
+    // SAFETY: the view is there for as long as the handle, and this is its thread.
     let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
     let window = view.window()?;
     window.setCollectionBehavior(

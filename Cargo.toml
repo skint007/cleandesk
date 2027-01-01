@@ -5,6 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.6.0"
 edition = "2024"
+# The oldest one that all dependencies work with. It is `parlance` that asks for this one, for the text in windows.
+rust-version = "1.96"
 
 [workspace.dependencies]
 cleandesk-audio = { path = "crates/audio" }
@@ -14,6 +16,10 @@ cleandesk-clipboard = { path = "crates/clipboard" }
 cleandesk-files = { path = "crates/files" }
 cleandesk-service = { path = "crates/service" }
 cleandesk-update = { path = "crates/update" }
+
+# For the crates with `unsafe`. The others forbid it in their own Cargo.toml.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
 
 [profile.dev]
 opt-level = 1

@@ -43,6 +43,7 @@ pub(super) fn show(mut tray: Tray) {
     tokio::spawn(async move {
         // A number, because pointers cannot be sent between threads.
         let Ok(window) = window.await else { return };
+        // SAFETY: these messages carry no addresses. Windows checks the handle, in case the window is gone already.
         let post = |msg| unsafe { PostMessageW(window as HWND, msg, 0, 0) };
         while tray.status.changed().await.is_ok() {
             let new = tray.status.borrow_and_update().clone();
@@ -82,6 +83,9 @@ fn run(
     ready: tokio::sync::oneshot::Sender<usize>,
 ) -> io::Result<()> {
     dpi_aware();
+    // SAFETY: the structures only have numbers, handles, and a function or none, so they may be zero. The strings end with
+    // a zero and outlive the calls that they are for. Windows calls `handle` on this thread, and it is always there,
+    // because it is part of the program. The window is ours, and there until the last line.
     unsafe {
         let class = wide("CleanDeskTray");
         let mut description: WNDCLASSW = std::mem::zeroed();
@@ -141,6 +145,7 @@ impl Icon {
     }
 
     fn description(&self) -> NOTIFYICONDATAW {
+        // SAFETY: it only has numbers and handles, and all of them may be zero.
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = self.window;
@@ -159,6 +164,8 @@ impl Icon {
         let tip = wide(&format!("{PROGRAM}: {}", status.title()));
         let length = (tip.len() - 1).min(data.szTip.len() - 1);
         data.szTip[..length].copy_from_slice(&tip[..length]);
+        // SAFETY: the description has its size and is only read during the calls. The image from before is ours, and
+        // `self` has the new one by the time that it goes.
         unsafe {
             let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.window).max(96));
             let image = status.icon(size.max(16) as u32).map_or(null_mut(), |icon| to_icon(&icon));
@@ -178,6 +185,8 @@ impl Icon {
     }
 
     fn remove(&self) {
+        // SAFETY: the description has its size and is only read during the call. The image is ours, and `self` has none
+        // any more by the time that it goes.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &self.description());
             let image = self.image.replace(null_mut());
@@ -195,7 +204,7 @@ fn theme_menus(dark: bool) {
     const FORCE_LIGHT: i32 = 3;
     static FUNCTIONS: OnceLock<Option<(SetMode, Flush)>> = OnceLock::new();
     if let Some((set_mode, flush)) = FUNCTIONS.get_or_init(theme_functions) {
-        // SAFETY: the library stays loaded.
+        // SAFETY: both only take numbers, and the library that they are in stays loaded.
         unsafe {
             set_mode(if dark { FORCE_DARK } else { FORCE_LIGHT });
             flush();
@@ -210,7 +219,9 @@ type Flush = unsafe extern "system" fn();
 fn theme_functions() -> Option<(SetMode, Flush)> {
     const SET_PREFERRED_APP_MODE: usize = 135;
     const FLUSH_MENU_THEMES: usize = 136;
-    // SAFETY: the library is the one of Windows, and these are the signatures that the two have there.
+    // SAFETY: the library is the one of Windows, whose folder is the only place where we look. Nothing unloads it. Windows
+    // does not document the two. But since Windows 10 1809, the first number has had a function that takes one number, and
+    // the second one a function that takes nothing, and we only support Windows 11. An address below 65536 stands for a number instead of a name.
     unsafe {
         let library = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if library.is_null() {
@@ -226,9 +237,13 @@ fn theme_functions() -> Option<(SetMode, Flush)> {
 }
 
 /// Lets the user choose from the menu. Handles other messages in the meantime.
+///
+/// The window has to belong to this thread.
 unsafe fn show_menu(window: HWND, status: &Status) -> Option<Choice> {
     // The user can have changed it since the last time.
     theme_menus(prefers_dark());
+    // SAFETY: the menu is ours, and goes after its last use. Windows copies the labels, which end with a zero, and writes
+    // to the pointer's position only during that call.
     unsafe {
         let menu = CreatePopupMenu();
         let entries = status.menu();
@@ -263,7 +278,8 @@ unsafe fn show_menu(window: HWND, status: &Status) -> Option<Choice> {
 
 unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let icon = ICON.with_borrow(Clone::clone);
-    // SAFETY: Windows calls this on the thread of the window, with what belongs to the message.
+    // SAFETY: Windows calls this on the thread of the window. None of what we look at is an address, and the rest goes on
+    // to Windows as it came.
     unsafe {
         let Some(icon) = icon else { return DefWindowProcW(window, msg, wparam, lparam) };
         match msg {
@@ -291,17 +307,20 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
 
 /// Null if Windows does not take it.
 fn to_icon(picture: &Pixmap) -> HICON {
-    let size = picture.width() as i32;
+    let (width, height) = (picture.width() as i32, picture.height() as i32);
     // Blue, green, red and alpha, without the colors multiplied by alpha.
     let color = picture.pixels().iter().map(|pixel| pixel.demultiply());
     let pixels: Vec<u8> = color.flat_map(|c| [c.blue(), c.green(), c.red(), c.alpha()]).collect();
+    // SAFETY: the description is complete, needs no table of colors with 32 bits per pixel, and is only read during the
+    // call. The bitmap has as many bytes as `pixels`, because both have this width and height, and 32-bit rows have no
+    // padding. The icon has copies of both bitmaps, so they can go.
     unsafe {
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
+            biWidth: width,
             // From top to bottom.
-            biHeight: -size,
+            biHeight: -height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -312,10 +331,9 @@ fn to_icon(picture: &Pixmap) -> HICON {
         if color.is_null() || bits.is_null() {
             return null_mut();
         }
-        // SAFETY: the bitmap has this size.
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
         // Not used, because the picture has alpha, but it has to be there.
-        let mask = CreateBitmap(size, size, 1, 1, null());
+        let mask = CreateBitmap(width, height, 1, 1, null());
         let parts = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
         let icon = CreateIconIndirect(&parts);
         DeleteObject(color);

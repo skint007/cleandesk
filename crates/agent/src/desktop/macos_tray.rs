@@ -211,6 +211,7 @@ define_class!(
     #[ivars = Ears]
     struct Chooser;
 
+    // SAFETY: NSObject has all that this asks for.
     unsafe impl NSObjectProtocol for Chooser {}
 
     impl Chooser {
@@ -222,6 +223,7 @@ define_class!(
         }
     }
 
+    // SAFETY: the methods have the signatures that Apple gives them.
     unsafe impl NSMenuDelegate for Chooser {
         #[unsafe(method(menuWillOpen:))]
         fn opens(&self, _: &NSMenu) {

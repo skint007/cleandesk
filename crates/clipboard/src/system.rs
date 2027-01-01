@@ -109,6 +109,7 @@ fn is_secret() -> bool {
     ];
     marks.iter().any(|name| {
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the name ends with a zero and outlives the call. What comes back is a number, also if it did not work.
         unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(name.as_ptr())) != 0 }
     })
 }
@@ -123,6 +124,7 @@ fn is_secret() -> bool {
 /// macOS may ask the user about.
 #[cfg(windows)]
 pub fn change_count() -> i64 {
+    // SAFETY: it takes nothing and returns a number.
     unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }.into()
 }
 

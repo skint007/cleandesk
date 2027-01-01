@@ -52,7 +52,8 @@ jobs:
           tar -xzf /tmp/cargo-about.tar.gz -C /usr/local/bin --strip-components 1 --wildcards '*/cargo-about'
       - run: packaging/licences/generate.py --check
 
-  # What only runs there. The viewer's tests use a fake desktop, which is the same everywhere.
+  # What is only built there. Clippy also looks at the viewer, which has some code of its own for each system. Its tests
+  # use a fake desktop, which is the same everywhere. Both steps share the libraries in C and C++, which take the longest.
   windows:
     runs-on: windows-latest
     steps:
@@ -60,10 +61,14 @@ jobs:
       - run: |
           choco install nasm --yes --no-progress
           "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+      - run: rustup component add clippy
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --exclude cleandesk-viewer
 
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - run: rustup component add clippy
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --exclude cleandesk-viewer

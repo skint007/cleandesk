@@ -59,9 +59,15 @@ fn stream(samples: &Samples, patience: &mut Patience) -> Result<End> {
         return Ok(End::Unwanted);
     }
     // It has to have one, although the sound is not that of a display.
+    // SAFETY: a list that cannot be changed, and that does not change any more once macOS has handed it over.
     let display = unsafe { content.displays() }.firstObject().context("no display is available")?;
     let (stopped_tx, stopped) = channel();
     let output = Output::new(samples.clone(), stopped_tx);
+    // SAFETY: the configuration is only ours until the stream gets it. macOS calls `output` on the queue and on threads of
+    // its own, and everything in it can be used from any thread. It can go while macOS is still about to call it, because we
+    // do not wait for the end of the stream. Apple does not say what happens then. But the stream has weak references to
+    // it, which find nothing in that case, as the class itself says at run time on macOS 27.3. We have not
+    // looked at older ones. Any queue will do, and this one takes one call after the other.
     let stream = unsafe {
         let config = SCStreamConfiguration::new();
         config.setCapturesAudio(true);
@@ -100,10 +106,14 @@ fn stream(samples: &Samples, patience: &mut Patience) -> Result<End> {
         let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
         if started_tx.send(error).is_err() {
             // We have given up already, and it may not have listened to `stop` before it had started.
+            // SAFETY: `late` keeps the stream. Apple does not say which threads may stop it, but gives no thread that it
+            // would have to be either, and calls us on one of its own choice. To stop it twice only gives an error.
             unsafe { late.stopCaptureWithCompletionHandler(None) };
         }
     });
     let _stop = Stop(&stream);
+    // SAFETY: macOS keeps a copy of the block until it has called it, from another thread. What the block has can go there,
+    // except that Apple does not say so for the stream, see above. Its argument is the one that macOS passes.
     unsafe { stream.startCaptureWithCompletionHandler(Some(&on_result)) };
     if let Some(error) =
         started.recv_timeout(Duration::from_secs(10)).context("capturing sound did not start")?
@@ -127,6 +137,7 @@ struct Stop<'a>(&'a SCStream);
 
 impl Drop for Stop<'_> {
     fn drop(&mut self) {
+        // SAFETY: the stream is there for as long as we borrow it. Without a handler, there is nothing else to look after.
         unsafe { self.0.stopCaptureWithCompletionHandler(None) };
     }
 }
@@ -148,8 +159,10 @@ define_class!(
     #[ivars = OutputState]
     struct Output;
 
+    // SAFETY: NSObject has all that this asks for.
     unsafe impl NSObjectProtocol for Output {}
 
+    // SAFETY: the method has the signature that Apple gives it.
     unsafe impl SCStreamOutput for Output {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
@@ -164,6 +177,7 @@ define_class!(
         }
     }
 
+    // SAFETY: the method has the signature that Apple gives it.
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _stream: &SCStream, error: &NSError) {
@@ -181,6 +195,7 @@ define_class!(
 impl Output {
     fn new(samples: Samples, stopped: Sender<Stopped>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputState { samples, stopped });
+        // SAFETY: the signature of NSObject's `init`.
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -194,10 +209,13 @@ fn copy(sample: &CMSampleBuffer) -> Result<Vec<Sample>, String> {
         buffers: [AudioBuffer; 2],
     }
 
+    // SAFETY: the sample is there for as long as we borrow it, and nobody changes it meanwhile.
     let length = usize::try_from(unsafe { sample.num_samples() }).unwrap_or(0);
+    // SAFETY: the same goes for its data.
     if length == 0 || unsafe { sample.data_buffer() }.is_none() {
         return Ok(Vec::new());
     }
+    // SAFETY: and for its format.
     let description = unsafe { sample.format_description() };
     // SAFETY: the format belongs to the description, which is still there.
     let format = description.as_ref().and_then(|description| unsafe {

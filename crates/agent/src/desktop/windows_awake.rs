@@ -47,7 +47,8 @@ fn create() -> io::Result<OwnedHandle> {
         Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
         Reason: REASON_CONTEXT_0 { SimpleReasonString: reason.as_mut_ptr() },
     };
-    // SAFETY: Windows copies the reason, and nobody else has the handle.
+    // SAFETY: nobody else has the handle. Windows copies the reason: it does not say so, but shows it to other programs
+    // later, which cannot see our memory.
     unsafe {
         let handle = PowerCreateRequest(&context);
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {

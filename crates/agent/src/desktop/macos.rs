@@ -372,6 +372,11 @@ fn stream(
     let (display, left_out) = find(wanted, window)?;
     let (events_tx, events) = channel();
     let output = Output::new(wanted.into(), screens.clone(), frames.clone(), events_tx);
+    // SAFETY: the configuration is only ours until the stream gets it. macOS calls `output` on the queue and on threads of
+    // its own, and everything in it can be used from any thread. It can go while macOS is still about to call it, because we
+    // do not wait for the end of the stream. Apple does not say what happens then. But the stream has weak references to
+    // it, which find nothing in that case, as the class itself says at run time on macOS 27.3. We have not
+    // looked at older ones. Any queue will do, and this one takes one call after the other.
     let stream = unsafe {
         let mode = CGDisplayCopyDisplayMode(display.displayID());
         let (width, height) = match &mode {
@@ -413,6 +418,8 @@ fn stream(
         // SAFETY: macOS passes a valid error or null.
         let _ = started_tx.send(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()));
     });
+    // SAFETY: macOS keeps a copy of the block until it has called it, from another thread. What the block has can go there,
+    // and its argument is the one that macOS passes.
     unsafe { stream.startCaptureWithCompletionHandler(Some(&on_result)) };
     if let Some(error) = started.recv_timeout(Duration::from_secs(10)).context("capture did not start")? {
         bail!(error);
@@ -441,6 +448,7 @@ fn stream(
             Err(RecvTimeoutError::Disconnected) => break Err(anyhow!("the stream ended")),
         }
     };
+    // SAFETY: the stream is ours and still there. Without a handler, there is nothing else to look after.
     unsafe { stream.stopCaptureWithCompletionHandler(None) };
     end
 }
@@ -485,10 +493,14 @@ fn find(
     let mut attempts = 5;
     let mut content = shareable_content(Duration::from_secs(10))?;
     loop {
+        // SAFETY: a list that cannot be changed, and that does not change any more once macOS has handed it over.
         let displays = unsafe { content.displays() };
+        // SAFETY: a number that stays the same.
         let found = displays.iter().find(|other| unsafe { other.displayID() } == display);
         let found = found.context("this display is not available")?;
+        // SAFETY: the same as for the displays.
         let windows = unsafe { content.windows() };
+        // SAFETY: a number that stays the same.
         let ours = windows.iter().find(|other| Some(unsafe { other.windowID() }) == window);
         attempts -= 1;
         if ours.is_none() && window.is_some() {
@@ -509,18 +521,24 @@ fn find(
 }
 
 pub(super) fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
-    /// ScreenCaptureKit hands this over on another thread and does not touch it again.
+    /// ScreenCaptureKit hands this over on another thread.
     struct Handover(Retained<SCShareableContent>);
+    // SAFETY: nothing in it can be changed, and references are counted in a way that works from any thread. Apple does not
+    // say whether the rest does too. But it makes the object on a thread of its own choice and only hands it over there,
+    // so nobody could use it if it belonged to that one.
     unsafe impl Send for Handover {}
 
     let (tx, rx) = channel();
     let on_content = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-        // SAFETY: macOS passes valid objects or null.
+        // SAFETY: macOS passes a valid object or null.
         let _ = tx.send(match unsafe { Retained::retain(content) } {
             Some(content) => Ok(Handover(content)),
+            // SAFETY: the same goes for the error.
             None => Err(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string())),
         });
     });
+    // SAFETY: macOS keeps a copy of the block until it has called it, from another thread. What the block has can go there,
+    // and its arguments are those that macOS passes.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&on_content) };
     let content = rx
         .recv_timeout(patience)
@@ -548,12 +566,15 @@ define_class!(
     #[ivars = OutputState]
     struct Output;
 
+    // SAFETY: NSObject has all that this asks for.
     unsafe impl NSObjectProtocol for Output {}
 
+    // SAFETY: the method has the signature that Apple gives it.
     unsafe impl SCStreamOutput for Output {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, _kind: SCStreamOutputType) {
             // Samples without an image only say that nothing changed.
+            // SAFETY: the sample is there until we return, and the image for as long as we have it.
             if let Some(image) = unsafe { sample.image_buffer() }
                 && let Some(frame) = copy_frame(&image)
             {
@@ -566,6 +587,7 @@ define_class!(
         }
     }
 
+    // SAFETY: the method has the signature that Apple gives it.
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _stream: &SCStream, error: &NSError) {
@@ -590,11 +612,16 @@ impl Output {
             events,
             has_frame: AtomicBool::new(false),
         });
+        // SAFETY: the signature of NSObject's `init`.
         unsafe { msg_send![super(this), init] }
     }
 }
 
 fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
+    // SAFETY: the pixels stay where they are until we unlock them. All of them are in one piece with this many rows of
+    // `stride` bytes, because that is how it is with the format that the stream was asked for. Apple does not promise that
+    // nobody writes to them meanwhile. We count on it that the stream does not use this memory for another picture while
+    // the sample is there, which the caller still has.
     unsafe {
         if CVPixelBufferLockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
             return None;
@@ -602,7 +629,6 @@ fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
         let (width, height) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
         let stride = CVPixelBufferGetBytesPerRow(image);
         let frame = NonNull::new(CVPixelBufferGetBaseAddress(image)).and_then(|base| {
-            // SAFETY: the buffer is locked, and has this many rows of `stride` bytes.
             let bytes = std::slice::from_raw_parts(base.cast::<u8>().as_ptr(), stride * height);
             Frame::from_rows(bytes, width, height, stride)
         });

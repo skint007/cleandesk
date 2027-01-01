@@ -44,6 +44,7 @@ impl<F: FnMut() -> Option<RECT>> Overlay<F> {
     pub fn raise(&self) {
         if let Some(window) = &self.window {
             let keep = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE;
+            // SAFETY: the window is there for as long as we have it.
             unsafe { SetWindowPos(window.handle, HWND_TOPMOST, 0, 0, 0, 0, keep) };
         }
     }
@@ -92,6 +93,7 @@ impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {
             window.update(owed);
         }
         // Other programs that send something to all windows would have to wait for ours.
+        // SAFETY: a message has numbers and a handle, and all of them may be zero. Windows fills it in before we pass it on.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -108,6 +110,9 @@ impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {
 impl Window {
     fn new(area: RECT, number: u32) -> io::Result<Self> {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
+        // SAFETY: the structures only have numbers, handles, and a function or none, so they may be zero. The strings end
+        // with a zero and outlive the calls that they are for. The description of the bitmap is complete, and needs no
+        // table of colors with 32 bits per pixel. What is there already goes with `window` if something fails.
         unsafe {
             let class = wide("CleanDeskOverlay");
             let mut description: WNDCLASSW = std::mem::zeroed();
@@ -223,6 +228,8 @@ impl Window {
             dwFlags: ULW_ALPHA,
             prcDirty: &dirty,
         };
+        // SAFETY: everything that the structure points to is above and outlives the call. The window is there for as long
+        // as `self`, and so is the context, which has the bitmap.
         let shown = unsafe { UpdateLayeredWindowIndirect(self.handle, &info) } != 0;
         self.owed = (!shown).then_some(changed);
     }
@@ -230,6 +237,9 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // SAFETY: nobody else has any of these. The context gets its own bitmap back first, so that ours is not in use any
+        // more. This is the thread that has made the window, because the pointers in `self` keep it from moving to
+        // another one.
         unsafe {
             DestroyWindow(self.handle);
             if !self.before.is_null() {

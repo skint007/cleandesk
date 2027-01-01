@@ -182,16 +182,17 @@ unsafe extern "C-unwind" fn on_event(
     event: NonNull<CGEvent>,
     watcher: *mut c_void,
 ) -> *mut CGEvent {
-    // SAFETY: that is what `Tap::new` has passed, and it is still there.
+    // SAFETY: that is what `Tap::new` has passed, and it is still there. We are on its thread, because macOS calls us from
+    // the run loop that the tap was added to.
     let watcher = unsafe { &*watcher.cast::<Watcher>() };
     if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
         watcher.is_off.set(true);
         return event.as_ptr();
     }
     let Ok(mut filter) = watcher.filter.try_borrow_mut() else { return event.as_ptr() };
-    // SAFETY: macOS passes a valid event.
-    let action = action(kind, unsafe { event.as_ref() }, &filter);
-    let is_ours = is_ours(unsafe { event.as_ref() });
+    // SAFETY: macOS passes a valid event, and keeps it until we have returned.
+    let event_ref = unsafe { event.as_ref() };
+    let (action, is_ours) = (action(kind, event_ref, &filter), is_ours(event_ref));
     if filter.lets_through(is_ours, action, Instant::now()) { event.as_ptr() } else { null_mut() }
 }
 

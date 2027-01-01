@@ -209,6 +209,8 @@ pub fn prepare_data_dir() -> Result<()> {
 fn create_private(dir: &Path) -> io::Result<()> {
     let sddl = wide(&format!("O:BAD:P{}", PRIVATE_ACCESS.concat()));
     let path = wide(&dir.to_string_lossy());
+    // SAFETY: both strings end with a zero and outlive the calls. Windows gives us the descriptor, which is ours to free,
+    // and only reads it while it creates the directory.
     unsafe {
         let mut descriptor = null_mut();
         check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -257,6 +259,8 @@ fn describes_private(description: &str) -> bool {
 /// Owner and permissions, in Windows' text format.
 fn access_description(opened: &impl AsRawHandle) -> Option<String> {
     let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    // SAFETY: the handle is open for as long as we borrow `opened`. If the calls work, Windows gives us a descriptor and a
+    // text with this length, which are ours to free, and we do that once, after their last use.
     unsafe {
         let mut descriptor = null_mut();
         let error = GetSecurityInfo(
@@ -305,6 +309,7 @@ fn firewall(args: &[&str]) -> Result<()> {
 /// might have put a file with that name.
 pub(crate) fn system_directory() -> Result<PathBuf> {
     let mut buffer = [0u16; 260];
+    // SAFETY: Windows writes at most as many characters as we say, which is the size of the buffer.
     let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     if length == 0 || length > buffer.len() {
         bail!("Windows did not say where its system directory is");
@@ -521,6 +526,7 @@ fn keep_running(
     // Why it could not be started the last time, so that the log does not repeat it every second.
     let mut problem = None;
     loop {
+        // SAFETY: it takes nothing and returns a number.
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         let running = agent.as_ref().is_some_and(|(_, agent)| !agent.0.has_exited());
         if quit || session == NO_SESSION || running && started.elapsed() > Duration::from_secs(60) {
@@ -579,11 +585,12 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok((reader.into(), writer.into()))
 }
 
-/// An open Windows handle.
+/// An open Windows handle that nobody else closes.
 struct Owned(HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
+        // SAFETY: it is open until here, and nobody can use it through `self` any more.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -598,13 +605,12 @@ impl Token {
 
     /// Runs `action` with this user's rights and settings.
     pub fn act_as<T: Default>(&self, action: impl FnOnce() -> T) -> T {
-        unsafe {
-            if ImpersonateLoggedOnUser(self.0.0) == 0 {
-                return T::default();
-            }
-            let _acting = Acting;
-            action()
+        // SAFETY: the token is open for as long as `self`.
+        if unsafe { ImpersonateLoggedOnUser(self.0.0) } == 0 {
+            return T::default();
         }
+        let _acting = Acting;
+        action()
     }
 }
 
@@ -613,6 +619,7 @@ struct Acting;
 
 impl Drop for Acting {
     fn drop(&mut self) {
+        // SAFETY: it takes nothing and only concerns this thread.
         if unsafe { RevertToSelf() } == 0 {
             // The thread would go on as someone else.
             std::process::abort();
@@ -633,6 +640,7 @@ impl UserToken {
     /// user, that one is somebody else's, until the service has noticed and ends us.
     pub fn signed_in() -> Self {
         let (mut session, mut token) = (NO_SESSION, null_mut());
+        // SAFETY: Windows writes a number and a handle there. The handle is ours to close if the call works.
         unsafe {
             if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
                 return Self::Nobody;
@@ -655,6 +663,10 @@ pub(crate) fn open_as_user(program: &Path, argument: &str) -> io::Result<()> {
     };
     let mut command = wide(&format!("\"{}\" {argument}", program.display()));
     let mut desktop = wide("winsta0\\default");
+    // SAFETY: both strings end with a zero and outlive the call. The command is in a buffer of our own, because Windows may
+    // change it while the call lasts. The structures only have numbers, pointers and handles, which may be zero. The
+    // environment is made of 16-bit characters, as the flag says, and is freed after its last use, as are the two handles,
+    // which are ours once the program has started.
     unsafe {
         // Ours is that of SYSTEM.
         let mut environment = null_mut();
@@ -724,6 +736,9 @@ unsafe impl Send for Process {}
 impl Process {
     /// Starts a program as SYSTEM in another session.
     fn start(command: &str, session: u32) -> io::Result<Self> {
+        // SAFETY: Windows writes each new handle where we say, and `Owned` closes it after its last use. That of our own
+        // process always stands for it, and does not have to be closed. A session is a number of this size. Without an
+        // environment and pipes, there is nothing else that `start_with` could ask for.
         unsafe {
             let mut own = null_mut();
             check(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own))?;
@@ -750,12 +765,15 @@ impl Process {
 
     /// Starts a program as the signed-in user. Also returns its standard input and output.
     pub fn start_as_user(token: &Token, command: &str) -> io::Result<(Self, File, File)> {
-        Self::start_with_pipes(token, command, null())
+        // SAFETY: there is no environment.
+        unsafe { Self::start_with_pipes(token, command, null()) }
     }
 
     /// The same for a program with a window, which needs more from the user: the drivers for the graphics keep files in
     /// the folders that these settings name.
     pub fn start_window_as_user(token: &Token, command: &str) -> io::Result<(Self, File, File)> {
+        // SAFETY: the token is open for as long as we borrow it. The environment is one that Windows has made, and is freed
+        // after its last use.
         unsafe {
             // Ours is that of SYSTEM.
             let mut environment = null_mut();
@@ -768,11 +786,12 @@ impl Process {
 
     /// Lets it bring its window to the front, for when the user has just clicked on us.
     pub fn allow_foreground(&self) {
+        // SAFETY: the handle is open for as long as `self`. The rest are numbers.
         unsafe { AllowSetForegroundWindow(GetProcessId(self.handle.0)) };
     }
 
-    /// Without an `environment`, the program gets ours.
-    fn start_with_pipes(
+    /// Without an `environment`, the program gets ours. Otherwise, it has to be one from `CreateEnvironmentBlock`.
+    unsafe fn start_with_pipes(
         token: &Token,
         command: &str,
         environment: *const c_void,
@@ -784,23 +803,32 @@ impl Process {
         let (our_input, their_output) = pipe()?;
         // The program gets these two and nothing else: all other handles of ours are not inheritable.
         for theirs in [&their_input, &their_output] {
+            // SAFETY: the handle is open for as long as we borrow it.
             check(unsafe {
                 SetHandleInformation(theirs.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
             })?;
         }
         let pipes = (their_input.as_raw_handle(), their_output.as_raw_handle());
+        // SAFETY: the token is open for as long as we borrow it, and the pipes until the next line. The caller answers for
+        // the environment.
         let process = unsafe { Self::start_with(token.0.0, command, Some(pipes), environment) };
         drop((their_input, their_output));
         let process = process?;
         Ok((process, open(our_output), open(our_input)))
     }
 
+    /// The token and the pipes have to be open, and the pipes inheritable. The `environment` is null or one from
+    /// `CreateEnvironmentBlock`.
     unsafe fn start_with(
         token: HANDLE,
         command: &str,
         pipes: Option<(HANDLE, HANDLE)>,
         environment: *const c_void,
     ) -> io::Result<Self> {
+        // SAFETY: both strings end with a zero and outlive the call. The command is in a buffer of our own, because Windows
+        // may change it while the call lasts. The structures only have numbers, pointers and handles, which may be zero.
+        // The environment is made of 16-bit characters, as the flag says. The handles are ours once the program has
+        // started, and open until `Owned` closes them.
         unsafe {
             let job = create_job()?;
             let mut command = wide(command);
@@ -838,12 +866,14 @@ impl Process {
     }
 
     fn has_exited(&self) -> bool {
+        // SAFETY: the handle is open for as long as `self`.
         unsafe { WaitForSingleObject(self.handle.0, 0) == WAIT_OBJECT_0 }
     }
 
     /// `None` while it is running.
     fn exit_code(&self) -> Option<u32> {
         let mut code = 0;
+        // SAFETY: the handle is open for as long as `self`, and Windows writes one number there.
         (self.has_exited() && unsafe { GetExitCodeProcess(self.handle.0, &mut code) } != 0).then_some(code)
     }
 }
@@ -907,6 +937,7 @@ mod tests {
     fn only_the_end_of_the_agent_is_waited_for() {
         let start = || {
             let program = system_directory().unwrap().join("ping.exe");
+            // SAFETY: it takes nothing and returns a number.
             let session = unsafe { WTSGetActiveConsoleSessionId() };
             let command = format!("\"{}\" -n 60 127.0.0.1", program.display());
             let process = Process::start(&command, session).unwrap();
@@ -915,6 +946,7 @@ mod tests {
             assert!(!other.is_null());
             (process, Owned(other))
         };
+        // SAFETY: the handle is open for as long as we borrow it.
         let ends_within =
             |process: &Owned, time| unsafe { WaitForSingleObject(process.0, time) } == WAIT_OBJECT_0;
 
@@ -936,6 +968,7 @@ mod tests {
     fn the_viewer_belongs_to_the_user() {
         // As the agent does.
         let job = create_job().unwrap();
+        // SAFETY: the job is open, and the other handle always stands for our own process.
         unsafe { check(AssignProcessToJobObject(job.0, GetCurrentProcess())).unwrap() };
         // Closing it would end us.
         std::mem::forget(job);

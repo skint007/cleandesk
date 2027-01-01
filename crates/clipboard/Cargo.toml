@@ -2,6 +2,10 @@
 name = "cleandesk-clipboard"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [features]
 # Access to the clipboard of the system. Agents on Linux do without, because their desktop portal has a

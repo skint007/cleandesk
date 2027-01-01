@@ -27,9 +27,9 @@ sending shortcuts such as Alt+Tab from a viewer that does not run on Wayland.
 After an update, the server, viewers and agents may refuse each other until all of them have it. Computers can
 [update themselves](#updates).
 
-Build with `cargo build --release`. The programs end up in `target/release`. This needs CMake, and on Linux the
-PipeWire, ALSA and Clang development packages. On x86 computers, `nasm` has to be installed too, or video encoding
-would take twice as long. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
+Build with `cargo build --release`. The programs end up in `target/release`. This needs Rust 1.96 or newer, CMake,
+and on Linux the PipeWire, ALSA and Clang development packages. On x86 computers, `nasm` has to be installed too,
+or video encoding would take twice as long. For Windows, run `packaging/windows/build.sh` on Linux with Docker; the
 programs end up in `target/win/x86_64-pc-windows-gnu/release`.
 
 On the server:
