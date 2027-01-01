@@ -1101,13 +1101,13 @@ async fn the_person_at_the_computer_decides() {
 
     // It also counts if the computer was enrolled again, and the agent does not know yet.
     let path = world.config.path().join("agent.json");
-    let mut enrolled: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    enrolled["id"] = "new".into();
-    std::fs::write(&path, enrolled.to_string()).unwrap();
+    let saved = || cleandesk_agent::Config::load(&path).unwrap();
+    // First, or the file would still say what was chosen before.
+    until("what they gave back to be saved", || !saved().ask_first).await;
+    cleandesk_agent::Config { id: "new".into(), ..saved() }.enrol(&path).unwrap();
     choose(Choice::Access(Access::Ask));
-    let saved = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
-    until("the choice in the file", || saved()["ask_first"] == true).await;
-    assert_eq!(saved()["id"], "new");
+    until("the choice in the file", || saved().ask_first).await;
+    assert_eq!(saved().id, "new");
 }
 
 #[tokio::test(flavor = "multi_thread")]
