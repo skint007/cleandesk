@@ -30,8 +30,7 @@ pub(crate) struct SharedDesktop {
     control: watch::Sender<Control>,
     /// By the number of the session.
     marks: Mutex<Vec<(u64, Marks)>>,
-    /// Held while whoever is at the computer is asked something by [`Self::ask`].
-    asking: tokio::sync::Mutex<()>,
+    pub turns: Arc<Turns>,
 }
 
 struct Open {
@@ -94,10 +93,10 @@ impl SharedDesktop {
         result.expect("it was called")
     }
 
-    /// Asks something at the computer. Nobody who is connected can answer it, or cover it. One at a time, so that nobody
-    /// takes one question for another.
+    /// Asks something at the computer. Nobody who is connected can answer it, or cover it. One at a time, see
+    /// [`Turns`].
     pub async fn ask<T>(self: &Arc<Self>, question: impl Future<Output = T>) -> T {
-        let _turn = self.asking.lock().await;
+        let _turn = self.turns.lock().await;
         let pause = self.pause(ASKED).await;
         if pause.was_open {
             tokio::time::sleep(SETTLE).await;
@@ -128,6 +127,10 @@ impl SharedDesktop {
         pause
     }
 }
+
+/// Held while whoever is at the computer is asked something, whatever it is. Two questions at the same time could be right
+/// over each other, and a click would be for the wrong one.
+pub(crate) type Turns = tokio::sync::Mutex<()>;
 
 /// See [`SharedDesktop::pause`].
 pub(crate) struct Pause {

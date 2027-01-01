@@ -25,6 +25,7 @@ use tokio::time::Instant;
 use tracing::info;
 
 use crate::desktop::{Backend, Caller, Question};
+use crate::shared::Turns;
 use crate::window::Missing;
 use crate::{Agent, lock};
 use window::{FromWindow, Start, ToWindow, Window};
@@ -59,8 +60,8 @@ enum Request {
     Viewer(CallRequest),
     /// Someone at the computer wants to talk, or the viewer has clicked on that.
     Open,
-    /// The question with this number can be asked now.
-    Ask(u64),
+    /// The question with this number can be asked once it is its turn.
+    Ask(u64, Arc<Turns>),
     /// It cannot be, and why.
     CannotAsk(u64, &'static str),
 }
@@ -111,8 +112,9 @@ impl Call {
     }
 
     /// Nothing that the viewer does counts any more, see [`News::Ask`].
-    pub async fn ask(&self, question: u64) {
-        let _ = self.requests.send(Request::Ask(question)).await;
+    /// `turns` is what all questions at the computer wait for.
+    pub async fn ask(&self, question: u64, turns: Arc<Turns>) {
+        let _ = self.requests.send(Request::Ask(question, turns)).await;
     }
 
     pub async fn cannot_ask(&self, question: u64, reason: &'static str) {
@@ -272,8 +274,8 @@ impl Room {
                     Some(Request::Viewer(request)) => self.hear_viewer(request),
                     Some(Request::Open) if self.stage == Stage::Off => self.prepare(Why::Here),
                     Some(Request::Open) => Ok(()),
-                    Some(Request::Ask(number)) => {
-                        self.ask(number);
+                    Some(Request::Ask(number, turns)) => {
+                        self.ask(number, turns);
                         Ok(())
                     }
                     Some(Request::CannotAsk(number, reason)) if self.is_open(number) => self.end(reason),
@@ -333,7 +335,7 @@ impl Room {
         Ok(())
     }
 
-    fn ask(&mut self, number: u64) {
+    fn ask(&mut self, number: u64, turns: Arc<Turns>) {
         // Otherwise it is about one that nobody wants to have answered any more. The viewer can do things again by the
         // time that the next one is open, until the session has heard of that.
         if let Some(question) = self.question.as_mut().filter(|question| question.number == number) {
@@ -344,6 +346,7 @@ impl Room {
                 Why::Again => Question::microphone_again(&self.caller),
             };
             question.answer = Some(Box::pin(async move {
+                let _turn = turns.lock().await;
                 tokio::time::sleep(SETTLE).await;
                 backend.confirm(text).await
             }));

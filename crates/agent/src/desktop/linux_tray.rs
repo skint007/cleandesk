@@ -38,10 +38,7 @@ pub(super) async fn show(mut tray: Tray) {
     while tray.status.changed().await.is_ok() {
         let status = tray.status.borrow_and_update().clone();
         let change = |icon: &mut TrayIcon| {
-            let before = std::mem::replace(&mut icon.status, status.clone());
-            // Whoever is gone goes first, see `identity`. In a menu that keeps its shape, the library takes each entry for
-            // the one that was in its place.
-            icon.status.connected.retain(|person| before.connected.contains(person));
+            icon.status = without_new(&icon.status, status.clone());
         };
         if handle.update(change).await.is_none() || handle.update(|icon| icon.status = status).await.is_none()
         {
@@ -125,6 +122,13 @@ impl ksni::Tray for TrayIcon {
     }
 }
 
+/// What to show first. Whoever is gone goes before somebody else comes, because in a menu that keeps its shape, the library
+/// takes each entry for the one that was in its place. See also [`identity`].
+fn without_new(before: &Status, mut now: Status) -> Status {
+    now.connected.retain(|person| before.connected.contains(person));
+    now
+}
+
 /// What tells entries with the same label apart. Otherwise, a click on somebody who has just left could count for somebody
 /// else with the same name.
 fn identity(label: &str, choice: Option<Choice>) -> String {
@@ -161,6 +165,9 @@ mod tests {
     fn nobody_is_taken_for_somebody_with_the_same_name() {
         let connected = vec![person(7, "Anna"), Connected { session: 9, ..person(0, "Anna") }];
         let status = Status { online: true, connected, ..Status::default() };
+        let next = vec![status.connected[1].clone(), person(10, "Ben")];
+        let first = without_new(&status, Status { connected: next, ..status.clone() });
+        assert_eq!(first.connected, status.connected[1..]);
         let icon = TrayIcon { status, choices: tokio::sync::mpsc::unbounded_channel().0 };
         let entries = icon.menu().into_iter().filter_map(|item| match item {
             MenuItem::Standard(item) if item.label == "Disconnect Anna" => Some(item.accessible_desc),

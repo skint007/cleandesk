@@ -1883,6 +1883,23 @@ async fn whoever_controls_cannot_let_the_next_one_in() {
     assert_eq!(next_input(&mut world).await, enter(true));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_gets_in_with_the_yes_to_a_call() {
+    let world = world_for(2, Access::Ask, Answer::Once).await;
+    let guest = connect(&world, &world.guest, "Guest").await;
+    until("a frame", || guest.frames() > 0).await;
+    take_control(&guest).await;
+    guest.start_call();
+    next_question(&world.phone, 1).await;
+    // This one would be answered right away, but it is not there before the first one is gone.
+    let admin = connect(&world, &world.admin, "Admin").await;
+    until("the question", || admin.phase() == Phase::AwaitingApproval).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(admin.phase() == Phase::AwaitingApproval && world.tray.status.borrow().connected.len() == 1);
+    world.phone.answer(false);
+    until("a frame", || admin.frames() > 0).await;
+}
+
 /// What others have written, as one sees it: the name of who it was, or nothing for the person at the computer.
 fn read(session: &Session) -> Vec<(Option<String>, String)> {
     let chat = session.chat();

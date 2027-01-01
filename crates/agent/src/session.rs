@@ -210,7 +210,7 @@ async fn session(
                         let is_free = pause.is_free;
                         asking = Some(pause);
                         if is_free {
-                            call.ask(question).await;
+                            call.ask(question, agent.desktop.turns.clone()).await;
                         } else {
                             call.cannot_ask(question, "its keyboard and mouse stay locked").await;
                         }
