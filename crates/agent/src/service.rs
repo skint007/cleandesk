@@ -750,7 +750,8 @@ impl Process {
 
     /// Starts a program as the signed-in user. Also returns its standard input and output.
     pub fn start_as_user(token: &Token, command: &str) -> io::Result<(Self, File, File)> {
-        Self::start_with_pipes(token, command, null())
+        // SAFETY: there is no environment.
+        unsafe { Self::start_with_pipes(token, command, null()) }
     }
 
     /// The same for a program with a window, which needs more from the user: the drivers for the graphics keep files in
@@ -771,8 +772,8 @@ impl Process {
         unsafe { AllowSetForegroundWindow(GetProcessId(self.handle.0)) };
     }
 
-    /// Without an `environment`, the program gets ours.
-    fn start_with_pipes(
+    /// Without an `environment`, the program gets ours. Otherwise, it has to be one from `CreateEnvironmentBlock`.
+    unsafe fn start_with_pipes(
         token: &Token,
         command: &str,
         environment: *const c_void,
