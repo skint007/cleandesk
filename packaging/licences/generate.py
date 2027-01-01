@@ -113,7 +113,7 @@ def read_notice(text, ignored):
             names.append(f"Copyright (c) {line}")
         elif above and line and not re.match(AUTHOR, line) and line not in ignored:
             return False
-        elif re.search(r"copyright|©|^\(c\) ?\d{4}|licen[cs]e|permission is|public domain", line, re.I) and line not in ignored:
+        elif re.search(r"copyright|©|\(c\) ?\d{4}|licen[cs]e|permission is|public domain", line, re.I) and line not in ignored:
             return False
     if above or "\ufffd" in "".join(names) or bool(names) != (len(set(map(squeeze, conditions))) == 1):
         return False
