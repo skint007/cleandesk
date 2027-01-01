@@ -49,10 +49,7 @@ const LET_GO: Duration = Duration::from_secs(2);
 
 const NOT_ALLOWED: &str = "this Mac has not allowed CleanDesk Agent under System & App Protection Override";
 
-pub(super) struct MacLocker {
-    /// Who the note says it was.
-    pub who: String,
-}
+pub(super) struct MacLocker;
 
 impl Locker for MacLocker {
     fn can(&self) -> Lockable {
@@ -61,7 +58,7 @@ impl Locker for MacLocker {
 
     fn hold(&self, report: &Report, over: &Over) -> Result<()> {
         ensure!(!is_input_secure(), SECURE);
-        let note = Note::show(&self.who)?;
+        let note = Note::show(report.who)?;
         if over.is_over() {
             return Ok(());
         }

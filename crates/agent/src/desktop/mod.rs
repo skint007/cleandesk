@@ -73,7 +73,7 @@ use cleandesk_proto::InputEvent;
 pub use clipboard::Clipboard;
 pub(crate) use clipboard::ClipboardBackend;
 pub use input_lock::InputLock;
-use marks::Marks;
+pub(crate) use marks::Marks;
 pub(crate) use native_corner::Corner;
 pub use screens::Screens;
 pub(crate) use screens::{ScreenId, ScreensBackend};
@@ -195,16 +195,24 @@ pub enum Answer {
     Always,
 }
 
-/// An open session with the screen and input devices. Dropping `input` ends it.
+/// The open screen and input devices. Belongs to all sessions together, see [`crate::shared`]. Dropping it ends it.
 pub struct Desktop {
     pub frames: Frames,
     pub input: mpsc::Sender<InputEvent>,
     pub clipboard: Clipboard,
     pub screens: Screens,
-    /// Shows something on top of the selected screen.
-    pub marks: Marks,
+    /// Makes a layer on top of the selected screen, for what someone with this name shows there. One for each session, so
+    /// that each has its own pointer and drawings, which are gone when it is dropped.
+    pub marks: Box<dyn Fn(&str) -> Marks + Send + Sync>,
     /// Of the computer's own keyboard and mouse.
     pub lock: InputLock,
+}
+
+impl Desktop {
+    /// Whether it has ended by itself. Whoever still has it notices that soon.
+    pub(crate) fn is_over(&self) -> bool {
+        self.input.is_closed() || self.frames.has_changed().is_err()
+    }
 }
 
 /// A picture with even dimensions and 4 bytes per pixel, rows packed without padding.
@@ -283,11 +291,11 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub async fn open(&self, caller: &Caller) -> Result<Desktop> {
+    pub async fn open(&self) -> Result<Desktop> {
         match self {
-            Self::Native => native::open(caller).await,
+            Self::Native => native::open().await,
             Self::TestPattern { input, keyboard, phone, .. } => {
-                Ok(test_pattern::open(input.clone(), keyboard.clone(), phone.clone(), caller))
+                Ok(test_pattern::open(input.clone(), keyboard.clone(), phone.clone()))
             }
         }
     }

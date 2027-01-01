@@ -44,7 +44,7 @@ const LATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long an approval that needs nobody can still take after the viewer has left.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub async fn open(caller: &Caller) -> Result<Desktop> {
+pub async fn open() -> Result<Desktop> {
     let Approved { remote, screencast, guard, portal_clipboard, granted } = approved().await?;
     let session = guard.0.clone();
     let mut targets: Vec<Target> = granted.streams().iter().map(Target::new).collect();
@@ -63,10 +63,14 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     screens_backend.report(targets.iter().map(|target| (target.id(), target.screen())).collect());
     let (frame_tx, frames) = frame_channel();
     let positions: Vec<_> = targets.iter().map(|target| (target.id(), target.position)).collect();
-    let marks = marks::start(caller.who().to_owned(), {
-        let screens = screens_backend.clone();
-        let all = positions.clone();
-        move || Ok(Overlay::new(Layers::open(&all, move || screens.shown())?))
+    let marks = Box::new({
+        let (screens, all) = (screens_backend.clone(), positions.clone());
+        move |who: &str| {
+            let (screens, all) = (screens.clone(), all.clone());
+            marks::start(who.to_owned(), move || {
+                Ok(Overlay::new(Layers::open(&all, move || screens.shown())?))
+            })
+        }
     });
     let outline = Outline::start({
         let (screens, runtime) = (screens_backend.clone(), tokio::runtime::Handle::current());
@@ -90,7 +94,7 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
         run(&remote, &session, &targets, capture, shown, input_rx).await;
         drop(guard);
     });
-    let lock = InputLock::new(LinuxLocker { who: caller.who().to_owned() });
+    let lock = InputLock::new(LinuxLocker);
     Ok(Desktop { frames, input, clipboard, screens, marks, lock })
 }
 

@@ -50,7 +50,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
 /// macOS sends the first picture right away, even if nothing on the screen moves.
 const FIRST_FRAME: Duration = Duration::from_secs(5);
 
-pub async fn open(caller: &Caller) -> Result<Desktop> {
+pub async fn open() -> Result<Desktop> {
     if !CGPreflightScreenCaptureAccess() {
         // A running program does not notice being allowed. Let launchd start a new one.
         std::thread::spawn(|| {
@@ -74,9 +74,13 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     let (capturing, capture_ended) = oneshot::channel::<()>();
     let (screens, backend) = Screens::new(Some(CGMainDisplayID().into()));
     let screen_for_input = backend.clone();
-    let marks = marks::start(caller.who().to_owned(), {
+    let marks = Box::new({
         let screens = backend.clone();
-        move || Ok(Overlay::new(move || shown_display(&screens).map(|display| CGDisplayBounds(display))))
+        move |who: &str| {
+            let screens = screens.clone();
+            let area = move || shown_display(&screens).map(|display| CGDisplayBounds(display));
+            marks::start(who.to_owned(), move || Ok(Overlay::new(area)))
+        }
     });
     std::thread::Builder::new().name("capture".into()).spawn(move || {
         let _awake = awake;
@@ -103,7 +107,7 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     })?;
     let (clipboard, backend) = Clipboard::new();
     polled_clipboard::start(backend);
-    let lock = InputLock::new(MacLocker { who: caller.who().to_owned() });
+    let lock = InputLock::new(MacLocker);
     Ok(Desktop { frames, input, clipboard, screens, marks, lock })
 }
 
