@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,6 +76,8 @@ enum Command {
         #[arg(long)]
         log_file: Option<PathBuf>,
     },
+    /// Print the licences of everything that is built into CleanDesk
+    Licences,
     /// Run the agent as a service from now on. Needs an administrator
     #[cfg(windows)]
     Install,
@@ -117,6 +120,10 @@ fn main() -> Result<()> {
         Command::Start => {
             ensure!(cleandesk_service::start()?, "this computer is not set up to be controlled");
             println!("The CleanDesk agent is running.");
+            return Ok(());
+        }
+        Command::Licences => {
+            std::io::stdout().write_all(include_bytes!("../../../THIRD-PARTY-LICENCES.txt"))?;
             return Ok(());
         }
         #[cfg(target_os = "macos")]
@@ -257,7 +264,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Install | Command::Uninstall | Command::Service => unreachable!("handled in main"),
         #[cfg(target_os = "macos")]
         Command::InfoPlist => unreachable!("handled in main"),
-        Command::Start | Command::Chat | Command::Call => unreachable!("handled in main"),
+        Command::Start | Command::Licences | Command::Chat | Command::Call => unreachable!("handled in main"),
     }
     Ok(())
 }

@@ -34,6 +34,24 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo deny --locked check advisories sources
 
+  # That THIRD-PARTY-LICENCES.txt fits Cargo.lock.
+  licences:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      # The version that packaging/licences/generate.py asks for. The one in Arch can be another.
+      URL: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+      SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    steps:
+      - run: pacman -Sy --noconfirm archlinux-keyring
+      - run: pacman -Su --noconfirm git python rust
+      - uses: actions/checkout@v4
+      - run: |
+          curl -fsSLo /tmp/cargo-about.tar.gz "$URL"
+          echo "$SHA256  /tmp/cargo-about.tar.gz" | sha256sum -c
+          tar -xzf /tmp/cargo-about.tar.gz -C /usr/local/bin --strip-components 1 --wildcards '*/cargo-about'
+      - run: packaging/licences/generate.py --check
+
   # What only runs there. The viewer's tests use a fake desktop, which is the same everywhere.
   windows:
     runs-on: windows-latest

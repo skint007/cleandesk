@@ -1,0 +1,29 @@
+# For `cargo about`, which generate.py runs. It fails if a library has none of these licences.
+# If a library offers several, the first one here counts. Apache-2.0 comes first, because one copy of it does for all
+# libraries, while the others want the copyright lines of each.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-gnu",
+    "x86_64-unknown-linux-gnu",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# Only the folder of each library itself. All the files of the video encoder would take minutes. generate.py finds
+# what is deeper.
+max-depth = 1

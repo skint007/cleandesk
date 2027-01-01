@@ -11,7 +11,7 @@ use cleandesk_proto::{
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, vec2};
 use tokio::sync::oneshot;
 
-use super::{App, Dialog, Link, last_seen, now};
+use super::{App, Dialog, LICENCES, Link, last_seen, now};
 use crate::icons::{self, Icon};
 use crate::shortcuts::Shortcuts;
 use crate::theme::{Palette, medium};
@@ -228,7 +228,13 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     ui.label(RichText::new(version()).small().weak());
-                    // Whoever gets the program has to be able to read it.
+                });
+                // Whoever gets the program has to be able to read them.
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    if ui.link(RichText::new("Licences").small()).clicked() {
+                        self.dialog = Some(Dialog::Licences(LICENCES.lines().collect()));
+                    }
                     if ui.link(RichText::new("Font licence").small()).clicked() {
                         self.dialog = Some(Dialog::FontLicence);
                     }

@@ -1,0 +1,19 @@
+Copyright The Rust Project Developers (see https://thanks.rust-lang.org)
+Copyright 2014 Alex Crichton
+Copyright 2019 The Crossbeam Project Developers
+Licensed under the Apache License, Version 2.0, or the MIT license, at your
+option.
+
+The same goes for these libraries inside it: addr2line, adler2, cfg-if, gimli,
+hashbrown, libc, miniz_oxide, object, rustc-demangle and the bindings for
+Windows. memchr is under the MIT license, Copyright (c) 2015 Andrew Gallant.
+The Apache License and that of memchr are further down, with the other
+libraries.
+
+compiler-builtins: Copyright 2003-2019 University of Illinois at
+Urbana-Champaign. Licensed under the Apache License, Version 2.0, with the LLVM
+exception below. Its mathematical functions come from libm, whose notice is
+further down as well.
+
+The tables for Unicode: Copyright 1991-2024 Unicode, Inc. Licensed under the
+Unicode License below.
