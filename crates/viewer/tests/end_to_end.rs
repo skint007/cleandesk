@@ -24,6 +24,7 @@ use cleandesk_viewer::sound::Source;
 use cleandesk_viewer::voice::Line;
 use cleandesk_viewer::{Settings, Wake};
 use tokio::net::TcpListener;
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -323,10 +324,13 @@ async fn unsharing_stops_a_connection_that_is_being_prepared() {
     assert!(refused.contains("no longer in the directory"), "{refused}");
 }
 
+/// The side of the server. It ends when the sender is dropped, and the agent hears that we are there until then.
+type Connection = (OwnedReadHalf, mpsc::Sender<ServerToAgent>);
+
 /// An agent with a server that says only what the test wants.
 struct Puppet {
     /// Each connection of the agent, and the address where it waits for viewers.
-    logins: mpsc::UnboundedReceiver<(String, net::Halves)>,
+    logins: mpsc::UnboundedReceiver<(String, Connection)>,
     agent: AbortHandle,
     _config: tempfile::TempDir,
 }
@@ -344,15 +348,21 @@ impl Puppet {
             always_allowed: Vec::new(),
         };
         let (logins_tx, logins) = mpsc::unbounded_channel();
-        tokio::spawn(net::listen(listener, DIRECTORY_VERSION, move |login, mut halves: net::Halves, _| {
-            let logins = logins_tx.clone();
-            async move {
-                let Login::Agent { address, .. } = login else { panic!("not an agent") };
-                write_msg(&mut halves.1, &LoginReply::Agent).await?;
-                let _ = logins.send((address, halves));
-                Ok(())
-            }
-        }));
+        tokio::spawn(net::listen(
+            listener,
+            DIRECTORY_VERSION,
+            move |login, (reader, mut writer): net::Halves, _| {
+                let logins = logins_tx.clone();
+                async move {
+                    let Login::Agent { address, .. } = login else { panic!("not an agent") };
+                    write_msg(&mut writer, &LoginReply::Agent).await?;
+                    let (tx, queue) = mpsc::channel(16);
+                    net::spawn_writer(writer, queue, ServerToAgent::Ping);
+                    let _ = logins.send((address, (reader, tx)));
+                    Ok(())
+                }
+            },
+        ));
         let backend = Backend::TestPattern {
             answer: Answer::No,
             input: mpsc::unbounded_channel().0,
@@ -411,8 +421,8 @@ async fn a_change_to_asking_first_counts_for_who_is_just_connecting() {
             };
             for event in events {
                 match event {
-                    Says(access) => write_msg(&mut server.1, &ServerToAgent::Access(access)).await.unwrap(),
-                    Offer => write_msg(&mut server.1, &offer(1)).await.unwrap(),
+                    Says(access) => server.1.send(ServerToAgent::Access(access)).await.unwrap(),
+                    Offer => server.1.send(offer(1)).await.unwrap(),
                     ConnectsAgain => {
                         drop(server);
                         server = puppet.logins.recv().await.unwrap().1;
@@ -420,7 +430,7 @@ async fn a_change_to_asking_first_counts_for_who_is_just_connecting() {
                 }
             }
             // Once it confirms another one, it has heard everything before that.
-            write_msg(&mut server.1, &offer(2)).await.unwrap();
+            server.1.send(offer(2)).await.unwrap();
             let confirmed = async {
                 loop {
                     let msg = read_msg(&mut server.0, CONTROL_LIMIT).await.unwrap();
