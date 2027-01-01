@@ -6,7 +6,7 @@
     <key>CFBundleName</key><string>CleanDesk Agent</string>
     <key>CFBundleExecutable</key><string>cleandesk-agent</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.7.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSDesktopFolderUsageDescription</key><string>Lets the person who is connected copy files.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>Lets the person who is connected copy files.</string>
