@@ -393,3 +393,47 @@ fn draw(width: usize, height: usize, step: usize) -> Frame {
     }
     Frame { screen: 0, width, height, bgra }
 }
+
+#[cfg(test)]
+mod tests {
+    use cleandesk_proto::{Mark, MarkColor, Shape};
+
+    use super::*;
+    use crate::desktop::Marks;
+
+    #[tokio::test]
+    async fn whoever_leaves_only_takes_their_own_marks_along() {
+        let mut desktop = open(mpsc::unbounded_channel().0, OwnKeyboard::default(), OwnPhone::default());
+        let (anna, ben) = ((desktop.marks)("Anna"), (desktop.marks)("Ben"));
+        let position = |x: u32, y: u32| ((x * 65535 / 1279) as u16, (y * 65535 / 719) as u16);
+        // Where no square moves by.
+        let draw = |marks: &Marks, y| {
+            let (color, at) = (MarkColor::Blue, position(400, y));
+            marks.send(Mark::Start { shape: Shape::Line, color, fades: false, at });
+            marks.send(Mark::Extend(vec![position(560, y)]));
+        };
+        draw(&anna, 600);
+        draw(&ben, 200);
+        let mut shows = async |expected: [bool; 2]| {
+            let wait = desktop.frames.wait_for(|frame| {
+                let is_blue = |y: usize| {
+                    frame.as_ref().is_some_and(|frame| {
+                        let pixel = &frame.bgra[(y * 1280 + 480) * 4..][..3];
+                        pixel[0] > 180 && pixel[1] > 100
+                    })
+                };
+                [600, 200].map(is_blue) == expected
+            });
+            let found = tokio::time::timeout(Duration::from_secs(20), wait).await;
+            assert!(found.is_ok(), "never {expected:?}");
+        };
+        shows([true, true]).await;
+        // Each only removes their own.
+        ben.send(Mark::Clear);
+        shows([true, false]).await;
+        draw(&ben, 200);
+        shows([true, true]).await;
+        drop(anna);
+        shows([false, true]).await;
+    }
+}
