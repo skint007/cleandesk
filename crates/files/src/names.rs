@@ -43,6 +43,13 @@ pub(crate) fn write(name: &OsStr) -> String {
 /// The path that [`write`] has written.
 pub(crate) fn parse(text: &str) -> Result<PathBuf> {
     const INVALID: &str = "this is not a valid path";
+    if !text.contains(MARK) {
+        return Ok(text.into());
+    }
+    // Windows leaves out dots and spaces at the end of a name, and would open the one without them.
+    if cfg!(windows) && text.split(['\\', '/']).any(|name| name.ends_with(['.', ' '])) {
+        bail!("Windows cannot open a name with a dot or space at its end");
+    }
     let mut parts = text.split(MARK);
     let mut path = OsString::from(parts.next().unwrap_or_default());
     for part in parts {
@@ -124,6 +131,10 @@ mod tests {
             let name = OsString::from_wide(wide);
             assert_eq!(write(&name), text);
             assert_eq!(parse(text).unwrap().as_os_str(), name);
+        }
+        // Windows would open another one.
+        for text in ["C:\\\x00800.", "C:\\\x00800 \\a", "C:\\\x00800\\a."] {
+            assert!(parse(text).is_err(), "{text:?}");
         }
     }
 

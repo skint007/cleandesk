@@ -1,7 +1,6 @@
 use std::fs;
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::task::Poll;
 use std::time::UNIX_EPOCH;
 
@@ -102,8 +101,30 @@ async fn an_interrupted_file_is_removed() {
     assert_eq!(names(to.path()), ["complete"]);
 }
 
-/// Cancels a transfer at every point where it waits, both while a step is still running on another thread and when it
-/// is over but nobody has taken the result.
+/// Windows does not allow that while the file is open.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_interrupted_file_is_removed_from_a_folder_with_a_new_name() {
+    let dir = dir();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    fs::create_dir(&old).unwrap();
+    let (mut here, mut there) = duplex(1000);
+    let receiving = tokio::spawn({
+        let old = old.clone();
+        async move { receive(old, &mut there, |_| ()).await }
+    });
+    write_msg(&mut here, &FileMsg::File { name: "a".into(), modified: None }).await.unwrap();
+    while names(&old).is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fs::rename(&old, &new).unwrap();
+    drop(here);
+    assert!(receiving.await.unwrap().is_err());
+    assert_eq!(names(&new), [""; 0]);
+}
+
+/// Cancels a transfer at every step on another thread, both before it runs and when it is over but nobody has taken
+/// the result.
 #[test]
 fn a_cancelled_transfer_leaves_only_complete_files() {
     let contents = vec![7; 5000];
@@ -119,49 +140,51 @@ fn a_cancelled_transfer_leaves_only_complete_files() {
         FileMsg::End,
         FileMsg::Done { note: None },
     ];
-    for while_running in [true, false] {
-        let mut cancelled = 0;
-        loop {
+    // Checking the folder, one for the folder, three for "a" and four for "b".
+    const STEPS: usize = 9;
+    for before_step in [true, false] {
+        for cancelled in 0..=STEPS {
             let to = dir();
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+            // With a single thread for the disk, we can tell when it gets to a step.
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).build().unwrap();
             let finished = runtime.block_on(async {
                 let (mut here, mut there) = duplex(1 << 20);
                 for msg in &msgs {
                     write_msg(&mut here, msg).await.unwrap();
                 }
-                let mut receiving = pin!(receive(to.path().to_owned(), &mut there, |_| ()));
-                let mut left = cancelled;
-                poll_fn(|cx| {
-                    if !while_running && left == 0 {
-                        return Poll::Ready(false);
-                    }
-                    if let Poll::Ready(result) = receiving.as_mut().poll(cx) {
+                let mut receiving = Box::pin(receive(to.path().to_owned(), &mut there, |_| ()));
+                for step in 0.. {
+                    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+                    tokio::task::spawn_blocking(move || wait.recv());
+                    if let Poll::Ready(result) = poll_fn(|cx| Poll::Ready(receiving.as_mut().poll(cx))).await
+                    {
                         result.unwrap();
-                        return Poll::Ready(true);
+                        return true;
                     }
-                    if left == 0 {
-                        return Poll::Ready(false);
+                    if before_step && step == cancelled {
+                        drop(receiving);
+                        drop(go_on);
+                        return false;
                     }
-                    left -= 1;
-                    Poll::Pending
-                })
-                .await
+                    drop(go_on);
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                    if step == cancelled {
+                        return false;
+                    }
+                }
+                unreachable!()
             });
+            assert_eq!(finished, cancelled == STEPS);
             // Waits for what is still running.
             drop(runtime);
             for folder in [to.path().to_owned(), to.path().join("folder")] {
                 for name in names(&folder).iter().filter(|name| *name != "folder") {
-                    assert!(["a", "b"].contains(&&**name), "{name} is left after {cancelled} steps");
+                    assert!(["a", "b"].contains(&&**name), "{name} is left after step {cancelled}");
                     assert_eq!(fs::read(folder.join(name)).unwrap(), contents);
                 }
             }
-            if finished {
-                break;
-            }
-            cancelled += 1;
         }
-        // The transfer has more steps than this on other threads.
-        assert!(cancelled >= 8, "{cancelled}");
     }
 }
 

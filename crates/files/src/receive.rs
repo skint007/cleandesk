@@ -173,18 +173,51 @@ struct Incoming {
     modified: Option<i64>,
 }
 
-struct Temporary(PathBuf);
+struct Temporary {
+    path: PathBuf,
+    /// Still leads there after someone has renamed the folder, which Windows does not allow meanwhile.
+    #[cfg(unix)]
+    folder: Option<std::os::fd::OwnedFd>,
+}
 
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        remove(&self.0);
+impl Temporary {
+    fn create(folder: &Path) -> std::io::Result<(File, Self)> {
+        let path = folder.join(format!(".cleandesk-{}.part", Secret::generate().expose()));
+        // Not possible if we may only write there.
+        #[cfg(unix)]
+        let folder = {
+            use rustix::fs::{Mode, OFlags};
+            rustix::fs::open(folder, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()
+        };
+        let file = File::create_new(&path)?;
+        let temporary = Self {
+            path,
+            #[cfg(unix)]
+            folder,
+        };
+        Ok((file, temporary))
+    }
+
+    fn remove(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let (Some(folder), Some(name)) = (&self.folder, self.path.file_name()) {
+            return Ok(rustix::fs::unlinkat(folder, name, rustix::fs::AtFlags::empty())?);
+        }
+        std::fs::remove_file(&self.path)
     }
 }
 
-/// Keeps trying for two seconds, because on Windows, another program such as a virus scanner can be in the way.
-fn remove(path: &Path) {
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        insist(|| self.remove());
+    }
+}
+
+/// Keeps trying to delete a file for two seconds, because on Windows, another program such as a virus scanner can be
+/// in the way.
+fn insist(remove: impl Fn() -> std::io::Result<()>) {
     for _ in 0..20 {
-        match std::fs::remove_file(path) {
+        match remove() {
             Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
             _ => return,
         }
@@ -193,11 +226,10 @@ fn remove(path: &Path) {
 
 impl Incoming {
     fn create(folder: PathBuf, name: &str, modified: Option<i64>) -> Result<Self> {
-        let path = folder.join(format!(".cleandesk-{}.part", Secret::generate().expose()));
-        let file = File::create_new(&path)
+        let (file, temporary) = Temporary::create(&folder)
             .with_context(|| format!("could not save anything in {}", folder.display()))?;
         let name = safe_name(name, cfg!(windows));
-        Ok(Self { file, temporary: Temporary(path), folder, name, modified })
+        Ok(Self { file, temporary, folder, name, modified })
     }
 
     fn write(&mut self, data: &[u8]) -> Result<()> {
@@ -213,9 +245,9 @@ impl Incoming {
             let _ = file.set_modified(modified);
         }
         drop(file);
-        with_free_name(&folder, &name, |path| rename_new(&temporary.0, path))
+        with_free_name(&folder, &name, |path| rename_new(&temporary.path, path))
             // Some network folders cannot do that, and Windows not with very long paths.
-            .or_else(|_| rename_in_steps(&temporary.0, &folder, &name))
+            .or_else(|_| rename_in_steps(&temporary.path, &folder, &name))
     }
 }
 
@@ -294,7 +326,7 @@ fn rename_in_steps(from: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
     if let Err(e) = std::fs::rename(from, &path) {
         // Unless someone else has put something there.
         if std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_file() && found.len() == 0) {
-            remove(&path);
+            insist(|| std::fs::remove_file(&path));
         }
         return Err(e).with_context(|| format!("could not save {}", path.display()));
     }
@@ -446,7 +478,7 @@ mod tests {
             move || drop(open)
         };
         std::thread::scope(|scope| {
-            let removing = scope.spawn(|| remove(&path));
+            let removing = scope.spawn(|| insist(|| std::fs::remove_file(&path)));
             std::thread::sleep(Duration::from_millis(300));
             allow();
             removing.join().unwrap();
