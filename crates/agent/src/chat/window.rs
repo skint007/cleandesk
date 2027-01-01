@@ -31,14 +31,22 @@ pub(crate) const START_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ToWindow {
     Show(Message),
-    /// Others are connected now. If somebody has come, nothing of what is there may stay except for the messages with
-    /// these numbers, because they can see this window too.
+    /// Others are connected now.
     People {
         people: Vec<Participant>,
-        keep: Option<Vec<u32>>,
+        keep: Option<Keep>,
     },
     /// Someone wants to see the window that is already open.
     Front,
+}
+
+/// What may stay when somebody has come, because they can see this window too.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Keep {
+    /// The numbers of messages that nobody has seen yet.
+    pub others: Vec<u32>,
+    /// How many messages the window had sent before that. What it has sent since was for whoever has come as well.
+    pub own: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +112,7 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
                     history: History::default(),
                     is_cut: false,
                     panel: Panel::default(),
+                    written: 0,
                     inbox,
                     said,
                     raised: !start.front,
@@ -140,6 +149,8 @@ struct App {
     /// Something was there that somebody who came later must not read.
     is_cut: bool,
     panel: Panel,
+    /// Counts what was written in this window, see [`Keep::own`].
+    written: u32,
     inbox: Receiver<ToWindow>,
     said: mpsc::UnboundedSender<FromWindow>,
     /// It is above all other windows until someone looks at it.
@@ -147,6 +158,22 @@ struct App {
 }
 
 impl App {
+    fn write(&mut self, text: ChatText) {
+        self.written = self.written.wrapping_add(1);
+        let _ = self.said.send(FromWindow::Wrote(text.clone()));
+        let state = cleandesk_chat::State::Shown;
+        self.history.add(Message { id: self.written, own: true, by: None, text, state });
+    }
+
+    fn change_people(&mut self, people: Vec<Participant>, keep: Option<Keep>) {
+        self.people = people;
+        if let Some(Keep { others, own }) = keep {
+            let before = self.history.iter().count();
+            self.history.keep(&others, own);
+            self.is_cut |= self.history.iter().count() < before;
+        }
+    }
+
     fn add(&mut self, message: Message) {
         if !message.own {
             let _ = self.said.send(FromWindow::Shown(message.id));
@@ -167,13 +194,8 @@ impl eframe::App for App {
                     self.add(message);
                 }
                 ToWindow::People { people, keep } => {
-                    self.people = people;
+                    self.change_people(people, keep);
                     ctx.send_viewport_cmd(ViewportCommand::Title(title(&self.people)));
-                    if let Some(keep) = keep {
-                        let before = self.history.iter().count();
-                        self.history.keep(&keep);
-                        self.is_cut |= self.history.iter().count() < before;
-                    }
                 }
                 ToWindow::Front => {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -209,10 +231,43 @@ impl eframe::App for App {
         let show = |ui: &mut egui::Ui| self.panel.show(ui, hint.as_deref(), "", &self.history, true);
         let sent = egui::CentralPanel::default().show(ui, show).inner;
         if let Some(text) = sent {
-            let _ = self.said.send(FromWindow::Wrote(text.clone()));
-            let state = cleandesk_chat::State::Shown;
-            self.history.add(Message { id: 0, own: true, by: None, text, state });
+            self.write(text);
             ui.ctx().request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_sent_to_somebody_who_has_just_come_stays() {
+        let (said, mut sent) = mpsc::unbounded_channel();
+        let mut app = App {
+            people: Vec::new(),
+            history: History::default(),
+            is_cut: false,
+            panel: Panel::default(),
+            written: 0,
+            inbox: std::sync::mpsc::channel().1,
+            said,
+            raised: false,
+        };
+        let texts = |app: &App| app.history.iter().map(|m| m.text.as_str().to_owned()).collect::<Vec<_>>();
+        // From a window before this one.
+        let text = ChatText::from("old".to_owned());
+        app.add(Message { id: 0, own: true, by: None, text, state: cleandesk_chat::State::Shown });
+        for text in ["before", "after"] {
+            app.write(ChatText::from(text.to_owned()));
+        }
+        assert_eq!(std::iter::from_fn(|| sent.try_recv().ok()).count(), 2);
+        app.change_people(Vec::new(), None);
+        assert_eq!(texts(&app), ["old", "before", "after"]);
+        // The agent had only got the first one when somebody came.
+        app.change_people(Vec::new(), Some(Keep { others: Vec::new(), own: 1 }));
+        assert_eq!((texts(&app), app.is_cut), (vec!["after".to_owned()], true));
+        app.change_people(Vec::new(), Some(Keep { others: Vec::new(), own: 2 }));
+        assert!(texts(&app).is_empty());
     }
 }

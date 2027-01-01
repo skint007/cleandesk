@@ -100,9 +100,12 @@ impl History {
         }
     }
 
-    /// Forgets all but those from others that have one of these numbers.
-    pub fn keep(&mut self, ids: &[u32]) {
-        self.messages.retain(|message| !message.own && ids.contains(&message.id));
+    /// Forgets all but those from others that have one of these numbers, and our own with a higher number than `own`.
+    pub fn keep(&mut self, others: &[u32], own: u32) {
+        self.messages.retain(|message| match message.own {
+            true => message.id > own,
+            false => others.contains(&message.id),
+        });
     }
 
     /// Forgets one from the other side that nobody has seen.
