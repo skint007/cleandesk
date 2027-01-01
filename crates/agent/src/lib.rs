@@ -48,7 +48,7 @@ pub(crate) struct Offer {
     pub person: PersonId,
     /// Their name.
     pub viewer: String,
-    /// What the server says. Ask [`Door::asks`] what counts.
+    /// What the server had looked up for this offer. Ask [`Door::asks`] what counts.
     pub access: Access,
     expires: Instant,
 }

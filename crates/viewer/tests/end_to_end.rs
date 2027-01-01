@@ -323,6 +323,129 @@ async fn unsharing_stops_a_connection_that_is_being_prepared() {
     assert!(refused.contains("no longer in the directory"), "{refused}");
 }
 
+/// An agent with a server that says only what the test wants.
+struct Puppet {
+    /// Each connection of the agent, and the address where it waits for viewers.
+    logins: mpsc::UnboundedReceiver<(String, net::Halves)>,
+    agent: AbortHandle,
+    _config: tempfile::TempDir,
+}
+
+impl Puppet {
+    /// Says no to everyone that it has to ask about.
+    async fn new() -> Self {
+        let config_dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = cleandesk_agent::Config {
+            server: listener.local_addr().unwrap().to_string(),
+            id: "pc".into(),
+            key: Secret::generate(),
+            ask_first: false,
+            always_allowed: Vec::new(),
+        };
+        let (logins_tx, logins) = mpsc::unbounded_channel();
+        tokio::spawn(net::listen(listener, DIRECTORY_VERSION, move |login, mut halves: net::Halves, _| {
+            let logins = logins_tx.clone();
+            async move {
+                let Login::Agent { address, .. } = login else { panic!("not an agent") };
+                write_msg(&mut halves.1, &LoginReply::Agent).await?;
+                let _ = logins.send((address, halves));
+                Ok(())
+            }
+        }));
+        let backend = Backend::TestPattern {
+            answer: Answer::No,
+            input: mpsc::unbounded_channel().0,
+            tray: mpsc::unbounded_channel().0,
+            keyboard: OwnKeyboard::default(),
+            phone: OwnPhone::default(),
+        };
+        let path = config_dir.path().join("agent.json");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = tokio::spawn(cleandesk_agent::run(config, path, ready(listener), backend)).abort_handle();
+        Self { logins, agent, _config: config_dir }
+    }
+}
+
+impl Drop for Puppet {
+    fn drop(&mut self) {
+        self.agent.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_asking_first_counts_for_who_is_just_connecting() {
+    use Access::{Ask, Unattended};
+
+    enum Event {
+        Says(Access),
+        /// A viewer gets a ticket, and the server had looked up by then that nobody is asked.
+        Offer,
+        ConnectsAgain,
+    }
+    use Event::{ConnectsAgain, Offer, Says};
+
+    let cases = [
+        ("no change", vec![Says(Unattended), Offer], true),
+        ("the offer is first at login", vec![Offer, Says(Unattended)], true),
+        ("the change is last", vec![Says(Unattended), Offer, Says(Ask)], false),
+        ("the change overtakes the offer", vec![Says(Unattended), Says(Ask), Offer], false),
+        ("changed back", vec![Says(Unattended), Offer, Says(Ask), Says(Unattended)], true),
+        ("nothing said yet", vec![Offer], false),
+        ("connected again, nothing said yet", vec![Says(Unattended), Offer, ConnectsAgain], false),
+        ("changed meanwhile", vec![Says(Unattended), Offer, ConnectsAgain, Says(Ask)], false),
+        ("not changed meanwhile", vec![Says(Unattended), Offer, ConnectsAgain, Says(Unattended)], true),
+    ];
+    // All at once, because connecting again takes a second.
+    let cases = cases.map(|(name, events, gets_in)| {
+        let prepared = tokio::spawn(async move {
+            let mut puppet = Puppet::new().await;
+            let (address, mut server) = puppet.logins.recv().await.unwrap();
+            let ticket = Secret::generate();
+            let offer = |offer| ServerToAgent::Offer {
+                offer,
+                ticket: if offer == 1 { ticket.clone() } else { Secret::generate() },
+                person: "guest".into(),
+                viewer: "guest".into(),
+                access: Unattended,
+            };
+            for event in events {
+                match event {
+                    Says(access) => write_msg(&mut server.1, &ServerToAgent::Access(access)).await.unwrap(),
+                    Offer => write_msg(&mut server.1, &offer(1)).await.unwrap(),
+                    ConnectsAgain => {
+                        drop(server);
+                        server = puppet.logins.recv().await.unwrap().1;
+                    }
+                }
+            }
+            // Once it confirms another one, it has heard everything before that.
+            write_msg(&mut server.1, &offer(2)).await.unwrap();
+            let confirmed = async {
+                loop {
+                    let msg = read_msg(&mut server.0, CONTROL_LIMIT).await.unwrap();
+                    if matches!(msg, AgentToServer::OfferReady { offer: 2 }) {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), confirmed).await.unwrap();
+            (puppet, server, address, ticket)
+        });
+        (name, prepared, gets_in)
+    });
+    for (name, prepared, gets_in) in cases {
+        let (_puppet, _server, address, ticket) = prepared.await.unwrap();
+        let session = Session::open(address, ticket, String::new(), wake());
+        if gets_in {
+            until(name, || session.phase() == Phase::Active).await;
+        } else {
+            let reason = ended(&session).await;
+            assert!(reason.contains("declined"), "{name}: {reason}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn guests_cannot_change_the_directory() {
     let world = world(Access::Ask, Answer::No).await;
