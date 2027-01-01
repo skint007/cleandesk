@@ -38,7 +38,7 @@ pub(super) async fn show(mut tray: Tray) {
     while tray.status.changed().await.is_ok() {
         let status = tray.status.borrow_and_update().clone();
         let change = |icon: &mut TrayIcon| {
-            icon.status = without_new(&icon.status, status.clone());
+            icon.status = without_gone(&icon.status, &status);
         };
         if handle.update(change).await.is_none() || handle.update(|icon| icon.status = status).await.is_none()
         {
@@ -122,11 +122,12 @@ impl ksni::Tray for TrayIcon {
     }
 }
 
-/// What to show first. Whoever is gone goes before somebody else comes, because in a menu that keeps its shape, the library
+/// What to show first. Whoever is gone goes before anything else changes, because in a menu that keeps its shape, the library
 /// takes each entry for the one that was in its place. See also [`identity`].
-fn without_new(before: &Status, mut now: Status) -> Status {
-    now.connected.retain(|person| before.connected.contains(person));
-    now
+fn without_gone(before: &Status, now: &Status) -> Status {
+    let mut first = before.clone();
+    first.connected.retain(|person| now.connected.contains(person));
+    first
 }
 
 /// What tells entries with the same label apart. Otherwise, a click on somebody who has just left could count for somebody
@@ -166,8 +167,8 @@ mod tests {
         let connected = vec![person(7, "Anna"), Connected { session: 9, ..person(0, "Anna") }];
         let status = Status { online: true, connected, ..Status::default() };
         let next = vec![status.connected[1].clone(), person(10, "Ben")];
-        let first = without_new(&status, Status { connected: next, ..status.clone() });
-        assert_eq!(first.connected, status.connected[1..]);
+        let first = without_gone(&status, &Status { connected: next, calling: true, ..status.clone() });
+        assert_eq!(first, Status { connected: status.connected[1..].to_vec(), ..status.clone() });
         let icon = TrayIcon { status, choices: tokio::sync::mpsc::unbounded_channel().0 };
         let entries = icon.menu().into_iter().filter_map(|item| match item {
             MenuItem::Standard(item) if item.label == "Disconnect Anna" => Some(item.accessible_desc),
