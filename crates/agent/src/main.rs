@@ -224,6 +224,8 @@ async fn run(cli: Cli) -> Result<()> {
                     added?;
                 }
             }
+            // The agent can be just saving what someone has chosen, and starting it again would end that.
+            drop(Config::lock(&path)?);
             setup::start()?;
             println!("The CleanDesk agent is running and will start with your desktop.");
         }

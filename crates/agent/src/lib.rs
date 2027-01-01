@@ -269,7 +269,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
         key: config.key.clone(),
         os: os_name(),
         address: address.to_owned(),
-        locked: agent.door.is_locked(),
+        locked: agent.door.is_locked().await?,
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let (reply, (mut reader, writer)) = net::ask(&config.server, DIRECTORY_VERSION, &login).await?;

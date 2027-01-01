@@ -76,9 +76,17 @@ impl Door {
         &self.config
     }
 
-    /// Whether someone here chose to be asked, which nobody else can take back.
-    pub fn is_locked(&self) -> bool {
-        self.status.borrow().locked
+    /// Whether someone here chose to be asked, for telling the server at a login. Tries to save it first, like
+    /// everything that the server hears of.
+    pub async fn is_locked(self: &Arc<Self>) -> Result<bool> {
+        let door = self.clone();
+        let save = move || {
+            let mut saved = lock(&door.saved);
+            let new = door.chosen();
+            door.save(&mut saved, &new);
+            new.ask_first
+        };
+        Ok(tokio::task::spawn_blocking(save).await?)
     }
 
     /// Whether someone here has to allow it when `person` connects, given what the server says is set. Can change at
@@ -287,7 +295,7 @@ impl Door {
     /// while we were logging in. The connection counts as usable until the result is dropped.
     pub fn online(&self, connection: mpsc::Sender<AgentToServer>) -> Online<'_> {
         let mut server = lock(&self.server);
-        let choice = self.is_locked().then_some(Access::Ask);
+        let choice = self.status.borrow().locked.then_some(Access::Ask);
         *server = Server { connection: Some(connection), choice, said: None };
         self.status.send_modify(|status| status.online = true);
         drop(server);
@@ -473,14 +481,18 @@ mod tests {
         let test = async {
             // Until it has nothing left to do.
             while !matches!(server.recv().await, Some(AgentToServer::AlwaysAllowed(_))) {}
-            door.choose(Ask);
+            // On another thread, so that the time limit works if this waits after all.
+            let choosing = door.clone();
+            tokio::task::spawn_blocking(move || choosing.choose(Ask)).await.unwrap();
             assert!(door.asks(Unattended, &"stranger".into()));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Neither does a login say it before that.
+            let login = tokio::time::timeout(Duration::from_millis(200), door.is_locked());
+            assert!(login.await.is_err());
             // The server hears of it after that.
             assert!(!is_saved() && server.try_recv().is_err());
             drop(disk);
             assert!(matches!(server.recv().await, Some(AgentToServer::SetAccess(Ask))));
-            assert!(is_saved());
+            assert!(is_saved() && door.is_locked().await.unwrap());
         };
         // Fails instead of waiting forever.
         tokio::select! {

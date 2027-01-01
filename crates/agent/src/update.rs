@@ -452,7 +452,8 @@ async fn install(
         failed => failed,
     };
     ready.inspect_err(|_| _ = remove(&new))?;
-    while !take_over(agent, program, &unit, &new, version)? {
+    // Writes to the disk, and waits if a choice is just being saved.
+    while !tokio::task::block_in_place(|| take_over(agent, program, &unit, &new, version))? {
         nobody_connected(agent).await;
         // Someone may just be asked whether to let them in.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -707,7 +708,8 @@ mod replaced {
     async fn continue_as_new(agent: &Agent, program: &Program) -> ! {
         loop {
             nobody_connected(agent).await;
-            {
+            // Waits if a choice is just being saved.
+            tokio::task::block_in_place(|| {
                 // Held so that nobody can connect in between.
                 let active = lock(&agent.active);
                 if active.is_none()
@@ -719,7 +721,7 @@ mod replaced {
                     info!("continuing as the updated program");
                     restart(program);
                 }
-            }
+            });
             // Someone may just be asked whether to let them in.
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
