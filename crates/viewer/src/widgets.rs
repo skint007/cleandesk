@@ -10,6 +10,10 @@ use crate::theme::{Palette, medium};
 
 const ICON: f32 = 18.0;
 
+pub(crate) fn rgb([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
 pub(crate) fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(29, 98, 184))
 }

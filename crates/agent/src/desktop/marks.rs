@@ -1,11 +1,14 @@
-//! What a viewer shows on top of the screen: a pointer with their name, ripples and drawings.
+//! What the viewers show on top of the screen: a pointer with their name, ripples and drawings, each person in a color
+//! of their own.
 //!
-//! [`Scene`] knows what there is and draws it. Each platform has a [`Surface`] that puts the result on the
-//! screen in a window that clicks pass through.
+//! [`Scene`] knows what there is of one person, and [`Board`] draws them all. Each platform has a [`Surface`] that puts
+//! the result on the screen in a window that clicks pass through. One for all, because each of these windows covers the
+//! whole screen, which costs the system memory and work.
 
-use std::sync::Arc;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ab_glyph::{Font, FontRef, OutlineCurve, PxScale, ScaleFont};
@@ -13,12 +16,14 @@ use cleandesk_proto::{Mark, MarkColor, Point, Shape};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 use tracing::warn;
 
+use crate::lock;
+
 /// How long a finished drawing stays, and how long it then takes to disappear.
 const STAY: Duration = Duration::from_millis(3200);
 const FADE: Duration = Duration::from_millis(800);
 const PING: Duration = Duration::from_millis(1100);
 const FRAME_TIME: Duration = Duration::from_millis(16);
-/// Limits what a viewer can make us remember and draw.
+/// Limits what each viewer can make us remember and draw.
 const MAX_DRAWINGS: usize = 200;
 const MAX_POINTS: usize = 5000;
 const MAX_POINTS_IN_ALL: usize = 20_000;
@@ -32,8 +37,8 @@ const RETRY: Duration = Duration::from_secs(2);
 pub(crate) trait Surface {
     /// Gets ready to show something on the selected screen. `None` if that does not work right now.
     fn prepare(&mut self) -> Option<Place>;
-    /// Shows the canvas. Only this part of it is different from the last time.
-    fn present(&mut self, canvas: &Pixmap, changed: Area);
+    /// Shows the canvas. Only these parts of it are different from the last time.
+    fn present(&mut self, canvas: &Pixmap, changed: &[Area]);
     /// Called regularly while something is shown, for what the system wants from us.
     fn poll(&mut self, canvas: &Pixmap);
     fn hide(&mut self);
@@ -77,11 +82,13 @@ impl Attempts {
     }
 }
 
-/// Sends marks to the thread that draws them.
+/// Sends the marks of one person to the thread that draws them. They go away when this is dropped.
 pub struct Marks {
     sender: SyncSender<Mark>,
     /// One did not fit.
     lost: Arc<AtomicBool>,
+    /// After the sender, so that the thread can already see that it is gone.
+    bell: Bell,
 }
 
 /// The other end of [`Marks`].
@@ -90,11 +97,33 @@ pub(crate) struct Queue {
     lost: Arc<AtomicBool>,
 }
 
+/// Wakes the thread that draws, also when it is dropped.
+#[derive(Clone)]
+pub(crate) struct Bell(SyncSender<()>);
+
+impl Bell {
+    pub fn new() -> (Self, Receiver<()>) {
+        let (sender, rings) = sync_channel(1);
+        (Self(sender), rings)
+    }
+
+    fn ring(&self) {
+        // If it has not heard the last one yet, one is enough.
+        let _ = self.0.try_send(());
+    }
+}
+
+impl Drop for Bell {
+    fn drop(&mut self) {
+        self.ring();
+    }
+}
+
 impl Marks {
-    pub(crate) fn new() -> (Self, Queue) {
+    pub(crate) fn new(bell: Bell) -> (Self, Queue) {
         let (sender, marks) = sync_channel(MAX_WAITING);
         let lost = Arc::new(AtomicBool::new(false));
-        (Self { sender, lost: lost.clone() }, Queue { marks, lost })
+        (Self { sender, lost: lost.clone(), bell }, Queue { marks, lost })
     }
 
     /// Never waits, because the session must not depend on whether drawing works.
@@ -106,86 +135,110 @@ impl Marks {
         if self.sender.try_send(mark).is_err() {
             self.lost.store(true, Ordering::Release);
         }
+        self.bell.ring();
     }
 }
 
 impl Queue {
-    /// Brings the scene up to date with everything that has arrived.
-    pub fn apply(&self, scene: &mut Scene, now: Instant) {
+    /// Brings the scene up to date with everything that has arrived. Returns `false` if that person is gone.
+    fn apply(&self, scene: &mut Scene, now: Instant) -> bool {
         // Read first. What is sent after a loss can still be waiting, and must not survive it either.
         let lost = self.lost.swap(false, Ordering::Acquire);
-        for mark in self.marks.try_iter() {
-            scene.apply(mark, now);
-        }
+        let is_there = loop {
+            match self.marks.try_recv() {
+                Ok(mark) => scene.apply(mark, now),
+                Err(TryRecvError::Empty) => break true,
+                Err(TryRecvError::Disconnected) => break false,
+            }
+        };
         if lost {
             // It could have been the one that takes everything away. Better nothing than something that stays.
             scene.reset();
         }
+        is_there
     }
 }
 
-/// Shows what arrives until the sender is dropped. `open` runs on a new thread.
+/// Shows the marks of several people. The result adds one, with their name and color. It all ends when that and all
+/// [`Marks`] are dropped. `open` runs on a new thread.
 pub(crate) fn start<S: Surface>(
-    name: String,
     open: impl FnOnce() -> anyhow::Result<S> + Send + 'static,
-) -> Marks {
-    let (sender, queue) = Marks::new();
-    std::thread::spawn(move || {
-        match open() {
+) -> impl Fn(&str, MarkColor) -> Marks + Send + Sync {
+    let (bell, rings) = Bell::new();
+    let arrivals = Arc::<Mutex<Vec<(Queue, Scene)>>>::default();
+    std::thread::spawn({
+        let arrivals = arrivals.clone();
+        move || match open() {
             Ok(mut surface) => {
-                run(&queue, &mut surface, Scene::new(name));
+                run(&arrivals, &rings, &mut surface);
                 surface.hide();
             }
             Err(e) => {
                 warn!("cannot show anything on top of the screen: {e:#}");
-                // So that the sender does not fail.
-                while queue.marks.recv().is_ok() {}
+                // Nobody has to keep what nobody will see.
+                while rings.recv().is_ok() {
+                    lock(&arrivals).clear();
+                }
             }
         }
     });
-    sender
+    move |name, color| {
+        let (marks, queue) = Marks::new(bell.clone());
+        lock(&arrivals).push((queue, Scene::new(name.to_owned(), color)));
+        marks
+    }
 }
 
-fn run(queue: &Queue, surface: &mut impl Surface, mut scene: Scene) {
+fn run(arrivals: &Mutex<Vec<(Queue, Scene)>>, rings: &Receiver<()>, surface: &mut impl Surface) {
+    let mut people: Vec<Queue> = Vec::new();
+    let mut board = Board::default();
     let mut shown: Option<(Place, Pixmap)> = None;
     loop {
         let started = Instant::now();
-        queue.apply(&mut scene, started);
-        scene.expire(started);
-        if scene.is_empty() {
+        for (queue, scene) in lock(arrivals).drain(..) {
+            people.push(queue);
+            board.scenes.push(scene);
+        }
+        for index in (0..people.len()).rev() {
+            if !people[index].apply(&mut board.scenes[index], started) {
+                people.remove(index);
+                board.remove(index);
+            }
+        }
+        board.expire(started);
+        if board.is_empty() {
             if shown.take().is_some() {
                 surface.hide();
             }
-            scene.forget_canvas();
+            board.forget_canvas();
         } else if let Some(place) = surface.prepare() {
             if shown.as_ref().is_some_and(|(before, _)| before.screen != place.screen) {
                 // They belong to the screen before.
-                scene.clear();
+                board.scenes.iter_mut().for_each(Scene::clear);
             }
             if shown.as_ref().is_none_or(|(before, _)| *before != place) {
-                scene.forget_canvas();
+                board.forget_canvas();
                 shown = Pixmap::new(place.width, place.height).map(|canvas| (place, canvas));
             }
             if let Some((place, canvas)) = &mut shown {
-                if let Some(changed) = scene.draw(canvas, place.scale, started) {
-                    surface.present(canvas, changed);
+                let changed = board.draw(canvas, place.scale, started);
+                if !changed.is_empty() {
+                    surface.present(canvas, &changed);
                 }
                 surface.poll(canvas);
             }
         } else if shown.take().is_some() {
             surface.hide();
         }
-        let wait = match (&shown, scene.is_moving()) {
+        let wait = match (&shown, board.is_moving()) {
             (_, true) => FRAME_TIME,
             // The system still wants answers now and then.
             (Some(_), false) => Duration::from_millis(100),
-            (None, false) if !scene.is_empty() => RETRY,
+            (None, false) if !board.is_empty() => RETRY,
             (None, false) => Duration::from_secs(3600),
         };
-        match queue.marks.recv_timeout(wait) {
-            Ok(mark) => scene.apply(mark, Instant::now()),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        if rings.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
+            return;
         }
         // Several movements in one go look the same and cost less.
         std::thread::sleep(FRAME_TIME.saturating_sub(started.elapsed()));
@@ -219,6 +272,10 @@ impl Area {
         }
     }
 
+    fn size(&self) -> u64 {
+        u64::from(self.width()) * u64::from(self.height())
+    }
+
     fn touches(&self, other: &Self) -> bool {
         self.left < other.right
             && other.left < self.right
@@ -242,70 +299,137 @@ impl Area {
     }
 }
 
+/// Several parts of the canvas. Two people can draw at opposite ends of the screen, and then what is between them must not
+/// cost anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Areas(Vec<Area>);
+
+impl Areas {
+    /// More than that is put together, because each one costs a little too.
+    const MOST: usize = 8;
+
+    pub fn add(&mut self, mut area: Area) {
+        while let Some((index, more)) = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, other)| (index, grows(other, &area)))
+            .min_by_key(|(_, more)| *more)
+            && (more <= 0 || self.0.len() == Self::MOST)
+        {
+            area = area.union(self.0.swap_remove(index));
+        }
+        self.0.push(area);
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Makes every part that touches this one cover all of it.
+    fn take_in(&mut self, whole: Area) {
+        while let Some(index) =
+            self.0.iter().position(|area| area.touches(&whole) && area.union(whole) != *area)
+        {
+            let area = self.0.swap_remove(index);
+            self.add(area.union(whole));
+        }
+    }
+}
+
+/// How much larger one area for both is than two.
+fn grows(a: &Area, b: &Area) -> i64 {
+    a.union(*b).size() as i64 - a.size() as i64 - b.size() as i64
+}
+
+impl Extend<Area> for Areas {
+    fn extend<T: IntoIterator<Item = Area>>(&mut self, areas: T) {
+        areas.into_iter().for_each(|area| self.add(area));
+    }
+}
+
+impl Deref for Areas {
+    type Target = [Area];
+
+    fn deref(&self) -> &[Area] {
+        &self.0
+    }
+}
+
+#[cfg_attr(test, derive(Clone))]
 enum Kind {
     Pointer,
     Ping,
     Drawing { shape: Shape, fades: bool },
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Item {
     kind: Kind,
-    color: MarkColor,
     points: Vec<Point>,
     /// When it appeared, or was finished.
     since: Option<Instant>,
-    /// Different from what is on the canvas.
-    changed: bool,
+    /// From which point on it is different from what is on the canvas, if it is.
+    changed: Option<usize>,
     /// Where it is on the canvas.
     drawn: Option<Area>,
 }
 
+/// What one person shows.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Scene {
     name: String,
-    font: Option<FontRef<'static>>,
+    color: MarkColor,
+    /// The name as it is drawn at this scale, and how wide it is.
+    label: Option<(f32, Option<Path>, f32)>,
+    /// Where it is: left, top, width and height.
+    label_at: Option<Label>,
     /// From the back to the front. The pointer, if there is one, is not in here.
     items: Vec<Item>,
     pointer: Option<Item>,
     /// What removed items have left on the canvas.
-    leftover: Option<Area>,
+    leftover: Areas,
 }
 
+type Label = (f32, f32, f32, f32);
+
 impl Scene {
-    pub fn new(name: String) -> Self {
-        let font = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok();
-        Self { name, font, items: Vec::new(), pointer: None, leftover: None }
+    pub fn new(name: String, color: MarkColor) -> Self {
+        let (items, leftover) = (Vec::new(), Areas::default());
+        Self { name, color, label: None, label_at: None, items, pointer: None, leftover }
     }
 
     pub fn apply(&mut self, mark: Mark, now: Instant) {
-        let new =
-            |kind, color, points, since| Item { kind, color, points, since, changed: true, drawn: None };
+        let new = |kind, points, since| Item { kind, points, since, changed: Some(0), drawn: None };
         match mark {
-            Mark::Pointer { at: None, .. } => {
+            Mark::Pointer(None) => {
                 if let Some(pointer) = self.pointer.take() {
                     self.discard(&pointer);
                 }
             }
-            Mark::Pointer { at: Some(at), color } => {
-                let pointer = self.pointer.get_or_insert_with(|| new(Kind::Pointer, color, vec![], None));
+            Mark::Pointer(Some(at)) => {
+                let pointer = self.pointer.get_or_insert_with(|| new(Kind::Pointer, vec![], None));
                 pointer.points = vec![at];
-                pointer.color = color;
-                pointer.changed = true;
+                pointer.changed = Some(0);
             }
-            Mark::Ping { at, color } => self.add(new(Kind::Ping, color, vec![at], Some(now))),
-            Mark::Start { shape, color, fades, at } => {
+            Mark::Ping(at) => self.add(new(Kind::Ping, vec![at], Some(now))),
+            Mark::Start { shape, fades, at } => {
                 self.finish(now);
-                self.add(new(Kind::Drawing { shape, fades }, color, vec![at], None));
+                self.add(new(Kind::Drawing { shape, fades }, vec![at], None));
             }
             Mark::Extend(points) => {
                 if let Some(item) = self.unfinished() {
-                    if !matches!(item.kind, Kind::Drawing { shape: Shape::Pen, .. }) {
+                    let from = if !matches!(item.kind, Kind::Drawing { shape: Shape::Pen, .. }) {
                         item.points.truncate(1);
                         item.points.extend(points.last());
+                        0
                     } else {
-                        let room = MAX_POINTS.saturating_sub(item.points.len());
-                        item.points.extend(points.into_iter().take(room));
-                    }
-                    item.changed = true;
+                        let before = item.points.len();
+                        item.points.extend(points.into_iter().take(MAX_POINTS.saturating_sub(before)));
+                        // The line ended at the last one, and now has a curve there, which starts before it.
+                        before.saturating_sub(2)
+                    };
+                    item.changed = Some(item.changed.map_or(from, |other| other.min(from)));
                     self.limit_points();
                 }
             }
@@ -363,7 +487,7 @@ impl Scene {
     }
 
     fn discard(&mut self, item: &Item) {
-        self.leftover = join(self.leftover, item.drawn);
+        self.leftover.extend(item.drawn);
     }
 
     /// Nothing to show, now or later.
@@ -380,69 +504,172 @@ impl Scene {
         })
     }
 
-    /// Has to be called when the next canvas is a new one.
-    pub fn forget_canvas(&mut self) {
-        self.leftover = None;
+    fn forget_canvas(&mut self) {
+        self.leftover.clear();
         for item in self.items.iter_mut().chain(&mut self.pointer) {
-            item.changed = true;
+            item.changed = Some(0);
             item.drawn = None;
         }
     }
 
     /// Removes what is over.
-    pub fn expire(&mut self, now: Instant) {
-        let mut leftover = self.leftover;
+    fn expire(&mut self, now: Instant) {
+        let leftover = &mut self.leftover;
         self.items.retain(|item| {
             let over = item.age(now) >= item.lifetime();
             if over {
-                leftover = join(leftover, item.drawn);
+                leftover.extend(item.drawn);
             }
             !over
         });
-        self.leftover = leftover;
     }
 
-    /// Brings the canvas up to date. Returns which part of it is different now.
-    pub fn draw(&mut self, canvas: &mut Pixmap, scale: f32, now: Instant) -> Option<Area> {
-        self.expire(now);
-        let mut damage = self.leftover.take();
-        let label = self.font.as_ref().map(|font| label(font, &self.name, scale));
-        let label_width = label.as_ref().map_or(0.0, |(_, width)| *width);
+    /// Finds out where things are now. Adds what is different on the canvas.
+    fn place(&mut self, damage: &mut Areas, canvas: &Pixmap, scale: f32, now: Instant) {
+        damage.extend(std::mem::take(&mut self.leftover).0);
         for item in self.items.iter_mut().chain(&mut self.pointer) {
             // Those that move by themselves.
-            item.changed |= match item.kind {
+            let is_moving = match item.kind {
                 Kind::Ping => true,
                 Kind::Drawing { .. } => item.opacity(now) < 1.0,
                 Kind::Pointer => false,
             };
-            if std::mem::take(&mut item.changed) {
-                let before = item.drawn;
-                item.drawn = item.area(canvas, scale, label_width);
-                damage = join(damage, join(before, item.drawn));
+            let changed = item.changed.take();
+            match if is_moving { Some(0) } else { changed } {
+                None => {}
+                Some(0) => {
+                    let before = item.drawn;
+                    item.drawn = item.area(0, canvas, scale, self.label_at);
+                    damage.extend(before.into_iter().chain(item.drawn));
+                }
+                // A long line can go across the whole screen, where drawing everything again takes too long.
+                Some(from) => {
+                    let end = item.area(from, canvas, scale, None);
+                    item.drawn = item.drawn.into_iter().chain(end).reduce(Area::union);
+                    damage.extend(end);
+                }
             }
         }
-        let damage = damage?;
-        // Drawing on a piece of its own size cuts everything off at the edges of the damage.
-        let mut piece = Pixmap::new(damage.width(), damage.height())?;
-        let shift = Transform::from_translate(-(damage.left as f32), -(damage.top as f32));
-        for item in self.items.iter().chain(&self.pointer) {
-            if item.drawn.is_some_and(|drawn| drawn.touches(&damage)) {
-                item.paint(&mut piece, shift, canvas, scale, now, label.as_ref());
-            }
-        }
-        let (row, width) = (canvas.width() as usize * 4, damage.width() as usize * 4);
-        for (y, line) in piece.data().chunks_exact(width).enumerate() {
-            let start = (damage.top as usize + y) * row + damage.left as usize * 4;
-            canvas.data_mut()[start..start + width].copy_from_slice(line);
-        }
-        Some(damage)
+    }
+
+    /// Where the pointer is on the canvas.
+    fn tip(&self, canvas: &Pixmap) -> Option<(f32, f32)> {
+        self.pointer.as_ref().map(|pointer| place_on(canvas)(&pointer.points[0]))
     }
 }
 
-fn join(a: Option<Area>, b: Option<Area>) -> Option<Area> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.union(b)),
-        (a, b) => a.or(b),
+/// Everything that is on top of the screen.
+#[cfg_attr(test, derive(Clone))]
+#[derive(Default)]
+pub(crate) struct Board {
+    font: Option<FontRef<'static>>,
+    /// Of each person.
+    scenes: Vec<Scene>,
+    /// What those who are gone have left on the canvas.
+    leftover: Areas,
+}
+
+impl Board {
+    fn remove(&mut self, index: usize) {
+        let mut scene = self.scenes.remove(index);
+        scene.reset();
+        self.leftover.extend(scene.leftover.0);
+    }
+
+    /// Nothing to show, now or later.
+    fn is_empty(&self) -> bool {
+        self.scenes.iter().all(Scene::is_empty)
+    }
+
+    /// Whether it changes by itself.
+    fn is_moving(&self) -> bool {
+        self.scenes.iter().any(Scene::is_moving)
+    }
+
+    /// Has to be called when the next canvas is a new one.
+    fn forget_canvas(&mut self) {
+        self.leftover.clear();
+        self.scenes.iter_mut().for_each(Scene::forget_canvas);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.scenes.iter_mut().for_each(|scene| scene.expire(now));
+    }
+
+    /// Finds a place for each name where no other name and no other pointer is.
+    fn place_names(&mut self, canvas: &Pixmap, scale: f32) {
+        let font = self.font.get_or_insert_with(|| {
+            FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).expect("it is a font")
+        });
+        let tips: Vec<_> = self.scenes.iter().map(|scene| scene.tip(canvas)).collect();
+        let mut taken: Vec<Label> = Vec::new();
+        for (index, scene) in self.scenes.iter_mut().enumerate() {
+            let at = tips[index].map(|tip| {
+                if scene.label.as_ref().is_none_or(|(at, ..)| *at != scale) {
+                    let (path, width) = match label(font, &scene.name, scale) {
+                        // None of its letters is in the font.
+                        (None, _) => label(font, "?", scale),
+                        found => found,
+                    };
+                    scene.label = Some((scale, path, width));
+                }
+                let width = scene.label.as_ref().map_or(0.0, |(.., width)| *width);
+                let others = tips.iter().enumerate().filter(|(other, _)| *other != index);
+                let arrows =
+                    others.filter_map(|(_, tip)| tip.map(|(x, y)| (x, y, 12.0 * scale, 17.0 * scale)));
+                let occupied: Vec<_> = taken.iter().copied().chain(arrows).collect();
+                label_place(tip, width, scale, size_of(canvas), &occupied)
+            });
+            taken.extend(at);
+            if scene.label_at != at {
+                scene.label_at = at;
+                // Also if it only makes room for somebody else.
+                scene.pointer.iter_mut().for_each(|pointer| pointer.changed = Some(0));
+            }
+        }
+    }
+
+    /// Brings the canvas up to date. Returns which parts of it are different now.
+    fn draw(&mut self, canvas: &mut Pixmap, scale: f32, now: Instant) -> Areas {
+        self.expire(now);
+        self.place_names(canvas, scale);
+        let mut damage = std::mem::take(&mut self.leftover);
+        for scene in &mut self.scenes {
+            scene.place(&mut damage, canvas, scale, now);
+        }
+        // The soft edge of something is not quite the same if only a part of it is drawn, which one could see on a name.
+        // Making one part larger can make it touch the next name.
+        for _ in &self.scenes {
+            for pointer in self.scenes.iter().filter_map(|scene| scene.pointer.as_ref()) {
+                pointer.drawn.into_iter().for_each(|whole| damage.take_in(whole));
+            }
+        }
+        for area in damage.iter() {
+            // Drawing on a piece of its own size cuts everything off at the edges of the damage.
+            let Some(mut piece) = Pixmap::new(area.width(), area.height()) else { continue };
+            let shift = Transform::from_translate(-(area.left as f32), -(area.top as f32));
+            let is_here = |item: &&Item| item.drawn.is_some_and(|drawn| drawn.touches(area));
+            for scene in &self.scenes {
+                for item in scene.items.iter().filter(is_here) {
+                    item.paint(&mut piece, shift, canvas, scale, now, scene.color);
+                }
+            }
+            // On top of everybody's drawings, and the names last, because they say who it is.
+            let pointers =
+                || self.scenes.iter().filter(|scene| scene.pointer.as_ref().is_some_and(|p| is_here(&p)));
+            for scene in pointers() {
+                scene.paint_arrow(&mut piece, shift, canvas, scale);
+            }
+            for scene in pointers() {
+                scene.paint_name(&mut piece, shift, scale);
+            }
+            let (row, width) = (canvas.width() as usize * 4, area.width() as usize * 4);
+            for (y, line) in piece.data().chunks_exact(width).enumerate() {
+                let start = (area.top as usize + y) * row + area.left as usize * 4;
+                canvas.data_mut()[start..start + width].copy_from_slice(line);
+            }
+        }
+        damage
     }
 }
 
@@ -496,22 +723,46 @@ fn size_of(canvas: &Pixmap) -> (f32, f32) {
 }
 
 /// Left, top, width and height of the label with a name of this width: below and to the right of the pointer, or
-/// on the other side where the screen ends.
+/// somewhere else around it where the screen ends, or where something is already.
 fn label_place(
     (x, y): (f32, f32),
     name: f32,
     scale: f32,
     (canvas_width, canvas_height): (f32, f32),
-) -> (f32, f32, f32, f32) {
+    occupied: &[Label],
+) -> Label {
     let (width, height) = (name + 2.0 * LABEL_PADDING * scale, LABEL_HEIGHT * scale);
-    let (right, below) = (x + 14.0 * scale, y + 18.0 * scale);
-    let left = if right + width <= canvas_width { right } else { x - 4.0 * scale - width };
-    let top = if below + height <= canvas_height { below } else { y - 4.0 * scale - height };
-    (left.max(0.0), top.max(0.0), width, height)
+    let (right, left) = (x + 14.0 * scale, x - 4.0 * scale - width);
+    let (below, above) = (y + 18.0 * scale, y - 4.0 * scale - height);
+    // With its edge, and a little space.
+    let space = 2.0 * LABEL_EDGE * scale;
+    let fits = |&(left, top): &(f32, f32)| {
+        left >= 0.0 && top >= 0.0 && left + width <= canvas_width && top + height <= canvas_height
+    };
+    let is_free = |&(left, top): &(f32, f32)| {
+        occupied.iter().all(|other| {
+            left + width + space <= other.0
+                || other.0 + other.2 + space <= left
+                || top + height + space <= other.1
+                || other.1 + other.3 + space <= top
+        })
+    };
+    // Further and further away.
+    let places = (0..2 * MarkColor::ALL.len()).flat_map(|step| {
+        let away = step as f32 * (height + space);
+        [(right, below + away), (left, below + away), (right, above - away), (left, above - away)]
+    });
+    let places: Vec<_> = places.filter(fits).collect();
+    let place = places.iter().find(|place| is_free(place)).or(places.first());
+    // A name can be wider than the screen.
+    let (left, top) = place.copied().unwrap_or((right.min(canvas_width - width).max(0.0), above.max(0.0)));
+    (left, top, width, height)
 }
 
 const LABEL_HEIGHT: f32 = 24.0;
 const LABEL_PADDING: f32 = 8.0;
+/// How far the edge of something goes around it, which makes it visible on any background.
+const LABEL_EDGE: f32 = 1.5;
 
 impl Item {
     fn is_drawing(&self) -> bool {
@@ -539,14 +790,16 @@ impl Item {
         }
     }
 
-    fn area(&self, canvas: &Pixmap, scale: f32, label: f32) -> Option<Area> {
-        let points: Vec<_> = self.points.iter().map(place_on(canvas)).collect();
+    /// Where it is from this point on. `label` belongs to a pointer.
+    fn area(&self, from: usize, canvas: &Pixmap, scale: f32, label: Option<Label>) -> Option<Area> {
+        let points: Vec<_> = self.points[from..].iter().map(place_on(canvas)).collect();
         match self.kind {
             Kind::Pointer => {
                 let (x, y) = points[0];
-                let (left, top, width, height) = label_place(points[0], label, scale, size_of(canvas));
-                let arrow = (x + 12.0 * scale, y + 17.0 * scale);
-                let corners = [(x, y), arrow, (left, top), (left + width, top + height)];
+                let mut corners = vec![(x, y), (x + 12.0 * scale, y + 17.0 * scale)];
+                if let Some((left, top, width, height)) = label {
+                    corners.extend([(left, top), (left + width, top + height)]);
+                }
                 Area::around(&corners, 3.0 * scale, canvas)
             }
             Kind::Ping => Area::around(&points, 46.0 * scale, canvas),
@@ -562,22 +815,22 @@ impl Item {
         canvas: &Pixmap,
         scale: f32,
         now: Instant,
-        label: Option<&(Option<Path>, f32)>,
+        color: MarkColor,
     ) {
         let points: Vec<_> = self.points.iter().map(place_on(canvas)).collect();
-        let [r, g, b] = self.color.rgb();
-        let color = |opacity: f32| Color::from_rgba8(r, g, b, (opacity * 255.0) as u8);
-        let mut line = |path: &Path, width: f32, color: Color| {
-            let stroke = Stroke {
-                width: width * scale,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
-            piece.stroke_path(path, &paint(color), &stroke, shift, None);
+        let mut line = |path: &Path, width: f32, opacity: f32| {
+            for (width, color) in [(width + 2.0 * LABEL_EDGE, color.edge()), (width, color.rgb())] {
+                let stroke = Stroke {
+                    width: width * scale,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                piece.stroke_path(path, &paint(with_opacity(color, opacity)), &stroke, shift, None);
+            }
         };
         match self.kind {
-            Kind::Pointer => self.paint_pointer(piece, shift, points[0], scale, label, size_of(canvas)),
+            Kind::Pointer => {}
             Kind::Ping => {
                 let progress = self.age(now).div_duration_f32(PING);
                 for delay in [0.0, 0.25] {
@@ -586,33 +839,22 @@ impl Item {
                     if (0.0..1.0).contains(&part)
                         && let Some(circle) = PathBuilder::from_circle(x, y, (6.0 + part * 34.0) * scale)
                     {
-                        line(&circle, 6.0, Color::from_rgba8(0, 0, 0, ((1.0 - part) * 90.0) as u8));
-                        line(&circle, 3.5, color(1.0 - part));
+                        line(&circle, 3.5, 1.0 - part);
                     }
                 }
             }
             Kind::Drawing { shape, .. } => {
                 if let Some(path) = outline(shape, &points, scale) {
-                    let opacity = self.opacity(now);
-                    // Visible on any background.
-                    line(&path, 6.5, Color::from_rgba8(0, 0, 0, (opacity * 90.0) as u8));
-                    line(&path, 4.0, color(opacity));
+                    line(&path, 4.0, self.opacity(now));
                 }
             }
         }
     }
+}
 
-    fn paint_pointer(
-        &self,
-        piece: &mut Pixmap,
-        shift: Transform,
-        (x, y): (f32, f32),
-        scale: f32,
-        label: Option<&(Option<Path>, f32)>,
-        canvas: (f32, f32),
-    ) {
-        let [r, g, b] = self.color.rgb();
-        let fill = paint(Color::from_rgba8(r, g, b, 255));
+impl Scene {
+    fn paint_arrow(&self, piece: &mut Pixmap, shift: Transform, canvas: &Pixmap, scale: f32) {
+        let Some((x, y)) = self.tip(canvas) else { return };
         let mut arrow = PathBuilder::new();
         arrow.move_to(x, y);
         for (right, down) in [(0.0, 17.0), (4.4, 13.0), (11.8, 12.2)] {
@@ -620,12 +862,26 @@ impl Item {
         }
         arrow.close();
         if let Some(arrow) = arrow.finish() {
-            let stroke = Stroke { width: 3.0 * scale, line_join: LineJoin::Round, ..Stroke::default() };
-            piece.stroke_path(&arrow, &paint(Color::WHITE), &stroke, shift, None);
-            piece.fill_path(&arrow, &fill, FillRule::Winding, shift, None);
+            let stroke =
+                Stroke { width: 2.0 * LABEL_EDGE * scale, line_join: LineJoin::Round, ..Stroke::default() };
+            piece.stroke_path(&arrow, &paint(with_opacity(self.color.edge(), 1.0)), &stroke, shift, None);
+            piece.fill_path(
+                &arrow,
+                &paint(with_opacity(self.color.rgb(), 1.0)),
+                FillRule::Winding,
+                shift,
+                None,
+            );
         }
-        let Some((Some(name), width)) = label else { return };
-        let (left, top, width, height) = label_place((x, y), *width, scale, canvas);
+    }
+
+    fn paint_name(&self, piece: &mut Pixmap, shift: Transform, scale: f32) {
+        let (Some((_, Some(name), _)), Some((left, top, width, height))) = (&self.label, self.label_at)
+        else {
+            return;
+        };
+        let (fill, edge) =
+            (paint(with_opacity(self.color.rgb(), 1.0)), paint(with_opacity(self.color.edge(), 1.0)));
         // A thick outline rounds the corners.
         let radius = 6.0 * scale;
         if let Some(inner) = tiny_skia::Rect::from_xywh(
@@ -635,18 +891,23 @@ impl Item {
             height - 2.0 * radius,
         ) {
             let inner = PathBuilder::from_rect(inner);
-            let stroke = Stroke { width: 2.0 * radius, line_join: LineJoin::Round, ..Stroke::default() };
-            piece.stroke_path(&inner, &fill, &stroke, shift, None);
+            for (paint, more) in [(&edge, LABEL_EDGE * scale), (&fill, 0.0)] {
+                let width = 2.0 * (radius + more);
+                let stroke = Stroke { width, line_join: LineJoin::Round, ..Stroke::default() };
+                piece.stroke_path(&inner, paint, &stroke, shift, None);
+            }
             piece.fill_path(&inner, &fill, FillRule::Winding, shift, None);
         }
-        let light = matches!(self.color, MarkColor::Red | MarkColor::Blue);
-        let text = paint(if light { Color::WHITE } else { Color::from_rgba8(20, 23, 27, 255) });
         let shift = shift.pre_translate(left + LABEL_PADDING * scale, top + 17.0 * scale);
-        piece.fill_path(name, &text, FillRule::Winding, shift, None);
+        piece.fill_path(name, &edge, FillRule::Winding, shift, None);
         // The font is a light one.
         let stroke = Stroke { width: 0.5 * scale, ..Stroke::default() };
-        piece.stroke_path(name, &text, &stroke, shift, None);
+        piece.stroke_path(name, &edge, &stroke, shift, None);
     }
+}
+
+fn with_opacity([r, g, b]: [u8; 3], opacity: f32) -> Color {
+    Color::from_rgba8(r, g, b, (opacity * 255.0) as u8)
 }
 
 pub(super) fn paint(color: Color) -> Paint<'static> {
@@ -699,26 +960,35 @@ fn outline(shape: Shape, points: &[(f32, f32)], scale: f32) -> Option<Path> {
 mod tests {
     use super::*;
 
-    const RED: MarkColor = MarkColor::Red;
-    const MIDDLE: Point = (u16::MAX / 2, u16::MAX / 2);
+    const END: u16 = u16::MAX;
+    const MIDDLE: Point = (END / 2, END / 2);
+    const ANNA: usize = 0;
+    const BEN: usize = 1;
+    const NAMES: [&str; 4] = ["Anna", "Ben", "Cleo", "Maximilian"];
 
     struct Test {
-        scene: Scene,
+        board: Board,
         canvas: Pixmap,
         now: Instant,
+        /// How different a pixel may be if only a part is drawn.
+        rounding: u8,
     }
 
     impl Test {
-        fn new() -> Self {
+        /// With so many people.
+        fn new(people: usize) -> Self {
+            let scene = |(name, color): (&str, MarkColor)| Scene::new(name.to_owned(), color);
+            let scenes = NAMES.into_iter().zip(MarkColor::ALL).take(people).map(scene).collect();
             Self {
-                scene: Scene::new("Anna".into()),
+                board: Board { scenes, ..Board::default() },
                 canvas: Pixmap::new(400, 300).unwrap(),
                 now: Instant::now(),
+                rounding: 2,
             }
         }
 
-        fn apply(&mut self, mark: Mark) -> &mut Self {
-            self.scene.apply(mark, self.now);
+        fn apply(&mut self, person: usize, mark: Mark) -> &mut Self {
+            self.board.scenes[person].apply(mark, self.now);
             self
         }
 
@@ -727,17 +997,23 @@ mod tests {
             self
         }
 
-        fn draw(&mut self) -> Option<Area> {
-            let changed = self.scene.draw(&mut self.canvas, 1.0, self.now);
-            // Drawing only what has changed gives the same as drawing everything.
-            let mut fresh = Pixmap::new(400, 300).unwrap();
-            let drawn: Vec<_> = self.scene.items.iter().chain(&self.scene.pointer).map(|i| i.drawn).collect();
-            self.scene.forget_canvas();
-            self.scene.draw(&mut fresh, 1.0, self.now);
-            for (item, drawn) in self.scene.items.iter_mut().chain(&mut self.scene.pointer).zip(drawn) {
-                item.drawn = drawn;
+        fn draw(&mut self) -> Areas {
+            let before = self.canvas.clone();
+            let changed = self.board.draw(&mut self.canvas, 1.0, self.now);
+            // Nothing else is different, which the surface has to know.
+            for (index, (old, new)) in before.pixels().iter().zip(self.canvas.pixels()).enumerate() {
+                let (x, y) = (index as u32 % 400, index as u32 / 400);
+                let is_in = |area: &Area| {
+                    (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y)
+                };
+                assert!(old == new || changed.iter().any(is_in), "{x} {y}");
             }
-            assert!(self.canvas.data() == fresh.data());
+            // Drawing only what has changed gives the same as drawing everything.
+            let (mut board, mut fresh) = (self.board.clone(), Pixmap::new(400, 300).unwrap());
+            board.forget_canvas();
+            board.draw(&mut fresh, 1.0, self.now);
+            let mut pairs = self.canvas.data().iter().zip(fresh.data());
+            assert!(pairs.all(|(now, fresh)| now.abs_diff(*fresh) <= self.rounding));
             changed
         }
 
@@ -748,65 +1024,207 @@ mod tests {
         fn is_blank(&self) -> bool {
             self.canvas.data().iter().all(|byte| *byte == 0)
         }
+
+        /// How much of the picture has the color of this person.
+        fn count(&self, person: usize) -> usize {
+            let [r, g, b] = MarkColor::ALL[person].rgb();
+            let pixels = self.canvas.pixels().iter();
+            pixels
+                .filter(|pixel| [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()] == [r, g, b, 255])
+                .count()
+        }
     }
 
     fn start(shape: Shape, fades: bool) -> Mark {
-        Mark::Start { shape, color: RED, fades, at: (0, 0) }
+        Mark::Start { shape, fades, at: (0, 0) }
     }
 
     #[test]
     fn drawings_fade() {
-        let mut test = Test::new();
-        test.apply(start(Shape::Line, true)).apply(Mark::Extend(vec![(9, 9), (u16::MAX, u16::MAX)]));
+        let mut test = Test::new(1);
+        test.apply(ANNA, start(Shape::Line, true)).apply(ANNA, Mark::Extend(vec![(9, 9), (END, END)]));
         test.draw();
         assert_eq!(test.alpha(200, 150), 255);
         // Not while it is being drawn.
         test.after(60_000).draw();
         assert_eq!(test.alpha(200, 150), 255);
-        test.apply(Mark::Finish).after(3000).draw();
+        test.apply(ANNA, Mark::Finish).after(3000).draw();
         assert_eq!(test.alpha(200, 150), 255);
         test.after(600).draw();
-        assert!((100..200).contains(&test.alpha(200, 150)));
+        assert!((100..240).contains(&test.alpha(200, 150)));
         test.after(500).draw();
-        assert!(test.is_blank() && test.scene.is_empty());
+        assert!(test.is_blank() && test.board.is_empty());
     }
 
     #[test]
     fn others_stay_until_removed() {
-        let mut test = Test::new();
+        let mut test = Test::new(1);
         for shape in [Shape::Pen, Shape::Arrow, Shape::Box, Shape::Circle] {
-            test.apply(start(shape, false)).apply(Mark::Extend(vec![MIDDLE])).apply(Mark::Finish);
+            test.apply(ANNA, start(shape, false))
+                .apply(ANNA, Mark::Extend(vec![MIDDLE]))
+                .apply(ANNA, Mark::Finish);
             test.draw();
         }
-        assert_eq!(test.after(60_000).draw(), None);
+        assert!(test.after(60_000).draw().is_empty());
         // The pointer is not a drawing.
-        test.apply(Mark::Pointer { at: Some(MIDDLE), color: RED }).draw();
-        test.apply(Mark::Undo).draw();
-        assert_eq!(test.scene.items.len(), 3);
-        test.apply(Mark::Clear).draw();
+        test.apply(ANNA, Mark::Pointer(Some(MIDDLE))).draw();
+        test.apply(ANNA, Mark::Undo).draw();
+        assert_eq!(test.board.scenes[ANNA].items.len(), 3);
+        test.apply(ANNA, Mark::Clear).draw();
         assert!(!test.is_blank());
-        test.apply(Mark::Pointer { at: None, color: RED }).draw();
-        assert!(test.is_blank() && test.scene.is_empty());
+        test.apply(ANNA, Mark::Pointer(None)).draw();
+        assert!(test.is_blank() && test.board.is_empty());
     }
 
     #[test]
     fn the_pointer_has_a_name_and_leaves_no_trace() {
-        let mut test = Test::new();
-        let first = test.apply(Mark::Pointer { at: Some(MIDDLE), color: RED }).draw().unwrap();
-        assert!(first.width() > 50 && first.width() < 100, "{first:?}");
-        for x in (0..=u16::MAX).step_by(5000) {
-            let at = Some((x, u16::MAX - x));
-            test.apply(Mark::Pointer { at, color: RED }).draw();
+        let mut test = Test::new(1);
+        let first = test.apply(ANNA, Mark::Pointer(Some(MIDDLE))).draw();
+        assert!(first.len() == 1 && (51..100).contains(&first[0].width()), "{first:?}");
+        for x in (0..=END).step_by(5000) {
+            test.apply(ANNA, Mark::Pointer(Some((x, END - x)))).draw();
         }
         assert_eq!(test.alpha(210, 160), 0);
     }
 
     #[test]
+    fn nobody_hides_the_name_of_somebody_else() {
+        let mut test = Test::new(NAMES.len());
+        let mut alone = [0; NAMES.len()];
+        for (person, seen) in alone.iter_mut().enumerate() {
+            test.apply(person, Mark::Pointer(Some(MIDDLE))).draw();
+            *seen = test.count(person);
+            test.apply(person, Mark::Pointer(None)).draw();
+        }
+        for x in [0, END / 2, END] {
+            for y in [0, END / 2, END] {
+                for person in 0..NAMES.len() {
+                    // All at the same point, and somebody else draws all over it.
+                    test.apply(person, Mark::Pointer(Some((x, y))));
+                    for height in (0..=END).step_by(900) {
+                        let at = (0, height);
+                        test.apply(person, Mark::Start { shape: Shape::Line, fades: false, at });
+                        test.apply(person, Mark::Extend(vec![(END, height)]));
+                    }
+                }
+                test.draw();
+                let labels: Vec<_> = test.board.scenes.iter().map(|scene| scene.label_at.unwrap()).collect();
+                for (index, (left, top, width, height)) in labels.iter().enumerate() {
+                    assert!(*left >= 0.0 && *top >= 0.0 && left + width <= 400.0 && top + height <= 300.0);
+                    for other in &labels[index + 1..] {
+                        let is_apart = left + width <= other.0
+                            || other.0 + other.2 <= *left
+                            || top + height <= other.1
+                            || other.1 + other.3 <= *top;
+                        assert!(is_apart, "{labels:?}");
+                    }
+                }
+                for person in 0..NAMES.len() {
+                    test.apply(person, Mark::Clear);
+                }
+                test.draw();
+                for (person, alone) in alone.iter().enumerate() {
+                    // Without the arrow, which can be under that of somebody else, or outside.
+                    assert!(test.count(person) + 130 > *alone, "{person} at {x} {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whoever_leaves_takes_everything_along() {
+        let mut test = Test::new(2);
+        for person in [ANNA, BEN] {
+            // Across each other.
+            test.apply(person, Mark::Pointer(Some(MIDDLE))).apply(person, Mark::Ping(MIDDLE));
+            test.apply(person, start(Shape::Box, false)).apply(person, Mark::Extend(vec![MIDDLE]));
+        }
+        test.after(100).draw();
+        assert!(test.count(ANNA) > 0 && test.count(BEN) > 0);
+        // Each only undoes and clears their own.
+        test.apply(BEN, Mark::Undo).apply(BEN, Mark::Clear).draw();
+        assert_eq!(test.board.scenes[ANNA].items.len(), 2);
+        test.board.remove(ANNA);
+        test.draw();
+        assert_eq!(test.count(ANNA), 0);
+        test.board.remove(ANNA);
+        test.draw();
+        assert!(test.is_blank() && test.board.is_empty());
+    }
+
+    #[test]
+    fn what_is_between_two_people_costs_nothing() {
+        let mut test = Test::new(2);
+        let (here, there) = ((2000, 2000), (END - 2000, END - 2000));
+        test.apply(ANNA, Mark::Pointer(Some(here))).apply(BEN, Mark::Pointer(Some(there)));
+        let changed = test.draw();
+        assert_eq!(changed.len(), 2);
+        assert!(changed.iter().map(Area::size).sum::<u64>() < 400 * 300 / 10, "{changed:?}");
+        // Nothing has to be drawn for the one who does not move.
+        assert_eq!(test.apply(ANNA, Mark::Pointer(Some((2100, 2000)))).draw().len(), 1);
+    }
+
+    #[test]
+    fn a_long_line_only_costs_what_is_new() {
+        let mut test = Test::new(1);
+        // The soft edge of a curve is not quite the same if it goes out of the part that is drawn.
+        test.rounding = 64;
+        // Goes across itself again and again.
+        let point = |step: u16| {
+            let angle = f32::from(step) / 6.0;
+            let at = |part: f32| ((0.5 + 0.4 * part) * f32::from(END)) as u16;
+            (at((angle * 1.9).sin()), at((angle * 2.3).cos()))
+        };
+        test.apply(ANNA, Mark::Start { shape: Shape::Pen, fades: false, at: point(0) }).draw();
+        for step in 1..200 {
+            let changed = test.apply(ANNA, Mark::Extend(vec![point(step)])).draw();
+            assert!(changed.iter().map(Area::size).sum::<u64>() < 400 * 300 / 4, "{changed:?}");
+        }
+        test.apply(ANNA, Mark::Undo).draw();
+        assert!(test.is_blank());
+    }
+
+    #[test]
+    fn names_are_never_cut() {
+        let mut test = Test::new(NAMES.len());
+        for step in 0..300_u16 {
+            for person in 0..NAMES.len() {
+                let angle = f32::from(step) / 15.0 + person as f32;
+                let at = |part: f32| ((0.5 + 0.3 * part) * f32::from(END)) as u16;
+                let at = (at((angle * 1.9).sin()), at((angle * 2.3).cos()));
+                // Not all of them each time.
+                if (usize::from(step) + person) % 3 > 0 {
+                    test.apply(person, Mark::Pointer(Some(at)));
+                }
+            }
+            // Compares it with the whole.
+            test.draw();
+        }
+    }
+
+    #[test]
+    fn areas_stay_few() {
+        let area = |left, top, size| Area { left, top, right: left + size, bottom: top + size };
+        let mut areas = Areas::default();
+        areas.extend([area(0, 0, 10), area(2, 2, 3), area(100, 100, 10)]);
+        assert_eq!(*areas, [area(0, 0, 10), area(100, 100, 10)]);
+        // One that covers both.
+        areas.add(area(0, 0, 200));
+        assert_eq!(*areas, [area(0, 0, 200)]);
+        areas.extend((0..50).map(|index| area(300 + index * 20, index * 20, 10)));
+        assert_eq!(areas.len(), Areas::MOST);
+        for index in 0..50 {
+            let all = area(300 + index * 20, index * 20, 10);
+            assert!(areas.iter().any(|area| area.union(all) == *area));
+        }
+    }
+
+    #[test]
     fn the_name_is_visible_at_every_edge() {
-        let mut test = Test::new();
-        for x in [0, u16::MAX / 2, u16::MAX] {
-            for y in [0, u16::MAX / 2, u16::MAX] {
-                test.apply(Mark::Pointer { at: Some((x, y)), color: RED }).draw();
+        let mut test = Test::new(1);
+        for x in [0, END / 2, END] {
+            for y in [0, END / 2, END] {
+                test.apply(ANNA, Mark::Pointer(Some((x, y)))).draw();
                 let solid = test.canvas.pixels().iter().filter(|pixel| pixel.alpha() == 255).count();
                 assert!(solid > 1000, "{solid} at {x} {y}");
             }
@@ -815,45 +1233,51 @@ mod tests {
 
     #[test]
     fn a_ping_ends_by_itself() {
-        let mut test = Test::new();
-        test.apply(Mark::Ping { at: MIDDLE, color: RED });
+        let mut test = Test::new(1);
+        test.apply(ANNA, Mark::Ping(MIDDLE));
         test.after(300).draw();
-        assert!(!test.is_blank() && test.scene.is_moving());
+        assert!(!test.is_blank() && test.board.is_moving());
         test.after(1000).draw();
-        assert!(test.is_blank() && test.scene.is_empty());
+        assert!(test.is_blank() && test.board.is_empty());
     }
 
     #[test]
     fn nothing_stays_if_marks_get_lost() {
-        let (marks, queue) = Marks::new();
-        let mut test = Test::new();
-        marks.send(Mark::Pointer { at: Some(MIDDLE), color: RED });
+        let (marks, queue) = Marks::new(Bell::new().0);
+        let mut test = Test::new(1);
+        marks.send(Mark::Pointer(Some(MIDDLE)));
         marks.send(start(Shape::Pen, false));
         for _ in 0..2 * MAX_WAITING {
             marks.send(Mark::Extend(vec![MIDDLE]));
         }
         marks.send(Mark::Clear);
-        queue.apply(&mut test.scene, test.now);
+        assert!(queue.apply(&mut test.board.scenes[ANNA], test.now));
         test.draw();
-        assert!(test.is_blank() && test.scene.is_empty());
+        assert!(test.is_blank() && test.board.is_empty());
         // And it goes on working.
-        marks.send(Mark::Ping { at: MIDDLE, color: RED });
-        queue.apply(&mut test.scene, test.now);
-        assert_eq!(test.scene.items.len(), 1);
+        marks.send(Mark::Ping(MIDDLE));
+        assert!(queue.apply(&mut test.board.scenes[ANNA], test.now));
+        assert_eq!(test.board.scenes[ANNA].items.len(), 1);
+        drop(marks);
+        assert!(!queue.apply(&mut test.board.scenes[ANNA], test.now));
     }
 
     #[test]
     fn a_viewer_cannot_send_too_much() {
-        let mut test = Test::new();
-        test.apply(Mark::Extend(vec![MIDDLE])).apply(Mark::Finish).apply(Mark::Undo);
+        let mut test = Test::new(2);
+        test.apply(ANNA, Mark::Extend(vec![MIDDLE])).apply(ANNA, Mark::Finish).apply(ANNA, Mark::Undo);
+        test.apply(BEN, start(Shape::Line, false));
         for _ in 0..300 {
-            test.apply(start(Shape::Pen, false)).apply(Mark::Extend(vec![MIDDLE; 6000]));
+            test.apply(ANNA, start(Shape::Pen, false)).apply(ANNA, Mark::Extend(vec![MIDDLE; 6000]));
         }
-        assert_eq!(test.scene.items.last().unwrap().points.len(), MAX_POINTS);
-        assert!(test.scene.items.iter().map(|item| item.points.len()).sum::<usize>() <= MAX_POINTS_IN_ALL);
+        let items = &test.board.scenes[ANNA].items;
+        assert_eq!(items.last().unwrap().points.len(), MAX_POINTS);
+        assert!(items.iter().map(|item| item.points.len()).sum::<usize>() <= MAX_POINTS_IN_ALL);
         for _ in 0..300 {
-            test.apply(start(Shape::Line, false));
+            test.apply(ANNA, start(Shape::Line, false));
         }
-        assert_eq!(test.scene.items.len(), MAX_DRAWINGS);
+        assert_eq!(test.board.scenes[ANNA].items.len(), MAX_DRAWINGS);
+        // That is not at the expense of others.
+        assert_eq!(test.board.scenes[BEN].items.len(), 1);
     }
 }

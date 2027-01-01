@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,15 +31,11 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, 
     let (screens_side, screens) = Screens::new(None);
     let screen = |(width, height)| Screen { width: width as u32, height: height as u32 };
     screens.report((0..).zip(SIZES.map(screen)).collect());
-    let layers = Layers::default();
-    let marks = Box::new({
-        let (screens, layers, number) = (screens.clone(), layers.clone(), AtomicU64::new(0));
-        move |who: &str| {
-            let (screens, layers) = (screens.clone(), layers.clone());
-            let number = number.fetch_add(1, Ordering::Relaxed);
-            marks::start(who.to_owned(), move || Ok(Layer { number, screens, layers }))
-        }
-    });
+    let layer = Arc::<Mutex<Option<Pixmap>>>::default();
+    let marks = Box::new(marks::start({
+        let (screens, shown) = (screens.clone(), layer.clone());
+        move || Ok(Layer { screens, shown })
+    }));
     // On its own thread, like on a real desktop. Drawing can take longer than the time between two pictures, and
     // sessions would have to wait for that.
     std::thread::spawn(move || {
@@ -48,9 +44,9 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, 
             let screen = screens.shown().unwrap_or(0);
             let (width, height) = SIZES[screen as usize];
             let mut frame = draw(width, height, step);
-            // Those of another screen are about to go.
+            // That of another screen is about to go.
             let fits = |layer: &&Pixmap| (layer.width(), layer.height()) == (width as u32, height as u32);
-            for layer in lock(&layers).values().filter(fits) {
+            if let Some(layer) = lock(&layer).as_ref().filter(fits) {
                 blend(&mut frame, layer);
             }
             screens.publish(&frame_tx, screen, frame);
@@ -80,14 +76,11 @@ pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, 
     Desktop { frames, input, clipboard, screens: screens_side, marks, lock: InputLock::new(keyboard) }
 }
 
-/// What is on top of the screen, by the number of the layer.
-type Layers = Arc<Mutex<BTreeMap<u64, Pixmap>>>;
-
-/// Stands for a window with marks.
+/// Stands for the window with the marks.
 struct Layer {
-    number: u64,
     screens: ScreensBackend,
-    layers: Layers,
+    /// What is on top of the screen.
+    shown: Arc<Mutex<Option<Pixmap>>>,
 }
 
 impl Surface for Layer {
@@ -103,14 +96,14 @@ impl Surface for Layer {
         })
     }
 
-    fn present(&mut self, canvas: &Pixmap, _: Area) {
-        lock(&self.layers).insert(self.number, canvas.clone());
+    fn present(&mut self, canvas: &Pixmap, _: &[Area]) {
+        *lock(&self.shown) = Some(canvas.clone());
     }
 
     fn poll(&mut self, _: &Pixmap) {}
 
     fn hide(&mut self) {
-        lock(&self.layers).remove(&self.number);
+        *lock(&self.shown) = None;
     }
 }
 
@@ -408,25 +401,24 @@ mod tests {
     #[tokio::test]
     async fn whoever_leaves_only_takes_their_own_marks_along() {
         let mut desktop = open(mpsc::unbounded_channel().0, OwnKeyboard::default(), OwnPhone::default());
-        let (anna, ben) = ((desktop.marks)("Anna"), (desktop.marks)("Ben"));
+        let colors = [MarkColor::Yellow, MarkColor::LightBlue];
+        let (anna, ben) = ((desktop.marks)("Anna", colors[0]), (desktop.marks)("Ben", colors[1]));
         let position = |x: u32, y: u32| ((x * 65535 / 1279) as u16, (y * 65535 / 719) as u16);
         // Where no square moves by.
         let draw = |marks: &Marks, y| {
-            let (color, at) = (MarkColor::Blue, position(400, y));
-            marks.send(Mark::Start { shape: Shape::Line, color, fades: false, at });
+            marks.send(Mark::Start { shape: Shape::Line, fades: false, at: position(400, y) });
             marks.send(Mark::Extend(vec![position(560, y)]));
         };
         draw(&anna, 600);
         draw(&ben, 200);
         let mut shows = async |expected: [bool; 2]| {
             let wait = desktop.frames.wait_for(|frame| {
-                let is_blue = |y: usize| {
-                    frame.as_ref().is_some_and(|frame| {
-                        let pixel = &frame.bgra[(y * 1280 + 480) * 4..][..3];
-                        pixel[0] > 180 && pixel[1] > 100
-                    })
+                let is_there = |index: usize| {
+                    let [r, g, b] = colors[index].rgb();
+                    let start = ([600, 200][index] * 1280 + 480) * 4;
+                    frame.as_ref().is_some_and(|frame| frame.bgra[start..][..3] == [b, g, r])
                 };
-                [600, 200].map(is_blue) == expected
+                [0, 1].map(is_there) == expected
             });
             let found = tokio::time::timeout(Duration::from_secs(20), wait).await;
             assert!(found.is_ok(), "never {expected:?}");

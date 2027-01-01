@@ -186,8 +186,10 @@ fn show_message(ui: &mut Ui, message: &Message, computer: &str, first: bool) {
 /// Whoever is connected has a dot in their color. The computer has a screen, which no name can change.
 fn paint_sign(painter: &Painter, place: Rect, by: Option<&Participant>, weak: Color32) {
     if let Some(person) = by {
-        let [r, g, b] = person.color.rgb();
-        painter.circle_filled(place.center(), 4.5, Color32::from_rgb(r, g, b));
+        let [fill, edge] =
+            [person.color.rgb(), person.color.edge()].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        // The ring is for the colors that are as dark or as light as the window.
+        painter.circle(place.center(), 4.5, fill, Stroke::new(1.0, edge));
     } else {
         let screen = Rect::from_min_max(place.min, pos2(place.right(), place.bottom() - 3.0));
         painter.rect_filled(screen, 1.5, weak);

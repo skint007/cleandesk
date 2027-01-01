@@ -1083,20 +1083,20 @@ async fn drawing_on_the_screen() {
     let (address, ticket) = ticket(&mut directory, &device).await;
     let session = Session::open(address, ticket, "Anna".into(), wake());
     // The color in the middle of the picture, where nothing else moves by.
-    let is_blue = || {
+    let is_ours = || {
+        let color = session.everyone().color().rgb();
         session.take_picture().map(|picture| {
             let pixel = &picture.image.as_raw()[(600 * 1280 + 480) * 4..][..3];
-            pixel[2] > 180 && pixel[1] > 100
+            pixel.iter().zip(color).all(|(part, expected)| part.abs_diff(expected) < 40)
         })
     };
     let position = |x: u32, y: u32| ((x * 65535 / 1279) as u16, (y * 65535 / 719) as u16);
-    until("a picture", || is_blue() == Some(false)).await;
-    let (color, at) = (MarkColor::Blue, position(400, 600));
-    session.mark(Mark::Start { shape: Shape::Line, color, fades: false, at });
+    until("a picture", || is_ours() == Some(false)).await;
+    session.mark(Mark::Start { shape: Shape::Line, fades: false, at: position(400, 600) });
     session.mark(Mark::Extend(vec![position(560, 600)]));
-    until("the line", || is_blue() == Some(true)).await;
+    until("the line", || is_ours() == Some(true)).await;
     session.mark(Mark::Clear);
-    until("no line", || is_blue() == Some(false)).await;
+    until("no line", || is_ours() == Some(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

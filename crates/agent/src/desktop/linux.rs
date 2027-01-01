@@ -61,15 +61,10 @@ pub async fn open() -> Result<Desktop> {
     screens_backend.report(targets.iter().map(|target| (target.id(), target.screen())).collect());
     let (frame_tx, frames) = frame_channel();
     let positions: Vec<_> = targets.iter().map(|target| (target.id(), target.position)).collect();
-    let marks = Box::new({
+    let marks = Box::new(marks::start({
         let (screens, all) = (screens_backend.clone(), positions.clone());
-        move |who: &str| {
-            let (screens, all) = (screens.clone(), all.clone());
-            marks::start(who.to_owned(), move || {
-                Ok(Overlay::new(Layers::open(&all, move || screens.shown())?))
-            })
-        }
-    });
+        move || Ok(Overlay::new(Layers::open(&all, move || screens.shown())?))
+    }));
     let outline = Outline::start({
         let (screens, runtime) = (screens_backend.clone(), tokio::runtime::Handle::current());
         move |look| Ok(EdgeLayers::new(Layers::open(&positions, move || screens.shown())?, look, runtime))

@@ -15,6 +15,7 @@ use crate::drawing::{Pen, Tool};
 use crate::icons::{self, Icon};
 use crate::people::{self, avatar, other_in_control};
 use crate::session::Screens;
+use crate::widgets::rgb;
 
 /// How long the pointer has to rest at the edge. The other computer has things up there too, and moving
 /// past must not cover them.
@@ -352,7 +353,8 @@ impl Bar {
         if status.active && status.mode == Mode::Pointing {
             let two_rows = self.full_tools > window.width();
             let below = row(self.middle, self.tools, top.y + self.size.y).center_top();
-            let tools = floating(ctx, "session tools", below, |ui| tools(ui, pen, two_rows));
+            let tools =
+                floating(ctx, "session tools", below, |ui| tools(ui, pen, status.everyone.color(), two_rows));
             action = action.or(tools.inner);
             self.tools = tools.response.rect.size();
             if !two_rows {
@@ -479,21 +481,21 @@ impl Clicks {
 }
 
 /// What to point and draw with.
-fn tools(ui: &mut Ui, pen: &mut Pen, two_rows: bool) -> Option<Action> {
+fn tools(ui: &mut Ui, pen: &mut Pen, color: MarkColor, two_rows: bool) -> Option<Action> {
     if two_rows {
         return ui
             .vertical(|ui| {
-                ui.horizontal(|ui| shapes(ui, pen));
-                ui.horizontal(|ui| colors(ui, pen)).inner
+                ui.horizontal(|ui| shapes(ui, pen, color));
+                ui.horizontal(|ui| drawings(ui, pen, color)).inner
             })
             .inner;
     }
-    shapes(ui, pen);
+    shapes(ui, pen, color);
     separator(ui);
-    colors(ui, pen)
+    drawings(ui, pen, color)
 }
 
-fn shapes(ui: &mut Ui, pen: &mut Pen) {
+fn shapes(ui: &mut Ui, pen: &mut Pen, color: MarkColor) {
     for (tool, icon, tip) in [
         (Tool::Ping, icons::HERE, "Point. Click to say \"here\"."),
         (Tool::Draw(Shape::Pen), icons::PEN, "Draw freely"),
@@ -502,21 +504,16 @@ fn shapes(ui: &mut Ui, pen: &mut Pen) {
         (Tool::Draw(Shape::Box), icons::BOX, "Box"),
         (Tool::Draw(Shape::Circle), icons::CIRCLE, "Circle"),
     ] {
-        let look = if pen.tool == tool { Look::Chosen } else { Look::Plain };
+        let look = if pen.tool == tool { Look::Chosen(color) } else { Look::Plain };
         if Clicks::on(tip, &button(ui, icon, look, tip)) {
             pen.tool = tool;
         }
     }
 }
 
-/// And how, and what to do with what is there.
-fn colors(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
-    for color in MarkColor::ALL {
-        if Clicks::on(color.rgb(), &color_button(ui, color, pen.color == color)) {
-            pen.color = color;
-        }
-    }
-    separator(ui);
+/// What they look like, and what to do with those that are there.
+fn drawings(ui: &mut Ui, pen: &mut Pen, color: MarkColor) -> Option<Action> {
+    own_color(ui, color);
     let (look, tip) = if pen.fades {
         (Look::On, "Drawings fade after 4 seconds")
     } else {
@@ -530,17 +527,14 @@ fn colors(ui: &mut Ui, pen: &mut Pen) -> Option<Action> {
     undo.then_some(Mark::Undo).or(clear.then_some(Mark::Clear)).map(Action::Mark)
 }
 
-fn color_button(ui: &mut Ui, color: MarkColor, chosen: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(26.0, HEIGHT), Sense::click());
-    let [r, g, b] = color.rgb();
-    ui.painter().circle_filled(rect.center(), 8.0, Color32::from_rgb(r, g, b));
-    if chosen || response.hovered() {
-        let ring = if chosen { Color32::WHITE } else { DIMMED };
-        ui.painter().circle_stroke(rect.center(), 11.0, Stroke::new(2.0, ring));
-    }
-    let name = format!("{color:?}");
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, &name));
-    response.on_hover_text(&name)
+/// Only shows it. The other computer chooses it, so that no two people have the same.
+fn own_color(ui: &mut Ui, color: MarkColor) {
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, HEIGHT), Sense::hover());
+    let edge = Stroke::new(1.5, rgb(color.edge()));
+    ui.painter().circle(rect.center(), 8.0, rgb(color.rgb()), edge);
+    let tip = format!("Your pointer and drawings there are {}", color.name());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &tip));
+    response.on_hover_text(&tip);
 }
 
 /// Says what the mode is while the bar is hidden, and whether there is something to read.
@@ -917,8 +911,8 @@ fn mode_button(ui: &mut Ui, mode: Mode, status: &Status, compact: bool) -> bool 
 enum Look {
     Plain,
     On,
-    /// The one of several that is used.
-    Chosen,
+    /// The one of several that is used. It draws in this color.
+    Chosen(MarkColor),
     /// Crossed out.
     Off,
     Dimmed,
@@ -929,19 +923,23 @@ enum Look {
 fn button(ui: &mut Ui, icon: Icon, look: Look, tip: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(HEIGHT), Sense::click());
     let fill = match look {
+        Look::Chosen(color) => rgb(color.rgb()),
         Look::Leave if response.hovered() => LEAVING,
         _ if response.hovered() => HOVERED,
         Look::On => ON,
-        Look::Chosen => POINTING,
         _ => BACKGROUND,
     };
     let color = match look {
         Look::Off | Look::Dimmed => DIMMED,
         Look::On => Color32::from_rgb(207, 227, 255),
-        Look::Chosen => Color32::WHITE,
+        Look::Chosen(color) => rgb(color.edge()),
         Look::Plain | Look::Leave => TEXT,
     };
     ui.painter().rect_filled(rect, 7.0, fill);
+    if let Look::Chosen(_) = look {
+        // A dark one would hardly be different from the bar.
+        ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    }
     let area = Rect::from_center_size(rect.center(), Vec2::splat(ICON));
     icons::paint(ui.painter(), area, icon, color);
     if look == Look::Off {

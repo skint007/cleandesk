@@ -1,6 +1,6 @@
 //! Turns what the user does with the pointer in "Pointing" into marks on the other computer's screen.
 
-use cleandesk_proto::{Mark, MarkColor, Point, Shape};
+use cleandesk_proto::{Mark, Point, Shape};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tool {
@@ -12,11 +12,10 @@ pub(crate) enum Tool {
 
 pub(crate) struct Pen {
     pub tool: Tool,
-    pub color: MarkColor,
     /// Whether drawings go away by themselves.
     pub fades: bool,
-    /// Where the other computer shows our pointer, and in which color.
-    shown: Option<(Point, MarkColor)>,
+    /// Where the other computer shows our pointer.
+    shown: Option<Point>,
     drawing: bool,
     /// Points of the drawing that were not sent yet.
     points: Vec<Point>,
@@ -24,14 +23,7 @@ pub(crate) struct Pen {
 
 impl Default for Pen {
     fn default() -> Self {
-        Self {
-            tool: Tool::default(),
-            color: MarkColor::default(),
-            fades: true,
-            shown: None,
-            drawing: false,
-            points: Vec::new(),
-        }
+        Self { tool: Tool::default(), fades: true, shown: None, drawing: false, points: Vec::new() }
     }
 }
 
@@ -41,12 +33,11 @@ impl Pen {
     }
 
     pub fn press(&mut self, at: Point, send: &mut impl FnMut(Mark)) {
-        let color = self.color;
         match self.tool {
-            Tool::Ping => send(Mark::Ping { at, color }),
+            Tool::Ping => send(Mark::Ping(at)),
             Tool::Draw(shape) => {
                 self.release(send);
-                send(Mark::Start { shape, color, fades: self.fades, at });
+                send(Mark::Start { shape, fades: self.fades, at });
                 self.drawing = true;
             }
         }
@@ -69,10 +60,9 @@ impl Pen {
     /// the picture.
     pub fn update(&mut self, at: Option<Point>, send: &mut impl FnMut(Mark)) {
         self.send_points(send);
-        let shown = at.map(|at| (at, self.color));
-        if self.shown != shown {
-            self.shown = shown;
-            send(Mark::Pointer { at, color: self.color });
+        if self.shown != at {
+            self.shown = at;
+            send(Mark::Pointer(at));
         }
     }
 
@@ -93,8 +83,6 @@ impl Pen {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const COLOR: MarkColor = MarkColor::Red;
 
     fn marks(act: impl FnOnce(&mut Pen, &mut dyn FnMut(Mark))) -> Vec<Mark> {
         let (mut pen, mut sent) = (Pen::default(), Vec::new());
@@ -119,12 +107,12 @@ mod tests {
         assert_eq!(
             sent,
             [
-                Mark::Start { shape: Shape::Pen, color: COLOR, fades: true, at: (1, 1) },
+                Mark::Start { shape: Shape::Pen, fades: true, at: (1, 1) },
                 Mark::Extend(vec![(2, 2), (3, 3)]),
-                Mark::Pointer { at: Some((3, 3)), color: COLOR },
+                Mark::Pointer(Some((3, 3))),
                 Mark::Extend(vec![(4, 4)]),
                 Mark::Finish,
-                Mark::Pointer { at: None, color: COLOR },
+                Mark::Pointer(None),
                 Mark::Clear,
             ]
         );
@@ -137,6 +125,6 @@ mod tests {
             pen.move_to((2, 2));
             pen.release(&mut send);
         });
-        assert_eq!(sent, [Mark::Ping { at: (1, 1), color: COLOR }]);
+        assert_eq!(sent, [Mark::Ping((1, 1))]);
     }
 }

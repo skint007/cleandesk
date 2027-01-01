@@ -452,6 +452,17 @@ pub struct Everyone {
     pub wishes: u64,
 }
 
+impl Everyone {
+    /// The color of the receiver.
+    pub fn color(&self) -> MarkColor {
+        self.people
+            .iter()
+            .find(|person| person.number == self.you)
+            .map(|person| person.color)
+            .unwrap_or_default()
+    }
+}
+
 /// Someone who is connected to the computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Participant {
@@ -620,23 +631,17 @@ pub struct Screen {
 /// A position on the shown screen, on the same scale as [`InputEvent::PointerMove`].
 pub type Point = (u16, u16);
 
-/// What a viewer shows on top of the other computer's screen, without touching anything there.
+/// What a viewer shows on top of the other computer's screen, without touching anything there. The agent draws it in the
+/// color that it gave this person, see [`Participant::color`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mark {
     /// The viewer's own pointer, with their name. `None` takes it away.
-    Pointer {
-        at: Option<Point>,
-        color: MarkColor,
-    },
+    Pointer(Option<Point>),
     /// A ripple that says "here".
-    Ping {
-        at: Point,
-        color: MarkColor,
-    },
+    Ping(Point),
     /// Starts a drawing.
     Start {
         shape: Shape,
-        color: MarkColor,
         /// Whether it goes away by itself some time after [`Self::Finish`].
         fades: bool,
         at: Point,
@@ -661,24 +666,44 @@ pub enum Shape {
     Circle,
 }
 
+/// Says whose pointer and drawings these are. Two light and two dark ones, each yellowish or bluish, because that is what
+/// people with a color vision deficiency can tell apart too. The tests say how different they have to be.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarkColor {
     #[default]
-    Red,
     Yellow,
-    Green,
-    Blue,
+    DarkBlue,
+    Brown,
+    LightBlue,
 }
 
 impl MarkColor {
-    pub const ALL: [Self; 4] = [Self::Red, Self::Yellow, Self::Green, Self::Blue];
+    /// In the order in which people get them.
+    pub const ALL: [Self; 4] = [Self::Yellow, Self::DarkBlue, Self::Brown, Self::LightBlue];
 
     pub fn rgb(self) -> [u8; 3] {
         match self {
-            Self::Red => [255, 90, 79],
-            Self::Yellow => [255, 201, 60],
-            Self::Green => [61, 220, 132],
-            Self::Blue => [77, 163, 255],
+            Self::Yellow => [255, 214, 0],
+            Self::DarkBlue => [20, 50, 130],
+            Self::Brown => [118, 40, 0],
+            Self::LightBlue => [85, 205, 255],
+        }
+    }
+
+    /// For what is written on it, and for a thin line around it. Whatever is behind that, one of the two is visible.
+    pub fn edge(self) -> [u8; 3] {
+        match self {
+            Self::Yellow | Self::LightBlue => [20, 23, 27],
+            Self::DarkBlue | Self::Brown => [255; 3],
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Yellow => "yellow",
+            Self::DarkBlue => "dark blue",
+            Self::Brown => "brown",
+            Self::LightBlue => "light blue",
         }
     }
 }
@@ -808,6 +833,97 @@ pub enum MouseButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Matrix = [[f32; 3]; 3];
+
+    fn multiply(matrix: &Matrix, by: [f32; 3]) -> [f32; 3] {
+        matrix.map(|row| row.iter().zip(by).map(|(a, b)| a * b).sum())
+    }
+
+    /// Without the curve that is in the usual values.
+    fn linear(color: [u8; 3]) -> [f32; 3] {
+        color
+            .map(|part| f32::from(part) / 255.0)
+            .map(|part| if part <= 0.04045 { part / 12.92 } else { ((part + 0.055) / 1.055).powf(2.4) })
+    }
+
+    /// As the guidelines for accessibility (WCAG) define it, from 1 to 21.
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+        let light = |color| multiply(&[[0.2126, 0.7152, 0.0722]; 3], linear(color))[0] + 0.05;
+        light(a).max(light(b)) / light(a).min(light(b))
+    }
+
+    /// How different two colors look, as the distance in the color space Oklab. Black and white are 1 apart.
+    fn distance(a: [u8; 3], b: [u8; 3], vision: &Matrix) -> f32 {
+        const CONES: Matrix = [
+            [0.412_221_46, 0.536_332_55, 0.051_445_995],
+            [0.211_903_5, 0.680_699_5, 0.107_396_96],
+            [0.088_302_46, 0.281_718_85, 0.629_978_7],
+        ];
+        const LAB: Matrix = [
+            [0.210_454_26, 0.793_617_8, -0.004_072_047],
+            [1.977_998_5, -2.428_592_2, 0.450_593_7],
+            [0.025_904_037, 0.782_771_77, -0.808_675_77],
+        ];
+        let seen = |color| {
+            let light = multiply(vision, linear(color)).map(|part| part.clamp(0.0, 1.0));
+            multiply(&LAB, multiply(&CONES, light).map(f32::cbrt))
+        };
+        seen(a).iter().zip(seen(b)).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn everybody_can_tell_the_colors_apart() {
+        /// What someone sees without one kind of cone, from "A Physiologically-based Model for Simulation of Color
+        /// Vision Deficiency" by Machado, Oliveira and Fernandes.
+        const VISIONS: [(&str, Matrix); 4] = [
+            ("normal", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            (
+                "protanopia",
+                [
+                    [0.152_286, 1.052_583, -0.204_868],
+                    [0.114_503, 0.786_281, 0.099_216],
+                    [-0.003_882, -0.048_116, 1.051_998],
+                ],
+            ),
+            (
+                "deuteranopia",
+                [
+                    [0.367_322, 0.860_646, -0.227_968],
+                    [0.280_085, 0.672_501, 0.047_413],
+                    [-0.011_82, 0.042_94, 0.968_881],
+                ],
+            ),
+            (
+                "tritanopia",
+                [
+                    [1.255_528, -0.076_749, -0.178_779],
+                    [-0.078_411, 0.930_809, 0.147_602],
+                    [0.004_733, 0.691_367, 0.303_9],
+                ],
+            ),
+        ];
+        /// The outline at first, and the modes in the viewer: viewing, pointing, controlling.
+        const TAKEN: [[u8; 3]; 4] = [[255, 0, 0], [29, 98, 184], [122, 79, 192], [184, 95, 23]];
+
+        assert!((contrast([255; 3], [0; 3]) - 21.0).abs() < 0.01);
+        assert!((distance([255; 3], [0; 3], &VISIONS[0].1) - 1.0).abs() < 0.01);
+        for (index, color) in MarkColor::ALL.into_iter().enumerate() {
+            // With 9 between the two, one of them has at least 3 on any background.
+            let edge = contrast(color.rgb(), color.edge());
+            assert!(edge >= 9.0, "{color:?}: {edge}");
+            for (vision, matrix) in &VISIONS {
+                for other in &MarkColor::ALL[index + 1..] {
+                    let distance = distance(color.rgb(), other.rgb(), matrix);
+                    assert!(distance >= 0.15, "{vision}, {color:?} and {other:?}: {distance}");
+                }
+                for taken in TAKEN {
+                    let distance = distance(color.rgb(), taken, matrix);
+                    assert!(distance >= 0.12, "{vision}, {color:?} and {taken:?}: {distance}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn programs_from_before_understand_an_offer() {

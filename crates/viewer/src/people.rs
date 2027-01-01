@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use cleandesk_proto::{Everyone, MarkColor, Participant};
+use cleandesk_proto::{Everyone, Participant};
 use eframe::egui::{
     Align2, Color32, FontId, Label, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
@@ -10,6 +10,7 @@ use eframe::egui::{
 use crate::bar::CONTROLLING;
 use crate::icons::{self, Icon};
 use crate::theme::{Palette, medium};
+use crate::widgets::rgb;
 
 /// How long it says that somebody has come or left.
 const NOTE_TIME: Duration = Duration::from_secs(5);
@@ -64,11 +65,6 @@ pub(crate) fn summary(everyone: &Everyone) -> String {
     format!("Connected: {}", names.collect::<Vec<_>>().join(", "))
 }
 
-fn color(color: MarkColor) -> Color32 {
-    let [r, g, b] = color.rgb();
-    Color32::from_rgb(r, g, b)
-}
-
 /// A circle in someone's color, with their first letter. Whoever controls has the arrow next to it, in front of
 /// `background`.
 pub(crate) fn avatar(
@@ -79,10 +75,13 @@ pub(crate) fn avatar(
     controls: bool,
     background: Color32,
 ) {
-    painter.circle(center, radius, color(person.color), Stroke::new(2.0, background));
+    let edge = rgb(person.color.edge());
+    painter.circle(center, radius, rgb(person.color.rgb()), Stroke::new(2.0, background));
+    // Two of the colors are as dark as the bar.
+    painter.circle_stroke(center, radius - 1.0, Stroke::new(1.0, edge));
     let letter = person.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
     let letter: String = letter.to_uppercase().collect();
-    painter.text(center, Align2::CENTER_CENTER, letter, medium(radius * 1.15), Color32::from_gray(20));
+    painter.text(center, Align2::CENTER_CENTER, letter, medium(radius * 1.15), edge);
     if controls {
         let (at, size) = (center + vec2(radius, radius) * 0.72, radius * 0.62);
         painter.circle(at, size, CONTROLLING, Stroke::new(1.5, background));
@@ -203,6 +202,8 @@ impl Notes {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use cleandesk_proto::MarkColor;
+
     use super::*;
 
     pub(crate) fn person(number: u64, name: &str, viewer: Option<&str>) -> Participant {

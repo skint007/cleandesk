@@ -86,13 +86,14 @@ struct Request {
 }
 
 impl Control {
-    /// `number` is the one of the session.
-    pub fn join(&mut self, number: u64, person: PersonId, caller: &Caller, takes_over: bool) {
+    /// `number` is the one of the session. Returns what color they get.
+    pub fn join(&mut self, number: u64, person: PersonId, caller: &Caller, takes_over: bool) -> MarkColor {
         let uses = |color: &MarkColor| self.people.iter().filter(|member| member.color == *color).count();
         // The first one that is free, if there is one.
         let color = MarkColor::ALL.into_iter().min_by_key(uses).unwrap_or_default();
         let (name, viewer) = (caller.who().to_owned(), caller.viewer().map(str::to_owned));
         self.people.push(Member { number, person, name, viewer, color, wishes: 0, takes_over, news: None });
+        color
     }
 
     /// Counts what someone wants, so that their viewer can tell which state is the answer to that.

@@ -69,13 +69,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use cleandesk_proto::InputEvent;
+use cleandesk_proto::{InputEvent, MarkColor};
 pub use clipboard::Clipboard;
 pub(crate) use clipboard::ClipboardBackend;
 pub use input_lock::InputLock;
 pub(crate) use marks::Marks;
 #[cfg(test)]
-pub(crate) use marks::Queue;
+pub(crate) use marks::{Bell, Queue};
 pub(crate) use native_corner::Corner;
 pub use screens::Screens;
 pub(crate) use screens::{ScreenId, ScreensBackend};
@@ -233,15 +233,18 @@ pub enum Answer {
     Always,
 }
 
+/// Takes the name and the color of someone.
+type ShowMarks = dyn Fn(&str, MarkColor) -> Marks + Send + Sync;
+
 /// The open screen and input devices. Belongs to all sessions together, see [`crate::shared`]. Dropping it ends it.
 pub struct Desktop {
     pub frames: Frames,
     pub input: mpsc::Sender<InputEvent>,
     pub clipboard: Clipboard,
     pub screens: Screens,
-    /// Makes a layer on top of the selected screen, for what someone with this name shows there. One for each session, so
-    /// that each has its own pointer and drawings, which are gone when it is dropped.
-    pub marks: Box<dyn Fn(&str) -> Marks + Send + Sync>,
+    /// Lets someone show things on top of the selected screen, with this name and in this color. Once for each session, so
+    /// that each has its own pointer and drawings, which are gone when the result is dropped.
+    pub marks: Box<ShowMarks>,
     /// Of the computer's own keyboard and mouse.
     pub lock: InputLock,
 }

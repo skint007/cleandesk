@@ -49,14 +49,10 @@ pub async fn open() -> Result<Desktop> {
     let (screens, backend) = Screens::new(main);
     report_screens(&backend, &areas);
     let screen_for_input = backend.clone();
-    let marks = Box::new({
+    let marks = Box::new(marks::start({
         let screens = backend.clone();
-        move |who: &str| {
-            let screens = screens.clone();
-            let area = move || screens.pick(&screen_areas()).map(|(_, area)| area);
-            marks::start(who.to_owned(), move || Ok(Overlay::new(area)))
-        }
-    });
+        move || Ok(Overlay::new(move || screens.pick(&screen_areas()).map(|(_, area)| area)))
+    }));
     let outline = Outline::start({
         let screens = backend.clone();
         move |look| Ok(EdgeWindows::new(look, move || screens.pick(&screen_areas()).map(|(_, area)| area)))
