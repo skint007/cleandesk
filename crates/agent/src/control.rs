@@ -77,12 +77,13 @@ struct Request {
 }
 
 impl Control {
-    /// `number` is the one of the session.
-    pub fn join(&mut self, number: u64, person: PersonId, name: String, takes_over: bool) {
+    /// `number` is the one of the session. Returns what color they get.
+    pub fn join(&mut self, number: u64, person: PersonId, name: String, takes_over: bool) -> MarkColor {
         let uses = |color: &MarkColor| self.people.iter().filter(|member| member.color == *color).count();
         // The first one that is free, if there is one.
         let color = MarkColor::ALL.into_iter().min_by_key(uses).unwrap_or_default();
         self.people.push(Member { number, person, name, color, takes_over, news: None });
+        color
     }
 
     pub fn leave(&mut self, number: u64, now: Instant) {

@@ -20,7 +20,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 };
 
 use super::ScreenId;
-use super::marks::{Area, Attempts, Place, Surface};
+use super::marks::{Area, Areas, Attempts, Place, Surface};
 
 /// The desktop can still be reading one while we already draw the next.
 const BUFFERS: usize = 3;
@@ -112,9 +112,9 @@ struct Window {
     layer: Layer,
     memory: Memory,
     /// What each buffer does not show yet.
-    stale: [Option<Area>; BUFFERS],
+    stale: [Areas; BUFFERS],
     /// What the desktop has not been told about yet, because no buffer was free.
-    owed: Option<Area>,
+    owed: Areas,
 }
 
 impl<F: Fn() -> Option<ScreenId>> Layers<F> {
@@ -270,29 +270,30 @@ impl<F: Fn() -> Option<ScreenId>> Overlay<F> {
             scale: scale as f32,
         };
         let memory = self.layers.memory((place.width as i32, place.height as i32), BUFFERS)?;
-        Ok(Window { place, layer, memory, stale: [None; BUFFERS], owed: None })
+        Ok(Window { place, layer, memory, stale: Default::default(), owed: Areas::default() })
     }
 
     fn show(&mut self, canvas: &Pixmap) -> Result<()> {
         self.layers.read()?;
         let Some(window) = &mut self.window else { return Ok(()) };
         let free = &mut self.layers.state.free;
-        let (Some(changed), Some(number)) = (window.owed, free.iter().position(|free| *free)) else {
+        let Some(number) = free.iter().position(|free| *free).filter(|_| !window.owed.is_empty()) else {
             return Ok(());
         };
-        if let Some(stale) = window.stale[number].take() {
-            window.copy(canvas, stale, number)?;
+        for stale in std::mem::take(&mut window.stale[number]).iter() {
+            window.copy(canvas, *stale, number)?;
         }
         free[number] = false;
-        window.owed = None;
         let surface = &window.layer.surface;
         surface.attach(Some(&window.memory.buffers[number]), 0, 0);
-        surface.damage_buffer(
-            changed.left as i32,
-            changed.top as i32,
-            changed.width() as i32,
-            changed.height() as i32,
-        );
+        for changed in std::mem::take(&mut window.owed).iter() {
+            surface.damage_buffer(
+                changed.left as i32,
+                changed.top as i32,
+                changed.width() as i32,
+                changed.height() as i32,
+            );
+        }
         surface.commit();
         self.layers.queue.flush()?;
         Ok(())
@@ -339,10 +340,10 @@ impl<F: Fn() -> Option<ScreenId>> Surface for Overlay<F> {
         self.window.as_ref().map(|window| window.place)
     }
 
-    fn present(&mut self, canvas: &Pixmap, changed: Area) {
+    fn present(&mut self, canvas: &Pixmap, changed: &[Area]) {
         if let Some(window) = &mut self.window {
-            for area in window.stale.iter_mut().chain([&mut window.owed]) {
-                *area = Some(area.map_or(changed, |area| area.union(changed)));
+            for areas in window.stale.iter_mut().chain([&mut window.owed]) {
+                areas.extend(changed.iter().copied());
             }
         }
         self.poll(canvas);

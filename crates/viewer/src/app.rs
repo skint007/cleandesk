@@ -914,6 +914,7 @@ impl Remote {
             call: self.has_call(),
             volume: self.volume.get(),
             lock: self.session.lock(),
+            color: self.session.everyone().color(),
         };
         match self.bar.show(ctx, place, &status, options, &mut self.pen) {
             None => {}

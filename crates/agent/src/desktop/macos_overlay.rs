@@ -83,7 +83,7 @@ impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
         })
     }
 
-    fn present(&mut self, canvas: &Pixmap, _changed: Area) {
+    fn present(&mut self, canvas: &Pixmap, _changed: &[Area]) {
         let picture = Picture {
             data: canvas.data().to_vec(),
             width: canvas.width() as usize,

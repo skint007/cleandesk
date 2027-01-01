@@ -232,6 +232,7 @@ While controlling a Windows computer, your own pointer takes the shape that it h
 resizing a window.
 
 Between the two is pointing: the other person sees your pointer with your name on it and keeps their own mouse.
+Your pointer and your drawings have a color that the other computer chooses, so that everybody there has another one.
 A click makes a ripple there, to say "here", and with the other tools you can draw on their screen. Drawings
 fade after 4 seconds unless you turn that off, and are gone when you leave this mode. Clicks go through them.
 On Linux this needs a desktop with the layer shell protocol, such as KDE. It does not show on a lock screen.

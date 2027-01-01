@@ -10,7 +10,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::marks::{Area, Attempts, Place, Surface};
+use super::marks::{Area, Areas, Attempts, Place, Surface};
 use super::native::wide;
 
 pub(super) struct Overlay<F> {
@@ -32,7 +32,7 @@ struct Window {
     /// The bitmap's contents, 4 bytes per pixel from the top left.
     pixels: *mut u8,
     /// What Windows did not show yet, because it did not let us.
-    owed: Option<Area>,
+    owed: Areas,
 }
 
 impl<F: FnMut() -> Option<RECT>> Overlay<F> {
@@ -51,7 +51,7 @@ impl<F: FnMut() -> Option<RECT>> Overlay<F> {
 
     /// Whether Windows shows everything that it got from us.
     pub fn is_presented(&self) -> bool {
-        self.window.as_ref().is_some_and(|window| window.owed.is_none())
+        self.window.as_ref().is_some_and(|window| window.owed.is_empty())
     }
 }
 
@@ -79,18 +79,18 @@ impl<F: FnMut() -> Option<RECT>> Surface for Overlay<F> {
         self.window.as_ref().map(|window| window.place)
     }
 
-    fn present(&mut self, canvas: &Pixmap, changed: Area) {
+    fn present(&mut self, canvas: &Pixmap, changed: &[Area]) {
         if let Some(window) = &mut self.window {
-            window.copy(canvas, changed);
+            for area in changed {
+                window.copy(canvas, *area);
+            }
             window.update(changed);
         }
     }
 
     fn poll(&mut self, _canvas: &Pixmap) {
-        if let Some(window) = &mut self.window
-            && let Some(owed) = window.owed
-        {
-            window.update(owed);
+        if let Some(window) = &mut self.window {
+            window.update(&[]);
         }
         // Other programs that send something to all windows would have to wait for ours.
         // SAFETY: a message has numbers and a handle, and all of them may be zero. Windows fills it in before we pass it on.
@@ -155,7 +155,7 @@ impl Window {
                 bitmap: null_mut(),
                 before: null_mut(),
                 pixels: null_mut(),
-                owed: None,
+                owed: Areas::default(),
             };
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader = BITMAPINFOHEADER {
@@ -176,7 +176,7 @@ impl Window {
             window.pixels = pixels.cast();
             window.before = SelectObject(dc, window.bitmap);
             // All of it is transparent so far.
-            window.update(Area { left: 0, top: 0, right: width as u32, bottom: height as u32 });
+            window.update(&[Area { left: 0, top: 0, right: width as u32, bottom: height as u32 }]);
             ShowWindow(handle, SW_SHOWNOACTIVATE);
             Ok(window)
         }
@@ -199,9 +199,20 @@ impl Window {
         }
     }
 
-    /// Fails for a moment while Windows shows something of its own, such as the question for an administrator.
-    fn update(&mut self, changed: Area) {
-        let changed = self.owed.map_or(changed, |owed| owed.union(changed));
+    /// Shows these parts, and what is still owed. Fails for a moment while Windows shows something of its own, such as the
+    /// question for an administrator.
+    fn update(&mut self, changed: &[Area]) {
+        let mut areas = std::mem::take(&mut self.owed);
+        areas.extend(changed.iter().copied());
+        for area in areas.iter() {
+            if !self.show(area) {
+                self.owed.add(*area);
+            }
+        }
+    }
+
+    /// Returns whether Windows has taken it.
+    fn show(&self, changed: &Area) -> bool {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -230,8 +241,7 @@ impl Window {
         };
         // SAFETY: everything that the structure points to is above and outlives the call. The window is there for as long
         // as `self`, and so is the context, which has the bitmap.
-        let shown = unsafe { UpdateLayeredWindowIndirect(self.handle, &info) } != 0;
-        self.owed = (!shown).then_some(changed);
+        unsafe { UpdateLayeredWindowIndirect(self.handle, &info) != 0 }
     }
 }
 

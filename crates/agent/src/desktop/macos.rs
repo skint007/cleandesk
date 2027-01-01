@@ -74,14 +74,10 @@ pub async fn open() -> Result<Desktop> {
     let (capturing, capture_ended) = oneshot::channel::<()>();
     let (screens, backend) = Screens::new(Some(CGMainDisplayID().into()));
     let screen_for_input = backend.clone();
-    let marks = Box::new({
+    let marks = Box::new(marks::start({
         let screens = backend.clone();
-        move |who: &str| {
-            let screens = screens.clone();
-            let area = move || shown_display(&screens).map(|display| CGDisplayBounds(display));
-            marks::start(who.to_owned(), move || Ok(Overlay::new(area)))
-        }
-    });
+        move || Ok(Overlay::new(move || shown_display(&screens).map(|display| CGDisplayBounds(display))))
+    }));
     std::thread::Builder::new().name("capture".into()).spawn(move || {
         let _awake = awake;
         let _capturing = capturing;
