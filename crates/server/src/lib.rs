@@ -575,9 +575,9 @@ impl Server {
         };
         let (Viewer { id: person, name: viewer, .. }, access, ask_again, takes_over) =
             self.blocking(look_up).await?;
-        let (address, agent) = lock(&self.agents)
+        let (address, agent, mut news) = lock(&self.agents)
             .get(device)
-            .map(|agent| (agent.address.clone(), agent.tx.clone()))
+            .map(|agent| (agent.address.clone(), agent.tx.clone(), agent.access.subscribe()))
             .context("this computer is offline")?;
 
         info!(viewer, device, "introducing viewer to computer");
@@ -588,6 +588,10 @@ impl Server {
         let _pending = PendingOffer { server: self, offer };
         let delivered = tokio::time::timeout(OFFER_TIMEOUT, async {
             let ticket = ticket.clone();
+            // First, what is set for it, which it may not know yet, because it has just come online or that has just
+            // changed. It would ask although nobody has to, and maybe nobody is there to answer. Once nothing is left here,
+            // it is in the queue, see `pass_on`.
+            news.wait_for(|news| news.answer.is_none() && news.now.is_none()).await.ok()?;
             // It can have come back just now, and not know yet.
             if ask_again {
                 agent.send(ServerToAgent::AskAgain(vec![person.clone()])).await.ok()?;
@@ -850,6 +854,28 @@ mod tests {
             }
             world.hears().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_computer_hears_what_is_set_before_anybody_comes() {
+        let mut world = world(Db::in_memory().unwrap());
+        world.admin_sets(Unattended).await;
+        world.hears().await;
+        // It is online, but what passes this on has not started yet.
+        let access = watch::Sender::new(AccessNews { answer: None, now: Some(Unattended) });
+        lock(&world.server.agents).get_mut(&world.device).unwrap().access = access.clone();
+        let (server, device, admin) = (world.server.clone(), world.device.clone(), world.admin.clone());
+        let introducing = tokio::spawn(async move { server.introduce(&device, &admin).await });
+        while lock(&world.server.offers).is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        settle().await;
+        let queue = lock(&world.server.agents)[&world.device].tx.clone();
+        tokio::spawn(AccessNews::pass_on(access, queue));
+        assert!(matches!(world.queue.recv().await, Some(ServerToAgent::Access(Unattended))));
+        let Some(ServerToAgent::Offer { offer, .. }) = world.queue.recv().await else { panic!() };
+        lock(&world.server.offers).remove(&offer).unwrap().1.send(()).unwrap();
+        assert!(introducing.await.unwrap().is_ok());
     }
 
     #[tokio::test]
