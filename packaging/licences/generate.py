@@ -145,13 +145,15 @@ def generate():
         # Texts from elsewhere were only checked for these versions.
         for crate in notice.get("checked", []):
             name, _, version = crate.partition(" ")
-            noticed.add((name, version))
+            if "instead" in notice:
+                noticed.add((name, version))
             if (name, version) not in libraries:
                 problems.append(f"{crate} is in notices.toml, but not in the programs. If there is another version now, "
                                 "check its licence and change it there")
         if "crate" in notice:
             for version, folder in folders(notice["crate"]):
-                noticed.add((notice["crate"], version))
+                if "instead" in notice:
+                    noticed.add((notice["crate"], version))
                 for name in notice["files"]:
                     seen.add(folder / name)
                     if (folder / name).is_file():
@@ -184,8 +186,9 @@ def generate():
             if inside.parts[0] in ("benches", "examples", "tests"):
                 continue
             native |= path.suffix.lower() in NATIVE
-            deeper = len(inside.parts) > 1 or re.match("notice|patents", path.name, re.I)
-            if deeper and path.suffix != ".rs" and LICENCE_FILE.fullmatch(path.name) and path not in seen \
+            # Next to Cargo.toml, `cargo about` only takes the licences that count.
+            other = len(inside.parts) > 1 or re.search("notice|patents|third.?party", path.name, re.I)
+            if other and path.suffix != ".rs" and any(map(LICENCE_FILE.fullmatch, inside.parts)) and path not in seen \
                     and f"{name}/{inside.as_posix()}" not in known["files"]:
                 problems.append(f"{name} {version} has another licence in {inside}. Add it to notices.toml")
         if native and name not in known["native"]:
