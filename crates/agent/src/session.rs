@@ -15,6 +15,7 @@ use tracing::info;
 use crate::call::{self, Call};
 use crate::chat::Chat;
 use crate::desktop::{Answer, Caller};
+use crate::door::Connected;
 use crate::flow::Flow;
 use crate::{Agent, Offer, lock, sound, video};
 
@@ -68,9 +69,9 @@ pub(crate) async fn serve(
 
     let reason = match Active::claim(agent, &offer.viewer) {
         Err(reason) => reason,
-        Ok(_active) => {
+        Ok(mut active) => {
             info!(viewer = offer.viewer, "session requested");
-            let result = session(agent, &offer, &caller, &tx, &mut incoming).await;
+            let result = session(agent, &mut active, &offer, &caller, &tx, &mut incoming).await;
             info!(viewer = offer.viewer, "session over: {result:?}");
             match result {
                 Ok(reason) => reason.to_owned(),
@@ -85,6 +86,7 @@ pub(crate) async fn serve(
 /// Returns why the session ended.
 async fn session(
     agent: &Agent,
+    active: &mut Active<'_>,
     offer: &Offer,
     caller: &Caller,
     tx: &mpsc::Sender<AgentToViewer>,
@@ -113,7 +115,7 @@ async fn session(
     };
     let mut ended = agent.ended.subscribe();
     let (mut open_chat, mut open_call) = (agent.chat.subscribe(), agent.call.subscribe());
-    let (number, _connected) = agent.show_connected(caller.who());
+    let number = active.show(caller.who());
     let _notice = agent.backend.announce(caller).await;
     // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
     if !asked && asks() {
@@ -288,7 +290,11 @@ async fn disconnected(incoming: &mut mpsc::Receiver<ViewerToAgent>) {
 }
 
 /// Marks the computer as in use until dropped.
-struct Active<'a>(&'a Agent);
+struct Active<'a> {
+    agent: &'a Agent,
+    /// While the tray shows it.
+    shown: Option<Connected<'a>>,
+}
 
 impl<'a> Active<'a> {
     /// Fails with the reason why nobody can connect now.
@@ -299,15 +305,25 @@ impl<'a> Active<'a> {
             None if agent.door.is_closed() => Err(CLOSED.into()),
             None => {
                 *active = Some(viewer.to_owned());
-                Ok(Self(agent))
+                Ok(Self { agent, shown: None })
             }
         }
+    }
+
+    /// Shows in the tray who is connected. Returns the number of the session.
+    fn show(&mut self, name: &str) -> u64 {
+        let (number, connected) = self.agent.show_connected(name);
+        self.shown = Some(connected);
+        number
     }
 }
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.active) = None;
+        let mut active = lock(&self.agent.active);
+        // At the same time. Whoever sees in the tray that nobody is connected can connect right away.
+        self.shown = None;
+        *active = None;
     }
 }
 
@@ -367,7 +383,14 @@ impl Held {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use cleandesk_proto::Secret;
+
     use super::*;
+    use crate::Config;
+    use crate::desktop::Backend;
+    use crate::door::Door;
 
     /// What the desktop gets for an event while it is not busy.
     fn pass_on(held: &mut Held, event: InputEvent) -> Vec<InputEvent> {
@@ -397,6 +420,31 @@ mod tests {
         assert_eq!(held.allowed(InputEvent::Scroll { dx: f32::NAN, dy: 0.0 }), []);
         let limited = InputEvent::Scroll { dx: 0.0, dy: 100.0 };
         assert_eq!(held.allowed(InputEvent::Scroll { dx: 0.0, dy: f32::MAX }), [limited]);
+    }
+
+    #[test]
+    fn whoever_sees_that_nobody_is_connected_can_connect() {
+        let config = Config {
+            server: String::new(),
+            id: String::new(),
+            key: Secret::generate(),
+            ask_first: false,
+            always_allowed: Vec::new(),
+        };
+        let agent = Agent::new(Arc::new(Door::new(config, PathBuf::new(), false)), Backend::Native);
+        let status = agent.door.status();
+        let mut active = Active::claim(&agent, "Anna").ok().unwrap();
+        active.show("Anna");
+        std::thread::scope(|scope| {
+            // Until this is free, nobody else can connect.
+            let busy = lock(&agent.active);
+            let ending = scope.spawn(|| drop(active));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(status.borrow().connected.is_some());
+            drop(busy);
+            ending.join().unwrap();
+        });
+        assert!(status.borrow().connected.is_none() && Active::claim(&agent, "Ben").is_ok());
     }
 
     #[tokio::test]

@@ -60,10 +60,15 @@ pub(crate) struct Report<'a> {
     can: Lockable,
     /// Whether it worked at all.
     was_locked: AtomicBool,
+    /// Set before the viewer hears that they are not locked any more, or not at all.
+    is_over: Arc<AtomicBool>,
 }
 
 impl Report<'_> {
     fn say(&self, locked: bool, reason: Option<String>) {
+        if !locked {
+            self.is_over.store(true, Ordering::Relaxed);
+        }
         self.state.send_replace(Some(State { can: self.can.clone(), locked, reason }));
     }
 
@@ -101,6 +106,9 @@ pub struct InputLock {
     /// Dropping it ends the lock.
     wanted: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    /// The lock of the newest thread has ended, as the viewer knows. The thread can still have something to do, such as
+    /// waiting until Esc is up again.
+    is_over: Arc<AtomicBool>,
 }
 
 impl InputLock {
@@ -112,7 +120,7 @@ impl InputLock {
             // On a thread, because a session does not wait for this.
             move || _ = state.send_replace(Some(State { can: locker.can(), locked: false, reason: None }))
         });
-        Self { locker, state, changes, wanted: None, thread: Some(thread) }
+        Self { locker, state, changes, wanted: None, thread: Some(thread), is_over: Arc::default() }
     }
 
     /// Does what the viewer wants, if possible. Does not wait for it.
@@ -122,19 +130,20 @@ impl InputLock {
             return;
         }
         let is_running = self.thread.as_ref().is_some_and(|thread| !thread.is_finished());
-        if self.wanted.is_some() && is_running {
+        if self.wanted.is_some() && is_running && !self.is_over.load(Ordering::Relaxed) {
             return;
         }
         let (sender, over) = channel();
         self.wanted = Some(sender);
         let before = self.thread.take();
-        let (locker, state) = (self.locker.clone(), self.state.clone());
+        self.is_over = Arc::default();
+        let (locker, state, is_over) = (self.locker.clone(), self.state.clone(), self.is_over.clone());
         self.thread = Some(std::thread::spawn(move || {
             // It may not be done yet.
             if let Some(before) = before {
                 let _ = before.join();
             }
-            run(&*locker, state, &Over(over));
+            run(&*locker, state, is_over, &Over(over));
         }));
     }
 
@@ -185,12 +194,12 @@ impl InputLock {
     }
 }
 
-fn run(locker: &dyn Locker, state: watch::Sender<Option<State>>, over: &Over) {
+fn run(locker: &dyn Locker, state: watch::Sender<Option<State>>, is_over: Arc<AtomicBool>, over: &Over) {
     if over.is_over() {
         return;
     }
     let was_locked = AtomicBool::new(false);
-    let report = Report { unlocked: locker.unlocked(), state, can: locker.can(), was_locked };
+    let report = Report { unlocked: locker.unlocked(), state, can: locker.can(), was_locked, is_over };
     if let Lockable::Nothing(reason) = &report.can {
         return report.say(false, Some(format!("the keyboard and mouse there cannot be locked: {reason}")));
     }
@@ -387,5 +396,52 @@ pub(crate) mod filter {
             assert!(filter.is_done());
             assert!(filter.lets_through(false, Press(ESC), later));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Someone unlocks it right away, and then still holds Esc for a while.
+    #[derive(Default)]
+    struct HeldEsc {
+        is_up: Arc<AtomicBool>,
+        unlocked: Mutex<Option<Instant>>,
+    }
+
+    impl Locker for HeldEsc {
+        fn can(&self) -> Lockable {
+            Lockable::KeyboardAndMouse
+        }
+
+        fn hold(&self, report: &Report, _: &Over) -> Result<()> {
+            report.locked();
+            report.unlocked_here();
+            while !self.is_up.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+
+        fn unlocked(&self) -> &Mutex<Option<Instant>> {
+            &self.unlocked
+        }
+    }
+
+    #[tokio::test]
+    async fn the_viewer_gets_an_answer_right_after_it_was_unlocked() {
+        let keyboard = HeldEsc::default();
+        let is_up = keyboard.is_up.clone();
+        let mut lock = InputLock::new(keyboard);
+        lock.set(true);
+        let says = async |lock: &mut InputLock, what: &str| {
+            let said = async { while !lock.changed().await.reason.is_some_and(|why| why.contains(what)) {} };
+            tokio::time::timeout(Duration::from_secs(20), said).await.expect(what);
+        };
+        says(&mut lock, "has unlocked").await;
+        lock.set(true);
+        is_up.store(true, Ordering::Relaxed);
+        says(&mut lock, "just unlocked").await;
     }
 }

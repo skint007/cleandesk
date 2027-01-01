@@ -2,7 +2,7 @@
 
 use std::future::ready;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cleandesk_agent::desktop::tray::{Choice, Tray};
 use cleandesk_agent::desktop::{Answer, Backend, Button, OwnKeyboard, OwnPhone};
@@ -27,6 +27,10 @@ use tokio::net::TcpListener;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+
+/// How long to wait for something that has to happen. Only matters if it does not, so it is long enough for a computer
+/// that is busy with other things.
+const LIMIT: Duration = Duration::from_secs(60);
 
 struct World {
     server: String,
@@ -92,7 +96,7 @@ async fn next<T>(directory: &mut Directory, mut pick: impl FnMut(Event) -> Optio
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), wait).await.expect("event did not arrive")
+    tokio::time::timeout(LIMIT, wait).await.expect("event did not arrive")
 }
 
 async fn device_where(directory: &mut Directory, accept: impl Fn(&Device) -> bool) -> Device {
@@ -119,13 +123,18 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap_or_else(|_| panic!("timed out: {what}"));
+    tokio::time::timeout(LIMIT, wait).await.unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
 async fn ended(session: &Session) -> String {
     until("session end", || matches!(session.phase(), Phase::Ended(_))).await;
     let Phase::Ended(reason) = session.phase() else { unreachable!() };
     reason
+}
+
+async fn ends_because(session: &Session, expected: &str) {
+    let reason = ended(session).await;
+    assert!(reason.contains(expected), "{reason}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -156,7 +165,7 @@ async fn control_an_unattended_computer() {
     }
     // Disconnecting must not leave Ctrl held down.
     drop(session);
-    let released = tokio::time::timeout(Duration::from_secs(5), world.input.recv()).await.unwrap();
+    let released = tokio::time::timeout(LIMIT, world.input.recv()).await.unwrap();
     assert_eq!(released, Some(InputEvent::Key { code: keys::LEFT_CTRL, pressed: false }));
 }
 
@@ -171,7 +180,7 @@ async fn asking_first() {
         if answer == Answer::Once {
             until("a frame", || session.frames() > 0).await;
         } else {
-            assert!(ended(&session).await.contains("declined"));
+            ends_because(&session, "declined").await;
             assert_eq!(session.frames(), 0);
         }
     }
@@ -187,13 +196,13 @@ async fn tickets_and_sessions_are_exclusive() {
     until("a frame", || first.frames() > 0).await;
 
     let reused = Session::open(address.clone(), used, String::new(), wake());
-    assert!(ended(&reused).await.contains("not valid"));
+    ends_because(&reused, "not valid").await;
     let guessed = Session::open(address, Secret::generate(), String::new(), wake());
-    assert!(ended(&guessed).await.contains("not valid"));
+    ends_because(&guessed, "not valid").await;
 
     let (address, fresh) = ticket(&mut directory, &device).await;
     let second = Session::open(address, fresh, String::new(), wake());
-    assert!(ended(&second).await.contains("guest is already connected"));
+    ends_because(&second, "guest is already connected").await;
 }
 
 /// The number of connections that stay open out of many.
@@ -202,7 +211,7 @@ async fn stay_open<T>(connections: Vec<anyhow::Result<(T, net::Halves)>>) -> usi
     for mut connection in connections.into_iter().flatten() {
         let next = read_msg::<ServerToViewer>(&mut connection.1.0, VIDEO_LIMIT);
         // They get the directory right away.
-        open += usize::from(matches!(tokio::time::timeout(Duration::from_secs(2), next).await, Ok(Ok(_))));
+        open += usize::from(matches!(tokio::time::timeout(LIMIT, next).await, Ok(Ok(_))));
     }
     open
 }
@@ -712,7 +721,7 @@ async fn sound_needs_an_open_session() {
     let (address, ticket) = ticket(&mut directory, &device).await;
     let refused = async |source: &Source| {
         let incoming = Mutex::new(Incoming::new().unwrap());
-        let result = tokio::time::timeout(Duration::from_secs(5), source.receive(&incoming)).await.unwrap();
+        let result = tokio::time::timeout(LIMIT, source.receive(&incoming)).await.unwrap();
         assert!(result.unwrap_err().to_string().contains("the session is over"));
         assert_eq!(incoming.lock().unwrap().waiting(), 0);
     };
@@ -738,7 +747,7 @@ async fn sound_needs_an_open_session() {
     // Someone at the computer ends the session. The sound stops too, and its key is worth nothing any more.
     let (number, _) = world.tray.status.borrow().connected.clone().unwrap();
     world.tray.choices.send(Choice::Disconnect(number)).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), receiving).await.expect("goes on").unwrap();
+    tokio::time::timeout(LIMIT, receiving).await.expect("goes on").unwrap();
     refused(&source).await;
 }
 
@@ -762,7 +771,7 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     // The other computer closes it if it is not wanted.
     let refused = async |source: &Source| {
         let mut line = Line::open(source).await.unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(5), line.heard.recv()).await.unwrap();
+        let answer = tokio::time::timeout(LIMIT, line.heard.recv()).await.unwrap();
         assert!(matches!(answer, Some(SoundMsg::Failed(_)) | None), "{answer:?}");
         assert!(!phone.is_recording());
     };
@@ -805,7 +814,7 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     let heard = async |line: &mut Line| {
         while !matches!(line.heard.recv().await.expect("the call ended"), SoundMsg::Packet(_)) {}
     };
-    tokio::time::timeout(Duration::from_secs(5), heard(&mut line)).await.unwrap();
+    tokio::time::timeout(LIMIT, heard(&mut line)).await.unwrap();
     // Only one connection gets it.
     let mut another = Line::open(&source).await.unwrap();
     assert!(matches!(another.heard.recv().await, Some(SoundMsg::Failed(_)) | None));
@@ -955,17 +964,26 @@ async fn the_viewer_cannot_answer_for_the_other_side() {
         ] {
             write_msg(&mut writer, &msg).await.unwrap();
         }
-        // Many at once, and now and then enough time for the question to open.
+        // Many at once, and now and then for a while, and until the question has opened.
         if round % 200 == 0 {
-            write_msg(&mut writer, &ViewerToAgent::Call(CallRequest::Start)).await.unwrap();
-            for pressed in [true, false].repeat(60) {
-                write_msg(&mut writer, &ViewerToAgent::Input(click(pressed))).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            let (asked, started) = (phone.questions().1, Instant::now());
+            let mut clicks = 0;
+            while clicks < 60 || phone.questions().1 == asked {
+                assert!(started.elapsed() < LIMIT, "no question");
+                // Again, because the computer ignores it while there are too many.
+                if clicks % 60 == 0 {
+                    write_msg(&mut writer, &ViewerToAgent::Call(CallRequest::Start)).await.unwrap();
+                }
+                for pressed in [true, false] {
+                    write_msg(&mut writer, &ViewerToAgent::Input(click(pressed))).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                clicks += 1;
             }
         }
     }
     drop(writer);
-    let asked = tokio::time::timeout(Duration::from_secs(10), reading).await.unwrap().unwrap();
+    let asked = tokio::time::timeout(LIMIT, reading).await.unwrap().unwrap();
     assert!(asked > 20 && phone.questions().1 > before + 3, "{asked} {:?}", phone.questions());
     assert!(!phone.is_fooled() && !phone.is_recording());
 }
@@ -1046,7 +1064,7 @@ async fn the_person_at_the_computer_decides() {
     // From a menu that was opened during another session.
     choose(Choice::Disconnect(number + 1));
     choose(Choice::Disconnect(number));
-    assert!(ended(&session).await.contains("ended at the computer"));
+    ends_because(&session, "ended at the computer").await;
     until("nobody", || status().connected.is_none()).await;
 
     // It also counts for someone who is just about to connect.
@@ -1054,7 +1072,7 @@ async fn the_person_at_the_computer_decides() {
     choose(Choice::Access(Access::Ask));
     until("the choice", || status().access == Some(Access::Ask)).await;
     let session = Session::open(address, waiting, String::new(), wake());
-    assert!(ended(&session).await.contains("declined"));
+    ends_because(&session, "declined").await;
 
     // An admin cannot take it back.
     device_where(&mut directory, |d| d.locked && d.access == Access::Ask).await;
@@ -1068,7 +1086,7 @@ async fn the_person_at_the_computer_decides() {
     assert!(reason.contains("only they"), "{reason}");
     let (address, second) = ticket(&mut directory, &device).await;
     let session = Session::open(address, second, String::new(), wake());
-    assert!(ended(&session).await.contains("declined"));
+    ends_because(&session, "declined").await;
     // It is kept on the computer itself.
     let saved = std::fs::read_to_string(world.config.path().join("agent.json")).unwrap();
     assert!(saved.contains("\"ask_first\": true"), "{saved}");
@@ -1114,7 +1132,7 @@ async fn quitting_ends_the_session_but_asks_first() {
             until("nobody", || world.tray.status.borrow().connected.is_none()).await;
             world.tray.choices.send(Choice::Quit).unwrap();
         } else {
-            assert!(ended(&session).await.contains("ended at the computer"));
+            ends_because(&session, "ended at the computer").await;
             until("the release", || {
                 matches!(world.input.try_recv(), Ok(InputEvent::Key { pressed: false, .. }))
             })
@@ -1201,7 +1219,7 @@ async fn always_allowing_someone() {
     visit(&world, &mut guest, &device).await;
     device_where(&mut admin, |d| d.online && d.locked).await;
     let (address, other) = ticket(&mut admin, &device).await;
-    assert!(ended(&Session::open(address, other, "guest".into(), wake())).await.contains("declined"));
+    ends_because(&Session::open(address, other, "guest".into(), wake()), "declined").await;
 
     // Only those who can share the computer can take it back from afar, also while it is offline.
     let ask_again = ViewerToServer::AskAgain { device: device.id.clone(), person: guest_id.clone() };
@@ -1215,7 +1233,7 @@ async fn always_allowing_someone() {
     until("the computer to hear of it", || allowed(&world).is_empty()).await;
     device_where(&mut guest, |d| d.online && !d.always_allowed).await;
     let (address, asked) = ticket(&mut guest, &device).await;
-    assert!(ended(&Session::open(address, asked, String::new(), wake())).await.contains("declined"));
+    ends_because(&Session::open(address, asked, String::new(), wake()), "declined").await;
     until("that to be saved", || {
         let saved = cleandesk_agent::Config::load(&world.config.path().join("agent.json")).unwrap();
         saved.ask_first && saved.always_allowed.is_empty()
