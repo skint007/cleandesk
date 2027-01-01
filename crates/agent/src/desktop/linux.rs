@@ -16,8 +16,9 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use ashpd::desktop::{PersistMode, Session};
 use cleandesk_proto::{InputEvent, MouseButton, Screen, write_private};
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tracing::{info, warn};
+use zbus::names::OwnedUniqueName;
 
 use super::linux_awake::Awake;
 use super::linux_lock::LinuxLocker;
@@ -36,6 +37,10 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A session does not wait longer than this for its notification to show.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many notifications can wait at once for the desktop to show them. Usually that takes no time.
+const MAX_UNANSWERED: usize = 8;
+/// How long we still wait for that after nobody else does, to take the notification away again.
+const LATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long an approval that needs nobody can still take after the viewer has left.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -816,18 +821,7 @@ mod capture {
     default_path = "/org/freedesktop/Notifications"
 )]
 trait Notifications {
-    #[allow(clippy::too_many_arguments)]
-    fn notify(
-        &self,
-        app_name: &str,
-        replaces_id: u32,
-        app_icon: &str,
-        summary: &str,
-        body: &str,
-        actions: &[&str],
-        hints: std::collections::HashMap<&str, zbus::Variant<'_>>,
-        expire_timeout: i32,
-    ) -> zbus::Result<u32>;
+    #[zbus(no_reply)]
     fn close_notification(&self, id: u32) -> zbus::Result<()>;
     #[zbus(signal)]
     fn action_invoked(&self, id: u32, action: String) -> zbus::Result<()>;
@@ -835,12 +829,68 @@ trait Notifications {
     fn notification_closed(&self, id: u32, reason: u32) -> zbus::Result<()>;
 }
 
-async fn notify(proxy: &NotificationsProxy<'_>, body: &str, actions: &[&str]) -> zbus::Result<u32> {
+/// The way to the program that shows notifications. If that hangs, only so much can wait for it, however often
+/// somebody tries to connect.
+struct Notifier {
+    /// One for all notifications. Made when it is needed, and again when it is broken.
+    connection: tokio::sync::Mutex<Option<zbus::Connection>>,
+    /// How many more notifications may be without an answer.
+    unanswered: Arc<Semaphore>,
+    patience: Duration,
+}
+
+static NOTIFIER: LazyLock<Notifier> = LazyLock::new(|| Notifier::new(LATE_TIMEOUT));
+
+impl Notifier {
+    fn new(patience: Duration) -> Self {
+        Self {
+            connection: Default::default(),
+            unanswered: Arc::new(Semaphore::new(MAX_UNANSWERED)),
+            patience,
+        }
+    }
+
+    /// Uses `open` only if there is no connection that works.
+    async fn connection(
+        &self,
+        open: impl Future<Output = zbus::Result<zbus::Connection>>,
+    ) -> Result<zbus::Connection> {
+        let mut connection = self.connection.lock().await;
+        if let Some(connection) = connection.as_ref().filter(|connection| !connection.is_closed()) {
+            return Ok(connection.clone());
+        }
+        Ok(connection.insert(open.await?).clone())
+    }
+
+    /// In a task of its own, because the notification can still appear after the caller was dropped. Then there is
+    /// nobody to take the result, and dropping that takes the notification away.
+    async fn show(&self, connection: &zbus::Connection, body: &str, actions: &[&str]) -> Result<Notice> {
+        // More of them would only appear all at once when it works again.
+        let Ok(unanswered) = self.unanswered.clone().try_acquire_owned() else {
+            bail!("the desktop has not answered the last {MAX_UNANSWERED} notifications");
+        };
+        let (connection, body) = (connection.clone(), body.to_owned());
+        let actions: Vec<String> = actions.iter().map(|&action| action.to_owned()).collect();
+        let patience = self.patience;
+        let showing = tokio::spawn(async move {
+            let _unanswered = unanswered;
+            tokio::time::timeout(patience, notify(connection, &body, &actions)).await?
+        });
+        showing.await?
+    }
+}
+
+async fn notify(connection: zbus::Connection, body: &str, actions: &[String]) -> Result<Notice> {
+    let proxy = NotificationsProxy::new(&connection).await?;
     // Critical notifications stay on screen and get past "do not disturb".
-    let hints = [("urgency", zbus::Variant::from(2u8))].into();
-    proxy
-        .notify("CleanDesk", 0, "preferences-desktop-remote-desktop", "CleanDesk", body, actions, hints, 0)
-        .await
+    let hints = std::collections::HashMap::from([("urgency", zbus::Variant::from(2u8))]);
+    // The name, what it replaces, the icon, the title, and how long it stays.
+    let (name, icon) = ("CleanDesk", "preferences-desktop-remote-desktop");
+    let answer =
+        proxy.inner().call_method("Notify", &(name, 0u32, icon, name, body, actions, hints, 0i32)).await?;
+    let id = answer.body().deserialize()?;
+    let shown_by = answer.header().sender().map(|sender| sender.to_owned().into());
+    Ok(Notice { connection, shown_by, id })
 }
 
 pub fn show_tray(tray: Tray) {
@@ -873,29 +923,34 @@ fn with_origin(text: &str, origin: Option<String>) -> String {
 /// Returns the name of the action that was chosen, if any. `actions` has a name and a label for each.
 async fn question(body: &str, actions: &[&str]) -> Result<Option<String>> {
     // All of it, because the desktop can also be what does not answer.
-    let ask = async { ask_desktop(&zbus::Connection::session().await?, body, actions).await };
+    let ask = ask_desktop(&NOTIFIER, zbus::Connection::session(), body, actions);
     tokio::time::timeout(ASK_TIMEOUT, ask).await.unwrap_or(Ok(None))
 }
 
-async fn ask_desktop(connection: &zbus::Connection, body: &str, actions: &[&str]) -> Result<Option<String>> {
-    let proxy = NotificationsProxy::new(connection).await?;
+async fn ask_desktop(
+    notifier: &Notifier,
+    open: impl Future<Output = zbus::Result<zbus::Connection>>,
+    body: &str,
+    actions: &[&str],
+) -> Result<Option<String>> {
+    let connection = notifier.connection(open).await?;
+    let proxy = NotificationsProxy::new(&connection).await?;
     let mut chosen = proxy.receive_action_invoked().await?;
     let mut closures = proxy.receive_notification_closed().await?;
     // Takes the question away when we are done, or when the viewer gives up and drops us.
-    let notice = Notice::show(connection, body, actions).await.context("could not ask at the computer")?;
-    let id = notice.id;
+    let notice = notifier.show(&connection, body, actions).await.context("could not ask at the computer")?;
 
     loop {
         tokio::select! {
             biased;
             // First, because a click also closes the question.
             Some(signal) = chosen.next() => {
-                if let Ok(args) = signal.args() && args.id == id {
+                if let Ok(args) = signal.args() && notice.is_meant(signal.message(), args.id) {
                     return Ok(Some(args.action.to_string()));
                 }
             }
             Some(signal) = closures.next() => {
-                if let Ok(args) = signal.args() && args.id == id {
+                if let Ok(args) = signal.args() && notice.is_meant(signal.message(), args.id) {
                     return Ok(None);
                 }
             }
@@ -906,8 +961,8 @@ async fn ask_desktop(connection: &zbus::Connection, body: &str, actions: &[&str]
 
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
     let show = async {
-        let connection = zbus::Connection::session().await?;
-        Notice::show(&connection, &escape(&caller.announcement()), &[]).await
+        let connection = NOTIFIER.connection(zbus::Connection::session()).await?;
+        NOTIFIER.show(&connection, &escape(&caller.announcement()), &[]).await
     };
     match tokio::time::timeout(NOTIFY_TIMEOUT, show).await {
         Ok(Ok(notice)) => return Box::new(notice),
@@ -920,33 +975,31 @@ pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
 /// A notification that goes away when this is dropped.
 struct Notice {
     connection: zbus::Connection,
+    /// The program that has given it the number. Another one, also the same after a restart, counts from the start
+    /// again. Without a bus, there is no name.
+    shown_by: Option<OwnedUniqueName>,
     id: u32,
 }
 
 impl Notice {
-    /// In a task of its own, because the notification can still appear after the caller was dropped. Then there is
-    /// nobody to take the result, and dropping that takes the notification away.
-    async fn show(connection: &zbus::Connection, body: &str, actions: &[&str]) -> Result<Self> {
-        let (connection, body) = (connection.clone(), body.to_owned());
-        let actions: Vec<String> = actions.iter().map(|&action| action.to_owned()).collect();
-        let showing = tokio::spawn(async move {
-            let proxy = NotificationsProxy::new(&connection).await?;
-            let actions: Vec<_> = actions.iter().map(String::as_str).collect();
-            let id = notify(&proxy, &body, &actions).await?;
-            Ok(Self { connection: connection.clone(), id })
-        });
-        showing.await?
+    /// Whether a signal with this number is about this notification.
+    fn is_meant(&self, signal: &zbus::Message, id: u32) -> bool {
+        id == self.id && signal.header().sender() == self.shown_by.as_deref()
     }
 }
 
 impl Drop for Notice {
     fn drop(&mut self) {
-        let (connection, id) = (self.connection.clone(), self.id);
-        tokio::spawn(async move {
-            if let Ok(proxy) = NotificationsProxy::new(&connection).await {
-                let _ = proxy.close_notification(id).await;
+        let (connection, shown_by, id) = (self.connection.clone(), self.shown_by.take(), self.id);
+        let close = async move {
+            let mut proxy = NotificationsProxy::builder(&connection);
+            if let Some(shown_by) = shown_by {
+                proxy = proxy.destination(shown_by);
             }
-        });
+            proxy.build().await?.close_notification(id).await
+        };
+        // Only sends it, and even that can take forever if the bus hangs.
+        tokio::spawn(tokio::time::timeout(NOTIFY_TIMEOUT, close));
     }
 }
 

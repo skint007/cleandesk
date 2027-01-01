@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
-use tokio::sync::Semaphore;
 use zbus::names::BusName;
 use zbus::{OwnedObjectPath, OwnedVariant};
 
@@ -39,9 +39,11 @@ enum Notified {
     Closed(u32),
 }
 
+/// Gives every notification a number of its own, starting with 7.
 struct FakeNotifications {
     calls: mpsc::UnboundedSender<Notified>,
     answers: Arc<Semaphore>,
+    last: AtomicU32,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -58,9 +60,10 @@ impl FakeNotifications {
         _hints: HashMap<String, OwnedVariant>,
         _expire_timeout: i32,
     ) -> u32 {
+        let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         self.calls.send(Notified::Asked(actions)).unwrap();
         self.answers.acquire().await.unwrap().forget();
-        7
+        id
     }
 
     fn close_notification(&self, id: u32) {
@@ -68,56 +71,168 @@ impl FakeNotifications {
     }
 }
 
-async fn notifications(
-    answers: usize,
-) -> (zbus::Connection, zbus::Connection, mpsc::UnboundedReceiver<Notified>, Arc<Semaphore>) {
-    let (calls_tx, calls) = mpsc::unbounded_channel();
-    let answers = Arc::new(Semaphore::new(answers));
-    let fake = FakeNotifications { calls: calls_tx, answers: answers.clone() };
-    let (ours, desktop) = connect(|builder| builder.serve_at("/org/freedesktop/Notifications", fake)).await;
-    (ours, desktop, calls, answers)
+/// What the program for notifications was asked for, and how often it may still answer.
+struct FakeDesktop {
+    calls: mpsc::UnboundedReceiver<Notified>,
+    answers: Arc<Semaphore>,
+    connection: zbus::Connection,
 }
 
-#[tokio::test]
-async fn a_question_is_answered_and_goes_away() {
-    let (ours, desktop, mut calls, _answers) = notifications(1).await;
-    let asking = tokio::spawn(async move { ask_desktop(&ours, "Allow?", &["allow", "Allow"]).await });
-    assert_eq!(next(&mut calls).await, Notified::Asked(vec!["allow".into(), "Allow".into()]));
-    // The first one is about another notification.
-    for (id, action) in [(6, "other"), (7, "allow")] {
-        desktop
-            .emit_signal(
-                None::<BusName<'_>>,
-                "/org/freedesktop/Notifications",
-                "org.freedesktop.Notifications",
-                "ActionInvoked",
-                &(id as u32, action),
-            )
+async fn notifications(answers: usize) -> (zbus::Connection, FakeDesktop) {
+    let (calls_tx, calls) = mpsc::unbounded_channel();
+    let answers = Arc::new(Semaphore::new(answers));
+    let fake = FakeNotifications { calls: calls_tx, answers: answers.clone(), last: 6.into() };
+    let (ours, connection) = connect(|builder| builder.serve_at(NOTIFICATIONS, fake)).await;
+    (ours, FakeDesktop { calls, answers, connection })
+}
+
+impl FakeDesktop {
+    /// Somebody clicks on a button.
+    async fn click(&self, id: u32, action: &str) {
+        let interface = "org.freedesktop.Notifications";
+        let signal = (id, action);
+        self.connection
+            .emit_signal(None::<BusName<'_>>, NOTIFICATIONS, interface, "ActionInvoked", &signal)
             .await
             .unwrap();
     }
-    assert_eq!(asking.await.unwrap().unwrap().as_deref(), Some("allow"));
-    assert_eq!(next(&mut calls).await, Notified::Closed(7));
+}
+
+const NOTIFICATIONS: &str = "/org/freedesktop/Notifications";
+
+async fn ask_on(notifier: &Notifier, connection: &zbus::Connection) -> Result<Option<String>> {
+    ask_desktop(notifier, async { Ok(connection.clone()) }, "Allow?", &["allow", "Allow"]).await
+}
+
+fn asked() -> Notified {
+    Notified::Asked(vec!["allow".into(), "Allow".into()])
+}
+
+#[tokio::test]
+async fn questions_are_answered_and_go_away() {
+    let (ours, mut desktop) = notifications(2).await;
+    let notifier = Arc::new(Notifier::new(WAIT));
+    let mut asking = Vec::new();
+    for _ in 0..2 {
+        let (notifier, ours) = (notifier.clone(), ours.clone());
+        asking.push(tokio::spawn(async move { ask_on(&notifier, &ours).await }));
+        assert_eq!(next(&mut desktop.calls).await, asked());
+    }
+    // The first one is about another notification, and the others each about one of the questions.
+    desktop.click(6, "other").await;
+    desktop.click(8, "second").await;
+    assert_eq!(asking.pop().unwrap().await.unwrap().unwrap().as_deref(), Some("second"));
+    assert_eq!(next(&mut desktop.calls).await, Notified::Closed(8));
+    desktop.click(7, "first").await;
+    assert_eq!(asking.pop().unwrap().await.unwrap().unwrap().as_deref(), Some("first"));
+    assert_eq!(next(&mut desktop.calls).await, Notified::Closed(7));
 }
 
 #[tokio::test]
 async fn a_notification_that_appears_too_late_goes_away() {
-    let (ours, _desktop, mut calls, answers) = notifications(0).await;
+    let (ours, mut desktop) = notifications(0).await;
+    let notifier = Arc::new(Notifier::new(WAIT));
     let asking = tokio::spawn({
-        let ours = ours.clone();
-        async move { ask_desktop(&ours, "Allow?", &[]).await }
+        let (notifier, ours) = (notifier.clone(), ours.clone());
+        async move { ask_on(&notifier, &ours).await }
     });
-    assert_eq!(next(&mut calls).await, Notified::Asked(vec![]));
+    assert_eq!(next(&mut desktop.calls).await, asked());
     asking.abort();
     assert!(asking.await.unwrap_err().is_cancelled());
-    answers.add_permits(1);
-    assert_eq!(next(&mut calls).await, Notified::Closed(7));
+    desktop.answers.add_permits(1);
+    assert_eq!(next(&mut desktop.calls).await, Notified::Closed(7));
     // The same if we do not want to wait any longer.
-    let showing = Notice::show(&ours, "Connected", &[]);
+    let showing = notifier.show(&ours, "Connected", &[]);
     assert!(tokio::time::timeout(Duration::from_millis(200), showing).await.is_err());
-    assert_eq!(next(&mut calls).await, Notified::Asked(vec![]));
-    answers.add_permits(1);
-    assert_eq!(next(&mut calls).await, Notified::Closed(7));
+    assert_eq!(next(&mut desktop.calls).await, Notified::Asked(vec![]));
+    desktop.answers.add_permits(1);
+    assert_eq!(next(&mut desktop.calls).await, Notified::Closed(8));
+}
+
+/// The program that shows notifications hangs, and somebody tries to connect again and again.
+#[tokio::test]
+async fn attempts_do_not_pile_up() {
+    let (ours, mut desktop) = notifications(0).await;
+    let notifier = Notifier::new(WAIT);
+    let opened = AtomicU32::new(0);
+    for _ in 0..100 {
+        let open = async {
+            opened.fetch_add(1, Ordering::Relaxed);
+            Ok(ours.clone())
+        };
+        let asking = ask_desktop(&notifier, open, "Allow?", &["allow", "Allow"]);
+        let _ = tokio::time::timeout(Duration::from_millis(20), asking).await;
+    }
+    assert_eq!(opened.into_inner(), 1);
+    for _ in 0..MAX_UNANSWERED {
+        assert_eq!(next(&mut desktop.calls).await, asked());
+    }
+    assert!(desktop.calls.try_recv().is_err(), "more than that were sent");
+
+    // All of them go away once it works again, and the next question is asked.
+    desktop.answers.add_permits(MAX_UNANSWERED + 1);
+    let mut closed = HashSet::new();
+    for _ in 0..MAX_UNANSWERED {
+        let Notified::Closed(id) = next(&mut desktop.calls).await else { panic!("asked again") };
+        closed.insert(id);
+    }
+    assert_eq!(closed.len(), MAX_UNANSWERED);
+    let showing = notifier.show(&ours, "Connected", &[]);
+    drop(tokio::time::timeout(WAIT, showing).await.unwrap().unwrap());
+    assert_eq!(next(&mut desktop.calls).await, Notified::Asked(vec![]));
+}
+
+/// Some answers never come, although the desktop works again.
+#[tokio::test]
+async fn late_answers_are_not_waited_for_forever() {
+    let (ours, _desktop) = notifications(0).await;
+    let notifier = Notifier::new(Duration::from_millis(300));
+    for _ in 0..MAX_UNANSWERED {
+        let showing = notifier.show(&ours, "Connected", &[]);
+        assert!(tokio::time::timeout(Duration::from_millis(1), showing).await.is_err());
+    }
+    assert!(notifier.show(&ours, "Connected", &[]).await.is_err());
+    let all = tokio::time::timeout(WAIT, notifier.unanswered.acquire_many(MAX_UNANSWERED as u32)).await;
+    drop(all.expect("they still wait").unwrap());
+}
+
+#[tokio::test]
+async fn a_broken_connection_is_made_again() {
+    let notifier = Notifier::new(WAIT);
+    let fails = async { Err(zbus::Error::Failure("no bus".into())) };
+    assert!(notifier.connection(fails).await.is_err());
+    // One that takes forever does not keep the next one from trying.
+    let hangs = notifier.connection(std::future::pending());
+    assert!(tokio::time::timeout(Duration::from_millis(50), hangs).await.is_err());
+
+    let (first, desktop) = notifications(0).await;
+    let asking = tokio::time::timeout(WAIT, ask_on(&notifier, &first));
+    let ends = async { desktop.connection.close().await.unwrap() };
+    // A question that is open when the bus goes away is not answered.
+    let (asked, ()) = tokio::join!(asking, ends);
+    assert!(!matches!(asked.unwrap(), Ok(Some(_))));
+    tokio::time::timeout(WAIT, first.closed()).await.unwrap();
+
+    let (second, mut desktop) = notifications(1).await;
+    let connection = notifier.connection(async { Ok(second.clone()) }).await.unwrap();
+    drop(notifier.show(&connection, "Connected", &[]).await.unwrap());
+    assert_eq!(next(&mut desktop.calls).await, Notified::Asked(vec![]));
+    assert_eq!(next(&mut desktop.calls).await, Notified::Closed(7));
+}
+
+/// After a restart, the program that shows notifications uses the same numbers again.
+#[tokio::test]
+async fn a_number_counts_only_from_the_program_that_gave_it() {
+    let (connection, _desktop) = notifications(0).await;
+    let signal = |sender: &str| {
+        let signal = zbus::Message::signal(NOTIFICATIONS, "org.freedesktop.Notifications", "ActionInvoked");
+        signal.sender(sender).build(&(7u32, "allow")).unwrap()
+    };
+    let shown_by = Some(OwnedUniqueName::try_from(":1.5").unwrap());
+    let notice = Notice { connection, shown_by, id: 7 };
+    assert!(notice.is_meant(&signal(":1.5"), 7));
+    assert!(!notice.is_meant(&signal(":1.5"), 8));
+    assert!(!notice.is_meant(&signal(":1.6"), 7));
 }
 
 const PORTAL: &str = "/org/freedesktop/portal/desktop";
