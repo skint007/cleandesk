@@ -639,6 +639,8 @@ pub struct Listing {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
+    /// If it is not valid Unicode, parts of it are written as in `names.rs` of `cleandesk-files`. The same goes for
+    /// paths.
     pub name: String,
     pub folder: bool,
     pub size: u64,

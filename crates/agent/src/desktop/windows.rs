@@ -19,6 +19,8 @@ use tracing::{info, warn};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::StationsAndDesktops::*;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::Ime::ImmDisableIME;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -118,11 +120,13 @@ pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
 pub(super) struct InputDesktop {
     handle: HDESK,
     name: Vec<u16>,
+    /// Where the thread was before. Not ours to close.
+    before: HDESK,
 }
 
 impl Default for InputDesktop {
     fn default() -> Self {
-        Self { handle: null_mut(), name: Vec::new() }
+        Self { handle: null_mut(), name: Vec::new(), before: null_mut() }
     }
 }
 
@@ -181,7 +185,14 @@ impl InputDesktop {
     /// Returns whether the desktop changed.
     pub fn follow(&mut self) -> bool {
         let Some((handle, name)) = self.other() else { return false };
+        // SAFETY: both handles are open, and the one that gets closed is not in use any more.
         unsafe {
+            if self.handle.is_null() {
+                self.before = GetThreadDesktop(GetCurrentThreadId());
+                // Nobody types in the windows of such a thread. For those who do, Windows adds a hidden window that it
+                // can keep after all others are gone, and then the thread cannot go to another desktop any more.
+                ImmDisableIME(0);
+            }
             if SetThreadDesktop(handle) == 0 {
                 CloseDesktop(handle);
                 return false;
@@ -198,9 +209,14 @@ impl InputDesktop {
 
 impl Drop for InputDesktop {
     fn drop(&mut self) {
-        // The thread is about to end; a desktop in use by a thread cannot be closed, only leaked.
-        if !self.handle.is_null() {
-            unsafe { CloseDesktop(self.handle) };
+        if self.handle.is_null() {
+            return;
+        }
+        // Windows does not close a desktop that a thread is on, and not even the end of the thread closes it then.
+        // SAFETY: the thread's first desktop stays open for as long as the process, and nobody else has our handle.
+        let closed = unsafe { SetThreadDesktop(self.before) != 0 && CloseDesktop(self.handle) != 0 };
+        if !closed {
+            warn!("a desktop stays open: {}", io::Error::last_os_error());
         }
     }
 }
@@ -565,6 +581,26 @@ mod tests {
         assert_eq!(Key::from_evdev(keys::F23), Some(Key::Scan(0x6e)));
         assert_eq!(Key::from_evdev(keys::DELETE), Some(Key::Extended(0x53)));
         assert_eq!(Key::from_evdev(0), None);
+    }
+
+    #[test]
+    fn a_desktop_is_closed_when_nobody_follows_it_any_more() {
+        let mut desktop = InputDesktop::default();
+        // Not where there is no screen, or where we may not see what it shows.
+        if !desktop.follow() {
+            return;
+        }
+        let handle = desktop.handle;
+        let is_open = || {
+            let (mut name, mut size) = ([0u16; 64], 0);
+            // SAFETY: the buffer has this size, and Windows checks the handle.
+            unsafe {
+                GetUserObjectInformationW(handle, UOI_NAME, name.as_mut_ptr().cast(), 128, &mut size) != 0
+            }
+        };
+        assert!(is_open());
+        drop(desktop);
+        assert!(!is_open());
     }
 
     #[test]

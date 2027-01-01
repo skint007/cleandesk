@@ -22,6 +22,8 @@ pub struct Status {
     pub releasing: bool,
     /// Who gets in without asking, by the choice of someone here.
     pub always_allowed: Vec<Allowed>,
+    /// What was chosen here could not be saved so far.
+    pub unsaved: bool,
     /// The viewer is installed here too.
     pub viewer: bool,
     /// The agent is about to end, so the icon has to go.
@@ -125,6 +127,9 @@ impl Status {
             chosen: Some(self.access == Some(Access::Unattended) || self.releasing),
             choice: possible.then_some(Choice::Access(Access::Unattended)),
         });
+        if self.unsaved {
+            menu.push(Entry::Text("Could not be saved, so a restart can undo it. Trying again.".into()));
+        }
         if !self.always_allowed.is_empty() {
             menu.push(Entry::Separator);
         }
@@ -201,6 +206,12 @@ mod tests {
         assert_eq!(choices(&status)[0].0, "Ask me first");
         status.locked = true;
         assert!(choices(&status)[0].0.contains("only you"));
+        let warns = |status: &Status| {
+            let mut menu = status.menu().into_iter();
+            menu.any(|entry| matches!(entry, Entry::Text(text) if text.contains("Could not be saved")))
+        };
+        assert!(!warns(&status));
+        assert!(warns(&Status { unsaved: true, ..status.clone() }));
         status.releasing = true;
         assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
 

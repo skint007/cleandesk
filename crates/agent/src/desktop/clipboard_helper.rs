@@ -25,17 +25,21 @@ enum ToHelper {
 }
 
 pub(crate) fn start(backend: ClipboardBackend) {
-    match UserToken::signed_in() {
-        // Not SYSTEM, so this process already belongs to the user.
-        UserToken::NotAllowed => polled_clipboard::start(backend),
-        _ => _ = tokio::spawn(relay(backend)),
-    }
+    tokio::spawn(relay(backend));
 }
 
 /// Keeps a helper running until the session drops its side.
 async fn relay(backend: ClipboardBackend) {
     loop {
-        match serve(&backend).await {
+        // Windows can take a while for it.
+        let started = tokio::task::spawn_blocking(start_helper).await;
+        let result = match started.unwrap_or_else(|e| Err(e.into())) {
+            Ok(Some(helper)) => serve(helper, &backend).await,
+            // This process already belongs to the user.
+            Ok(None) => return polled_clipboard::start(backend),
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(()) => return,
             // Expected while nobody is signed in, and when the user signs out. Text from the viewer waits for the
             // next helper, for example because the viewer is still signing in.
@@ -47,16 +51,21 @@ async fn relay(backend: ClipboardBackend) {
     }
 }
 
-fn start_helper() -> Result<(Process, File, File)> {
-    let UserToken::Token(token) = UserToken::signed_in() else { bail!("nobody is signed in") };
+type Helper = (Process, File, File);
+
+/// `None` if we are not SYSTEM, and need no help.
+fn start_helper() -> Result<Option<Helper>> {
+    let token = match UserToken::signed_in() {
+        UserToken::NotAllowed => return Ok(None),
+        UserToken::Nobody => bail!("nobody is signed in"),
+        UserToken::Token(token) => token,
+    };
     let command = format!("\"{}\" clipboard", std::env::current_exe()?.display());
-    Process::start_as_user(&token, &command).context("starting the clipboard helper")
+    Process::start_as_user(&token, &command).context("starting the clipboard helper").map(Some)
 }
 
 /// Returns `Ok` when the session is over, and an error when the helper is.
-async fn serve(backend: &ClipboardBackend) -> Result<()> {
-    let (_process, mut to_helper, mut from_helper) = start_helper()?;
-
+async fn serve((_process, mut to_helper, mut from_helper): Helper, backend: &ClipboardBackend) -> Result<()> {
     let (copied_tx, mut copied) = mpsc::channel(1);
     tokio::spawn(async move {
         // Ends when the helper does, which is when `_process` is dropped at the latest.

@@ -1,13 +1,14 @@
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::{FileMsg, Secret, read_msg, shortened};
-use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::AsyncRead;
+use tokio::runtime::Handle;
 
-use crate::{MAX_DEPTH, MAX_NAME, Progress, TRANSFER_LIMIT};
+use crate::{MAX_DEPTH, MAX_NAME, Progress, TRANSFER_LIMIT, blocking};
 
 const MAX_ITEMS: usize = 1_000_000;
 /// Left free, because systems do not work well with a full disk.
@@ -27,22 +28,43 @@ pub struct Received {
 pub async fn receive(
     folder: PathBuf,
     input: &mut (impl AsyncRead + Unpin),
-    mut on_progress: impl FnMut(Progress),
+    on_progress: impl FnMut(Progress),
 ) -> Result<Received> {
-    if !folder.is_absolute() || !folder.is_dir() {
-        bail!("there is no folder {}", folder.display());
+    let mut file = None;
+    let result = receive_into(folder, input, on_progress, &mut file).await;
+    // Waits until it is deleted, because the process may end right after this.
+    if let Some(file) = file {
+        let _ = file.discard().await;
     }
+    result
+}
+
+/// `file` is the one that is not complete yet.
+async fn receive_into(
+    folder: PathBuf,
+    input: &mut (impl AsyncRead + Unpin),
+    mut on_progress: impl FnMut(Progress),
+    file: &mut Option<Held>,
+) -> Result<Received> {
+    let space = blocking({
+        let folder = folder.clone();
+        move || {
+            if !folder.is_absolute() || !folder.is_dir() {
+                bail!("there is no folder {}", folder.display());
+            }
+            Ok(available(&folder).unwrap_or(u64::MAX).saturating_sub(RESERVE))
+        }
+    });
+    let space = space.await?;
     let mut saved = Vec::new();
     let mut progress = Progress::default();
-    let mut file: Option<Incoming> = None;
     // The folders that we are in, from the outside in.
     let mut inside: Vec<PathBuf> = Vec::new();
     let mut items = 0;
     let mut limit = most(0);
-    let space = available(&folder).unwrap_or(u64::MAX).saturating_sub(RESERVE);
     loop {
         let msg = read_msg(input, TRANSFER_LIMIT).await?;
-        let current = inside.last().unwrap_or(&folder);
+        let current = || inside.last().unwrap_or(&folder).clone();
         match msg {
             // Only at the start, so that it cannot be raised later.
             FileMsg::Total(total) if progress == Progress::default() && items == 0 => {
@@ -54,7 +76,8 @@ pub async fn receive(
                 if inside.len() > MAX_DEPTH {
                     bail!("there are more than {MAX_DEPTH} folders inside each other");
                 }
-                let path = create_folder(current, &safe_name(&name, cfg!(windows)))?;
+                let (parent, name) = (current(), safe_name(&name, cfg!(windows)));
+                let path = blocking(move || create_folder(&parent, &name)).await?;
                 if inside.is_empty() {
                     saved.push(path.clone());
                 }
@@ -62,18 +85,19 @@ pub async fn receive(
             }
             FileMsg::File { name, modified } if file.is_none() => {
                 count(&mut items, &name)?;
-                file = Some(Incoming::create(current, &name, modified).await?);
+                *file = Some(Held::create(current(), name, modified).await?);
             }
             FileMsg::Data(data) => {
                 progress.done += data.len() as u64;
                 if progress.done > limit {
                     bail!("the other side sent much more than it had announced");
                 }
-                file.as_mut().context("contents without a file")?.write(&data).await?;
+                let open = file.take().context("contents without a file")?;
+                *file = Some(open.write(data).await?);
             }
             FileMsg::End => match file.take() {
                 Some(file) => {
-                    let path = file.finish(current).await?;
+                    let path = file.finish().await?;
                     if inside.is_empty() {
                         saved.push(path);
                     }
@@ -138,57 +162,175 @@ fn count(items: &mut usize, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// A file that is not complete yet. Has a temporary name, and is deleted if it stays that way.
+/// A file that is not complete yet. Has a temporary name, and is deleted if it stays that way. Only for threads that
+/// may wait for the disk.
 struct Incoming {
-    // Closed before the file is deleted.
+    // Closed before the file is deleted, which Windows needs.
     file: File,
     temporary: Temporary,
+    folder: PathBuf,
     name: String,
     modified: Option<i64>,
 }
 
-struct Temporary(PathBuf);
+struct Temporary {
+    path: PathBuf,
+    /// Still leads there after someone has renamed the folder, which Windows does not allow meanwhile.
+    #[cfg(unix)]
+    folder: Option<std::os::fd::OwnedFd>,
+}
+
+impl Temporary {
+    fn create(folder: &Path) -> std::io::Result<(File, Self)> {
+        let path = folder.join(format!(".cleandesk-{}.part", Secret::generate().expose()));
+        // Not possible if we may only write there.
+        #[cfg(unix)]
+        let folder = {
+            use rustix::fs::{Mode, OFlags};
+            rustix::fs::open(folder, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()
+        };
+        let file = File::create_new(&path)?;
+        let temporary = Self {
+            path,
+            #[cfg(unix)]
+            folder,
+        };
+        Ok((file, temporary))
+    }
+
+    fn remove(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let (Some(folder), Some(name)) = (&self.folder, self.path.file_name()) {
+            return Ok(rustix::fs::unlinkat(folder, name, rustix::fs::AtFlags::empty())?);
+        }
+        std::fs::remove_file(&self.path)
+    }
+}
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        insist(|| self.remove());
+    }
+}
+
+/// Keeps trying to delete a file for two seconds, because on Windows, another program such as a virus scanner can be
+/// in the way.
+fn insist(remove: impl Fn() -> std::io::Result<()>) {
+    for _ in 0..20 {
+        match remove() {
+            Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
+            _ => return,
+        }
     }
 }
 
 impl Incoming {
-    async fn create(folder: &Path, name: &str, modified: Option<i64>) -> Result<Self> {
-        let path = folder.join(format!(".cleandesk-{}.part", Secret::generate().expose()));
-        let file = File::create_new(&path)
-            .await
+    fn create(folder: PathBuf, name: &str, modified: Option<i64>) -> Result<Self> {
+        let (file, temporary) = Temporary::create(&folder)
             .with_context(|| format!("could not save anything in {}", folder.display()))?;
-        Ok(Self { file, temporary: Temporary(path), name: safe_name(name, cfg!(windows)), modified })
+        let name = safe_name(name, cfg!(windows));
+        Ok(Self { file, temporary, folder, name, modified })
     }
 
-    async fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.file.write_all(data).await.with_context(|| format!("could not save {}", self.name))
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        self.file.write_all(data).with_context(|| format!("could not save {}", self.name))
     }
 
-    async fn finish(mut self, folder: &Path) -> Result<PathBuf> {
-        // Errors of earlier writes show up here.
-        self.file.flush().await.with_context(|| format!("could not save {}", self.name))?;
-        let file = self.file.into_std().await;
-        if let Some(modified) = self.modified.and_then(|seconds| u64::try_from(seconds).ok())
+    fn finish(self) -> Result<PathBuf> {
+        let Self { file, temporary, folder, name, modified } = self;
+        if let Some(modified) = modified.and_then(|seconds| u64::try_from(seconds).ok())
             && let Some(modified) = UNIX_EPOCH.checked_add(Duration::from_secs(modified))
         {
             // Not worth failing for.
             let _ = file.set_modified(modified);
         }
         drop(file);
-        // Takes the name first, so that nothing else can get it before the file is moved there.
-        let path = with_free_name(folder, &self.name, |path| {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop)
-        })?;
-        if let Err(e) = std::fs::rename(&self.temporary.0, &path) {
-            let _ = std::fs::remove_file(&path);
-            return Err(e).with_context(|| format!("could not save {}", path.display()));
-        }
-        Ok(path)
+        with_free_name(&folder, &name, |path| rename_new(&temporary.path, path))
+            // Some network folders cannot do that, and Windows not with very long paths.
+            .or_else(|_| rename_in_steps(&temporary.path, &folder, &name))
     }
+}
+
+/// The file between two steps. Each step takes it to another thread and brings it back, so that whoever has it when
+/// the transfer is cancelled also deletes it, and only after the step is over.
+struct Held(Option<Incoming>);
+
+impl Held {
+    async fn create(folder: PathBuf, name: String, modified: Option<i64>) -> Result<Self> {
+        blocking(move || Ok(Self(Some(Incoming::create(folder, &name, modified)?)))).await
+    }
+
+    async fn write(self, data: Vec<u8>) -> Result<Self> {
+        self.step(move |mut file| {
+            file.write(&data)?;
+            Ok(Self(Some(file)))
+        })
+        .await
+    }
+
+    async fn finish(self) -> Result<PathBuf> {
+        self.step(Incoming::finish).await
+    }
+
+    async fn discard(self) -> Result<()> {
+        self.step(|file| {
+            drop(file);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn step<T: Send + 'static>(
+        mut self,
+        step: impl FnOnce(Incoming) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let file = self.0.take().context("the file is gone")?;
+        blocking(move || step(file)).await
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Without a runtime, or if that is about to end, the file is deleted right here.
+        if let Some(file) = self.0.take()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(file));
+        }
+    }
+}
+
+/// Fails if there is something at `to`.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        // SAFETY: both paths end with a zero.
+        match unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Takes a free name with an empty file first, so that nothing else can get it before the file is moved there.
+fn rename_in_steps(from: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
+    let path = with_free_name(folder, name, |path| File::create_new(path).map(drop))?;
+    if let Err(e) = std::fs::rename(from, &path) {
+        // Unless someone else has put something there.
+        if std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_file() && found.len() == 0) {
+            insist(|| std::fs::remove_file(&path));
+        }
+        return Err(e).with_context(|| format!("could not save {}", path.display()));
+    }
+    Ok(path)
 }
 
 fn create_folder(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -288,6 +430,60 @@ mod tests {
         assert_eq!(numbered(&wide, 0, true), wide);
         assert_eq!(numbered(&wide, 0, false), "語".repeat(85));
         assert_eq!(numbered(&format!("a.{long}"), 1, false).len(), 255);
+    }
+
+    #[test]
+    fn renaming_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["part", "a", "taken"] {
+            std::fs::write(path(name), name).unwrap();
+        }
+        std::fs::create_dir(path("folder")).unwrap();
+        assert!(rename_new(&path("part"), &path("taken")).is_err());
+        assert!(rename_new(&path("part"), &path("folder")).is_err());
+        rename_new(&path("part"), &path("new")).unwrap();
+        assert_eq!(std::fs::read(path("new")).unwrap(), b"part");
+
+        // The other way, for where that does not work.
+        assert_eq!(rename_in_steps(&path("new"), dir.path(), "taken").unwrap(), path("taken (1)"));
+        assert_eq!(rename_in_steps(&path("a"), dir.path(), "folder").unwrap(), path("folder (1)"));
+        assert_eq!(std::fs::read(path("taken (1)")).unwrap(), b"part");
+        assert!(rename_in_steps(&path("missing"), dir.path(), "empty").is_err());
+        let mut names: Vec<_> =
+            std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["folder", "folder (1)", "taken", "taken (1)"]);
+    }
+
+    /// Something is in the way at first.
+    #[test]
+    fn deleting_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part");
+        std::fs::write(&path, "x").unwrap();
+        #[cfg(unix)]
+        let allow = {
+            use std::os::unix::fs::PermissionsExt;
+            let allow = |mode| {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            allow(0o500);
+            move || allow(0o700)
+        };
+        #[cfg(windows)]
+        let allow = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let open = File::options().read(true).share_mode(0).open(&path).unwrap();
+            move || drop(open)
+        };
+        std::thread::scope(|scope| {
+            let removing = scope.spawn(|| insist(|| std::fs::remove_file(&path)));
+            std::thread::sleep(Duration::from_millis(300));
+            allow();
+            removing.join().unwrap();
+        });
+        assert!(!path.exists());
     }
 
     #[test]

@@ -167,7 +167,8 @@ lower one by themselves.
 Admin viewers can switch between the two in a computer's menu, and rename or remove it there. The person at the
 computer can choose as well, from the CleanDesk icon in the tray (in the menu bar on a Mac). They have the last
 word: once they have chosen "Ask me first", only they can change it back. The computer remembers that itself
-and asks no matter what the server says, except about those whom someone there always allowed.
+and asks no matter what the server says, except about those whom someone there always allowed. If it cannot save such
+a choice, for example because the disk is full, the menu says so, and it keeps trying.
 
 "Always allow" can only be chosen in the question at that computer. To take it back, use "Stop always allowing" in
 the icon's menu there. Admins and the computer's owner can also do it in the viewer, with "Ask again" where they

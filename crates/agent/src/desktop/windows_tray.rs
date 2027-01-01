@@ -1,9 +1,11 @@
 //! The icon in the taskbar's corner on Windows. The agent runs as SYSTEM, but on the user's desktop, where it may
 //! show one.
 
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc;
@@ -55,12 +57,21 @@ pub(super) fn show(mut tray: Tray) {
     });
 }
 
+thread_local! {
+    /// What belongs to the window of this thread. Not kept in the window, where every program can read it, and those
+    /// with as many rights as we have can change it.
+    static ICON: RefCell<Option<Rc<Icon>>> = const { RefCell::new(None) };
+}
+
+/// Windows can call [`handle`] while another call of it is waiting, so nobody ever has this for themselves alone.
 struct Icon {
     window: HWND,
     status: Arc<Mutex<Status>>,
     choices: mpsc::UnboundedSender<Choice>,
-    image: HICON,
-    added: bool,
+    image: Cell<HICON>,
+    added: Cell<bool>,
+    /// Whether an update is waiting for the taskbar.
+    updating: Cell<bool>,
     /// What Windows sends when there is a new taskbar, which knows nothing of us.
     new_taskbar: u32,
 }
@@ -101,10 +112,9 @@ fn run(
         for msg in [WM_ICON, new_taskbar] {
             ChangeWindowMessageFilterEx(window, msg, MSGFLT_ALLOW, null_mut());
         }
-        let mut icon = Icon { window, status, choices, image: null_mut(), added: false, new_taskbar };
+        let icon = Rc::new(Icon::new(window, status, choices, new_taskbar));
+        ICON.set(Some(icon.clone()));
         icon.update();
-        // Only used through this pointer from here on, until it is taken back.
-        SetWindowLongPtrW(window, GWLP_USERDATA, (&raw mut icon) as isize);
         SetTimer(window, TIMER, 5000, None);
         if ready.send(window as usize).is_ok() {
             let mut msg: MSG = std::mem::zeroed();
@@ -112,7 +122,7 @@ fn run(
                 DispatchMessageW(&msg);
             }
         }
-        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        ICON.set(None);
         icon.remove();
         DestroyWindow(window);
     }
@@ -120,6 +130,16 @@ fn run(
 }
 
 impl Icon {
+    fn new(
+        window: HWND,
+        status: Arc<Mutex<Status>>,
+        choices: mpsc::UnboundedSender<Choice>,
+        new_taskbar: u32,
+    ) -> Self {
+        let (image, added, updating) = (Cell::new(null_mut()), Cell::new(false), Cell::new(false));
+        Self { window, status, choices, image, added, updating, new_taskbar }
+    }
+
     fn description(&self) -> NOTIFYICONDATAW {
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -128,8 +148,9 @@ impl Icon {
         data
     }
 
-    /// Shows the current status.
-    fn update(&mut self) {
+    /// Shows the current status. Must not be called while that is going on already.
+    fn update(&self) {
+        self.updating.set(true);
         let status = lock(&self.status).clone();
         let mut data = self.description();
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -145,20 +166,23 @@ impl Icon {
             // Asks the taskbar rather than remembering whether it has the icon. Windows also announces a new
             // taskbar when only the scaling has changed, and does not add an icon that is still there.
             // Both fail while there is no taskbar, for example before anybody has signed in.
-            self.added = Shell_NotifyIconW(NIM_MODIFY, &data) != 0 || Shell_NotifyIconW(NIM_ADD, &data) != 0;
+            let added = Shell_NotifyIconW(NIM_MODIFY, &data) != 0 || Shell_NotifyIconW(NIM_ADD, &data) != 0;
+            self.added.set(added);
             // Only now, because the taskbar has used the old one until here.
-            if !self.image.is_null() {
-                DestroyIcon(self.image);
+            let before = self.image.replace(image);
+            if !before.is_null() {
+                DestroyIcon(before);
             }
-            self.image = image;
         }
+        self.updating.set(false);
     }
 
-    fn remove(&mut self) {
+    fn remove(&self) {
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &self.description());
-            if !self.image.is_null() {
-                DestroyIcon(self.image);
+            let image = self.image.replace(null_mut());
+            if !image.is_null() {
+                DestroyIcon(image);
             }
         }
     }
@@ -167,24 +191,37 @@ impl Icon {
 /// Makes the menus of this program light or dark. Windows has no official way to ask for that. This one has been
 /// there since 2019, and many programs rely on it. Without it, menus are light.
 fn theme_menus(dark: bool) {
-    const SET_PREFERRED_APP_MODE: usize = 135;
-    const FLUSH_MENU_THEMES: usize = 136;
     const FORCE_DARK: i32 = 2;
     const FORCE_LIGHT: i32 = 3;
-    unsafe {
-        let library = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if library.is_null() {
-            return;
-        }
-        let set_mode = GetProcAddress(library, SET_PREFERRED_APP_MODE as *const u8);
-        let flush = GetProcAddress(library, FLUSH_MENU_THEMES as *const u8);
-        if let (Some(set_mode), Some(flush)) = (set_mode, flush) {
-            // SAFETY: the signatures that these two have.
-            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+    static FUNCTIONS: OnceLock<Option<(SetMode, Flush)>> = OnceLock::new();
+    if let Some((set_mode, flush)) = FUNCTIONS.get_or_init(theme_functions) {
+        // SAFETY: the library stays loaded.
+        unsafe {
             set_mode(if dark { FORCE_DARK } else { FORCE_LIGHT });
             flush();
         }
+    }
+}
+
+type SetMode = unsafe extern "system" fn(i32) -> i32;
+type Flush = unsafe extern "system" fn();
+
+/// They only have numbers, no names.
+fn theme_functions() -> Option<(SetMode, Flush)> {
+    const SET_PREFERRED_APP_MODE: usize = 135;
+    const FLUSH_MENU_THEMES: usize = 136;
+    // SAFETY: the library is the one of Windows, and these are the signatures that the two have there.
+    unsafe {
+        let library = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if library.is_null() {
+            return None;
+        }
+        let set_mode = GetProcAddress(library, SET_PREFERRED_APP_MODE as *const u8)?;
+        let flush = GetProcAddress(library, FLUSH_MENU_THEMES as *const u8)?;
+        Some((
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetMode>(set_mode),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Flush>(flush),
+        ))
     }
 }
 
@@ -214,6 +251,8 @@ unsafe fn show_menu(window: HWND, status: &Status) -> Option<Choice> {
         SetForegroundWindow(window);
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
         let chosen = TrackPopupMenuEx(menu, flags, pointer.x, pointer.y, window, null());
+        // Microsoft's advice. Otherwise, the next menu can close by itself if it is opened right after this one.
+        PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
         match entries.into_iter().nth((chosen as usize).checked_sub(1)?)? {
             Entry::Action { choice, .. } => choice,
@@ -223,27 +262,27 @@ unsafe fn show_menu(window: HWND, status: &Status) -> Option<Choice> {
 }
 
 unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let icon = ICON.with_borrow(Clone::clone);
+    // SAFETY: Windows calls this on the thread of the window, with what belongs to the message.
     unsafe {
-        // SAFETY: set by `run` to an icon that outlives the window and is only used on this thread. The menu
-        // handles messages while it is open, so no reference is kept across it.
-        let icon = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Icon;
-        if icon.is_null() {
-            return DefWindowProcW(window, msg, wparam, lparam);
-        }
+        let Some(icon) = icon else { return DefWindowProcW(window, msg, wparam, lparam) };
         match msg {
+            // In the middle of an update, which waits for the taskbar. Only messages that others send get here then, and
+            // not those that are posted, so this comes once the update is done.
+            WM_ICON | WM_STATUS if icon.updating.get() => _ = PostMessageW(window, msg, wparam, lparam),
             WM_ICON => {
                 if matches!((lparam & 0xffff) as u32, WM_LBUTTONUP | WM_RBUTTONUP) {
-                    let status = lock(&(*icon).status).clone();
+                    let status = lock(&icon.status).clone();
                     if let Some(choice) = show_menu(window, &status) {
-                        let _ = (*icon).choices.send(choice);
+                        let _ = icon.choices.send(choice);
                     }
                 }
             }
-            WM_STATUS => (*icon).update(),
-            WM_TIMER if !(*icon).added => (*icon).update(),
+            WM_STATUS => icon.update(),
+            WM_TIMER if !icon.added.get() && !icon.updating.get() => icon.update(),
             WM_CLOSE => PostQuitMessage(0),
-            // Later, because this can arrive in the middle of an update, which waits for the taskbar.
-            msg if msg == (*icon).new_taskbar => _ = PostMessageW(window, WM_STATUS, 0, 0),
+            // Later, because this can arrive in the middle of an update too.
+            msg if msg == icon.new_taskbar => _ = PostMessageW(window, WM_STATUS, 0, 0),
             _ => return DefWindowProcW(window, msg, wparam, lparam),
         }
         0
@@ -282,5 +321,49 @@ fn to_icon(picture: &Pixmap) -> HICON {
         DeleteObject(color);
         DeleteObject(mask);
         icon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many of these messages wait for the window.
+    fn waiting(window: HWND, msg: u32) -> usize {
+        // SAFETY: the window belongs to this thread.
+        unsafe {
+            let mut found: MSG = std::mem::zeroed();
+            std::iter::from_fn(|| (PeekMessageW(&mut found, window, msg, msg, PM_REMOVE) != 0).then_some(()))
+                .count()
+        }
+    }
+
+    #[test]
+    fn an_update_is_not_interrupted() {
+        // SAFETY: the window belongs to this thread and is there until the end. It is one that only gets messages.
+        unsafe {
+            let class = wide("STATIC");
+            let (parent, none) = (HWND_MESSAGE, null_mut());
+            let window =
+                CreateWindowExW(0, class.as_ptr(), null(), 0, 0, 0, 0, 0, parent, none, none, null());
+            assert!(!window.is_null());
+            let (choices, _chosen) = mpsc::unbounded_channel();
+            let icon = Rc::new(Icon::new(window, Arc::default(), choices, WM_APP + 9));
+            ICON.set(Some(icon.clone()));
+            icon.updating.set(true);
+            handle(window, WM_ICON, 0, WM_RBUTTONUP as LPARAM);
+            handle(window, WM_STATUS, 0, 0);
+            handle(window, WM_APP + 9, 0, 0);
+            handle(window, WM_TIMER, TIMER, 0);
+            // Nothing has happened yet, and nothing is lost.
+            assert!(icon.updating.get() && icon.image.get().is_null());
+            assert_eq!((waiting(window, WM_ICON), waiting(window, WM_STATUS)), (1, 2));
+            icon.updating.set(false);
+            handle(window, WM_STATUS, 0, 0);
+            assert!(!icon.updating.get() && !icon.image.get().is_null());
+            ICON.set(None);
+            icon.remove();
+            DestroyWindow(window);
+        }
     }
 }

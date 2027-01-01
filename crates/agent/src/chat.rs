@@ -207,7 +207,7 @@ impl Room {
     /// `front` says whether someone has asked for the window. Otherwise it must not get in the way.
     async fn start(&mut self, front: bool) -> Result<(), Over> {
         let history = self.history.iter().cloned().collect();
-        match self.backend.chat_window(Start { viewer: self.viewer.clone(), front, history }) {
+        match self.backend.chat_window(Start { viewer: self.viewer.clone(), front, history }).await {
             Ok(window) => {
                 if front {
                     window.allow_front();

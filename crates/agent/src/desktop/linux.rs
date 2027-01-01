@@ -105,7 +105,7 @@ async fn approved() -> Result<Approved> {
             _ = &mut left => bail!(LEFT),
             turn = ONE_AT_A_TIME.lock() => turn,
         };
-        let token = token_path().and_then(|path| std::fs::read_to_string(path).ok());
+        let token = tokio::task::spawn_blocking(read_token).await?;
         let more_time = if token.is_some() { FINISH_TIMEOUT } else { Duration::ZERO };
         let too_late = async {
             let _ = left.await;
@@ -113,11 +113,17 @@ async fn approved() -> Result<Approved> {
                 tokio::time::sleep(more_time).await;
             }
         };
-        tokio::select! {
+        let approved = tokio::select! {
+            // First, because an approval that is already there has used up the old token.
             biased;
+            approved = approve(token) => approved?,
             () = too_late => bail!(LEFT),
-            approved = approve(token) => approved,
+        };
+        // Nothing interrupts this, because the old token is used up. The next one still has to wait.
+        if let Some(token) = approved.granted.restore_token().map(str::to_owned) {
+            tokio::task::spawn_blocking(move || save_token(&token)).await?;
         }
+        Ok(approved)
     });
     let approved = approval.await?;
     drop(viewer);
@@ -168,12 +174,6 @@ async fn approve(token: Option<String>) -> Result<Approved> {
         .response()
         .context("screen sharing was not approved at the computer")?;
 
-    // The replacement has to be saved every time.
-    if let (Some(path), Some(token)) = (token_path(), granted.restore_token())
-        && let Err(e) = write_private(&path, token.as_bytes())
-    {
-        warn!("the desktop will ask for approval again next time: {e:#}");
-    }
     Ok(Approved { remote, screencast, guard, portal_clipboard, granted })
 }
 
@@ -401,13 +401,31 @@ mod clipboard {
 
     /// In order of preference.
     const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"];
-    /// The program on the other end may never answer.
+    /// The program on the other end may never answer, and neither may the desktop.
     const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Longer, because without this the whole session has no clipboard.
+    const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Has to happen before the session starts. `None` if the desktop does not offer it.
     pub async fn request(session: &Session<RemoteDesktop>) -> Option<Portal> {
-        let portal = Portal::new().await.ok()?;
-        portal.request(session, Default::default()).await.ok()?;
+        match tokio::time::timeout(OPEN_TIMEOUT, Portal::new()).await {
+            Ok(portal) => enable(portal.ok()?, session).await,
+            Err(_) => {
+                warn!("the desktop does not answer about its clipboard, so this session has none");
+                None
+            }
+        }
+    }
+
+    /// An answer that only comes later is no problem. Once the session starts, the desktop says whether it shares its
+    /// clipboard.
+    pub async fn enable(portal: Portal, session: &Session<RemoteDesktop>) -> Option<Portal> {
+        let request = portal.request(session, Default::default());
+        match tokio::time::timeout(TRANSFER_TIMEOUT, request).await {
+            Ok(Err(_)) => return None,
+            Ok(Ok(())) => {}
+            Err(_) => warn!("the desktop did not answer yet whether it shares its clipboard"),
+        }
         Some(portal)
     }
 
@@ -423,10 +441,21 @@ mod clipboard {
         session: &Session<RemoteDesktop>,
         backend: ClipboardBackend,
     ) -> Result<()> {
-        // The plain signal. The library's own stream makes a D-Bus call for each one before handing it
-        // over, so it could not tell us right away whether another has arrived.
-        let mut changes = portal.receive_signal("SelectionOwnerChanged").await?;
-        let mut requests = std::pin::pin!(portal.receive_selection_transfer::<RemoteDesktop>().await?);
+        // The plain signals. The library's own streams make a D-Bus call for each one before handing it
+        // over, so they could not tell us right away whether another has arrived, and could wait forever.
+        let (mut changes, mut requests) = loop {
+            let listen = async {
+                let changes = portal.receive_signal("SelectionOwnerChanged").await?;
+                zbus::Result::Ok((changes, portal.receive_signal("SelectionTransfer").await?))
+            };
+            tokio::select! {
+                () = backend.over() => return Ok(()),
+                streams = tokio::time::timeout(TRANSFER_TIMEOUT, listen) => match streams {
+                    Ok(streams) => break streams?,
+                    Err(_) => warn!("the desktop does not answer about its clipboard, trying again"),
+                }
+            }
+        };
         // What we offer to other programs.
         let mut offered = String::new();
         loop {
@@ -435,17 +464,19 @@ mod clipboard {
                     let Some(text) = text else { return Ok(()) };
                     offered = text;
                     let types = SetSelectionOptions::default().set_mime_types(&TEXT_TYPES);
-                    if let Err(e) = portal.set_selection(session, types).await {
-                        warn!("could not set the clipboard: {e}");
+                    if let Err(e) = limited(portal.set_selection(session, types)).await {
+                        warn!("could not set the clipboard: {e:#}");
                     }
                 }
                 // Another program pastes what we set.
-                Some((_, _, serial)) = requests.next() => {
+                Some(signal) = requests.next() => {
+                    let transfer = signal.body().deserialize::<(zbus::OwnedObjectPath, String, u32)>();
+                    let Ok((_session, _kind, serial)) = transfer else { continue };
                     let write = tokio::time::timeout(TRANSFER_TIMEOUT, write(portal, session, serial, &offered));
                     let done = matches!(write.await, Ok(Ok(())));
                     // Fails if the program has given up, which is no reason to stop sharing.
-                    if let Err(e) = portal.selection_write_done(session, serial, done).await {
-                        info!("a program did not take the copied text: {e}");
+                    if let Err(e) = limited(portal.selection_write_done(session, serial, done)).await {
+                        info!("a program did not take the copied text: {e:#}");
                     }
                 }
                 Some(signal) = changes.next() => {
@@ -470,6 +501,12 @@ mod clipboard {
                 }
             }
         }
+    }
+
+    /// What comes after this has to go on, even if the desktop does not answer.
+    async fn limited(call: impl Future<Output = ashpd::Result<()>>) -> Result<()> {
+        let answer = tokio::time::timeout(TRANSFER_TIMEOUT, call).await;
+        Ok(answer.context("the desktop did not answer")??)
     }
 
     fn parse(signal: &zbus::Message) -> Result<SelectionOwnerChanged> {
@@ -518,6 +555,19 @@ mod clipboard {
 /// Where the desktop's approval is kept.
 pub fn token_path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("cleandesk/portal-token"))
+}
+
+fn read_token() -> Option<String> {
+    std::fs::read_to_string(token_path()?).ok()
+}
+
+/// Has to happen after every approval, because each token works once.
+fn save_token(token: &str) {
+    if let Some(path) = token_path()
+        && let Err(e) = write_private(&path, token.as_bytes())
+    {
+        warn!("the desktop will ask for approval again next time: {e:#}");
+    }
 }
 
 mod capture {
@@ -823,18 +873,17 @@ fn with_origin(text: &str, origin: Option<String>) -> String {
 /// Returns the name of the action that was chosen, if any. `actions` has a name and a label for each.
 async fn question(body: &str, actions: &[&str]) -> Result<Option<String>> {
     // All of it, because the desktop can also be what does not answer.
-    let answer = tokio::time::timeout(ASK_TIMEOUT, ask_desktop(body, actions)).await;
-    answer.unwrap_or(Ok(None))
+    let ask = async { ask_desktop(&zbus::Connection::session().await?, body, actions).await };
+    tokio::time::timeout(ASK_TIMEOUT, ask).await.unwrap_or(Ok(None))
 }
 
-async fn ask_desktop(body: &str, actions: &[&str]) -> Result<Option<String>> {
-    let connection = zbus::Connection::session().await?;
-    let proxy = NotificationsProxy::new(&connection).await?;
+async fn ask_desktop(connection: &zbus::Connection, body: &str, actions: &[&str]) -> Result<Option<String>> {
+    let proxy = NotificationsProxy::new(connection).await?;
     let mut chosen = proxy.receive_action_invoked().await?;
     let mut closures = proxy.receive_notification_closed().await?;
-    let id = notify(&proxy, body, actions).await.context("could not ask at the computer")?;
     // Takes the question away when we are done, or when the viewer gives up and drops us.
-    let _notice = Notice { connection: connection.clone(), id };
+    let notice = Notice::show(connection, body, actions).await.context("could not ask at the computer")?;
+    let id = notice.id;
 
     loop {
         tokio::select! {
@@ -858,21 +907,36 @@ async fn ask_desktop(body: &str, actions: &[&str]) -> Result<Option<String>> {
 pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
     let show = async {
         let connection = zbus::Connection::session().await?;
-        let proxy = NotificationsProxy::new(&connection).await?;
-        let id = notify(&proxy, &escape(&caller.announcement()), &[]).await?;
-        zbus::Result::Ok(Notice { connection: connection.clone(), id })
+        Notice::show(&connection, &escape(&caller.announcement()), &[]).await
     };
     match tokio::time::timeout(NOTIFY_TIMEOUT, show).await {
         Ok(Ok(notice)) => return Box::new(notice),
-        Ok(Err(e)) => warn!("could not show who is connected: {e}"),
+        Ok(Err(e)) => warn!("could not show who is connected: {e:#}"),
         Err(_) => warn!("could not show who is connected: no answer from the desktop"),
     }
     Box::new(())
 }
 
+/// A notification that goes away when this is dropped.
 struct Notice {
     connection: zbus::Connection,
     id: u32,
+}
+
+impl Notice {
+    /// In a task of its own, because the notification can still appear after the caller was dropped. Then there is
+    /// nobody to take the result, and dropping that takes the notification away.
+    async fn show(connection: &zbus::Connection, body: &str, actions: &[&str]) -> Result<Self> {
+        let (connection, body) = (connection.clone(), body.to_owned());
+        let actions: Vec<String> = actions.iter().map(|&action| action.to_owned()).collect();
+        let showing = tokio::spawn(async move {
+            let proxy = NotificationsProxy::new(&connection).await?;
+            let actions: Vec<_> = actions.iter().map(String::as_str).collect();
+            let id = notify(&proxy, &body, &actions).await?;
+            Ok(Self { connection: connection.clone(), id })
+        });
+        showing.await?
+    }
 }
 
 impl Drop for Notice {
@@ -890,3 +954,7 @@ impl Drop for Notice {
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
+
+#[cfg(test)]
+#[path = "linux_tests.rs"]
+mod tests;
