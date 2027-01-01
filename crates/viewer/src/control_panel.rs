@@ -25,6 +25,10 @@ const ANSWER_TIME: f32 = 10_000.0;
 /// How many requests are shown at once. There are never more, because not more people can connect.
 const ROWS: usize = 3;
 const WIDTH: f32 = 380.0;
+/// For several requests. Most names then fit into one line, so that there is room for all of them in a small window.
+const WIDE: f32 = 560.0;
+/// How high one request is, about.
+const ROW: f32 = 100.0;
 /// How far the pointer has to be from where the question appears.
 const AWAY: f32 = 60.0;
 const DIM: Color32 = Color32::from_gray(200);
@@ -121,6 +125,8 @@ impl Guard {
 pub(crate) struct ControlPanel {
     /// While there is something: where it goes, and the area from the last frame.
     shown: Option<(Align2, Rect)>,
+    /// How many requests fewer than [`ROWS`] fit into the window.
+    too_many: usize,
     guard: Guard,
     /// Where it was until a moment ago. Clicks there are still meant for it.
     gone: Vec<(Rect, Instant)>,
@@ -146,22 +152,23 @@ impl ControlPanel {
         self.gone.retain(|(_, since)| now - *since < TOO_SOON);
         let rows = match content {
             Content::Nothing => {
-                self.guard = Guard::default();
+                (self.guard, self.too_many) = (Guard::default(), 0);
                 if let Some((_, area)) = self.shown.take() {
                     self.gone.push((area, now));
                 }
                 return None;
             }
-            Content::Requests(asked) => asked.len(),
+            Content::Requests(asked) => asked.len().min(ROWS - self.too_many),
             Content::Waiting(..) => 1,
         };
         let inner =
             Rect::from_min_max(picture.min + vec2(12.0, below + 12.0), picture.max - vec2(12.0, 24.0));
-        let width = WIDTH.min(inner.width() - 24.0).max(160.0);
+        let width = if rows > 1 { WIDE } else { WIDTH };
+        let width = width.min(inner.width() - 24.0).max(160.0);
         let (align, before) = match self.shown {
             Some((align, area)) => (align, Some(area)),
             None => {
-                let size = vec2(width + 24.0, 118.0 * rows as f32);
+                let size = vec2(width + 24.0, ROW * rows as f32);
                 let pointer = ctx.input(|input| input.pointer.latest_pos());
                 let is_asked = matches!(content, Content::Requests(_));
                 // The user has just clicked in the bar, and sees it best next to that. They are not doing anything on the
@@ -173,7 +180,8 @@ impl ControlPanel {
             .order(Order::Foreground)
             .pivot(align)
             .fixed_pos(align.pos_in_rect(&inner))
-            .constrain(false)
+            // Better over the bar than outside of the window.
+            .constrain_to(picture)
             .fade_in(false)
             .show(ctx, |ui| {
                 // On top of the other computer's screen it looks the same in light and dark mode.
@@ -187,7 +195,7 @@ impl ControlPanel {
                     .show(ui, |ui| {
                         // Always the same, so that the buttons do not move with the time that is left.
                         ui.set_width(width);
-                        contents(ui, content, &|answer| self.guard.is_ready(answer, now))
+                        contents(ui, content, rows, &|answer| self.guard.is_ready(answer, now))
                     })
                     .inner
             });
@@ -198,6 +206,10 @@ impl ControlPanel {
             self.gone.push((before, now));
         }
         self.shown = Some((align, rect));
+        if rect.height() > inner.height() && rows > 1 {
+            self.too_many = ROWS + 1 - rows;
+            ctx.request_repaint();
+        }
 
         // Somebody who clicks there again and again does not mean this either.
         let is_settled = self.guard.since.is_some_and(|since| now - since >= TOO_SOON);
@@ -245,31 +257,49 @@ fn place(inner: Rect, size: egui::Vec2, pointer: Option<Pos2>, call: Option<Rect
     places.into_iter().find(is_free).unwrap_or(Align2::CENTER_TOP)
 }
 
-fn contents(ui: &mut Ui, content: &Content, is_ready: &dyn Fn(Answer) -> bool) -> Vec<(Answer, Response)> {
+fn contents(
+    ui: &mut Ui,
+    content: &Content,
+    rows: usize,
+    is_ready: &dyn Fn(Answer) -> bool,
+) -> Vec<(Answer, Response)> {
     ui.spacing_mut().item_spacing.y = 6.0;
     let mut buttons = Vec::new();
     match content {
         Content::Nothing => {}
         Content::Requests(asked) => {
-            for (index, (person, request)) in asked.iter().enumerate() {
+            let mut asked: Vec<_> = asked.iter().collect();
+            let more = asked.len() - rows;
+            if more > 0 {
+                // Those who get control without an answer must not be missing.
+                asked.sort_by_key(|(_, request)| !request.takes_over);
+            }
+            for (index, (person, request)) in asked.into_iter().take(rows).enumerate() {
                 if index > 0 {
                     ui.add(egui::Separator::default().spacing(8.0));
                 }
                 let end = if request.takes_over { "They get control" } else { "This goes away" };
                 about(ui, person, &format!("{} would like to take control", name(person)));
-                time(ui, request, end);
+                line(ui, request);
                 ui.horizontal(|ui| {
                     let (yes, no) = (Answer::HandOver(request.number), Answer::NotNow(request.number));
                     buttons.push((yes, button(ui, "Hand over", HAND_OVER, is_ready(yes))));
                     buttons.push((no, button(ui, "Not now", Color32::from_gray(68), is_ready(no))));
+                    time(ui, request, end);
                 });
+            }
+            if more > 0 {
+                ui.label(RichText::new(format!("{more} more would like to take control")).color(DIM));
             }
         }
         Content::Waiting(person, request) => {
             about(ui, person, &format!("Waiting for {} to hand over control", name(person)));
-            time(ui, request, if request.takes_over { "You get control" } else { "This goes away" });
-            let is_ready = is_ready(Answer::Cancel);
-            buttons.push((Answer::Cancel, button(ui, "Cancel", Color32::from_gray(68), is_ready)));
+            line(ui, request);
+            ui.horizontal(|ui| {
+                let is_ready = is_ready(Answer::Cancel);
+                buttons.push((Answer::Cancel, button(ui, "Cancel", Color32::from_gray(68), is_ready)));
+                time(ui, request, if request.takes_over { "You get control" } else { "This goes away" });
+            });
         }
     }
     buttons
@@ -285,18 +315,20 @@ fn about(ui: &mut Ui, person: &Participant, title: &str) {
             let title = RichText::new(title).font(medium(15.0)).color(Color32::WHITE);
             ui.add(Label::new(title).wrap().selectable(false));
             if let Some(origin) = origin(person) {
-                ui.add(Label::new(RichText::new(origin).color(DIM)).wrap().selectable(false));
+                ui.add(Label::new(RichText::new(origin).size(13.0).color(DIM)).wrap().selectable(false));
             }
         });
     });
 }
 
-/// How long there is until `end` happens by itself.
+/// How long there is until `end` happens by itself, if nobody answers.
 fn time(ui: &mut Ui, request: &ControlRequest, end: &str) {
-    let seconds = request.left.div_ceil(1000);
-    let unit = if seconds == 1 { "second" } else { "seconds" };
-    let text = format!("{end} in {seconds} {unit} without an answer");
-    ui.add(Label::new(RichText::new(text).size(13.0).color(DIM)).truncate().selectable(false));
+    let text = RichText::new(format!("{end} in {} s", request.left.div_ceil(1000))).size(13.0).color(DIM);
+    ui.add(Label::new(text).truncate().selectable(false));
+}
+
+/// The same as a line that gets shorter.
+fn line(ui: &mut Ui, request: &ControlRequest) {
     let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
     let part = (request.left as f32 / ANSWER_TIME).min(1.0);
     ui.painter().rect_filled(track, 1.5, Color32::from_rgb(74, 80, 90));

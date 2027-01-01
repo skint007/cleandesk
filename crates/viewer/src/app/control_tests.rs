@@ -205,18 +205,19 @@ async fn a_request_is_not_answered_by_accident() {
 #[tokio::test]
 async fn another_request_does_not_get_the_answer_to_the_first_one() {
     let mut test = Test::new(WINDOW);
-    test.hear(Some(YOU), &[(7, BEN), (8, CLEO)], None);
+    test.hear(Some(YOU), &[(7, BEN), (8, CLEO), (9, CLEO)], None);
     test.wait();
     let yes = test.button(Answer::HandOver(7));
     // Ben changes his mind while the button is held down. Cleo's question is there now.
     test.press(yes, true);
-    test.hear(Some(YOU), &[(8, CLEO)], None);
+    test.hear(Some(YOU), &[(8, CLEO), (9, CLEO)], None);
     test.press(yes, false);
-    test.click(test.button(Answer::HandOver(8)));
+    assert!(test.button(Answer::HandOver(8)).distance(yes) < 12.0);
+    test.click(yes);
     assert_eq!((test.sent(), test.clicks()), (vec![], 0));
     // It has come to where the pointer is, so it has to wait until the user goes to it.
     test.wait();
-    test.click(test.button(Answer::HandOver(8)));
+    test.click(yes);
     assert_eq!((test.sent(), test.clicks()), (vec![], 0));
     test.run(vec![Event::PointerMoved(ELSEWHERE)]);
     test.click(test.button(Answer::HandOver(8)));
@@ -229,6 +230,35 @@ async fn another_request_does_not_get_the_answer_to_the_first_one() {
     assert_eq!(test.remote.mode, Mode::Viewing);
     assert!(test.says("You have handed over control") && test.says("Cleo controls it now."));
     assert_eq!(test.sent(), []);
+}
+
+#[tokio::test]
+async fn everybody_can_be_answered_in_a_small_window() {
+    for chat in [false, true] {
+        let mut test = Test::new(vec2(680.0, 420.0));
+        if chat {
+            test.remote.chat.toggle();
+        }
+        let name = "Maximiliana Konstantinopoulou-Oberhauser";
+        let viewer = "the-computer-in-the-office-on-the-second-floor-next-to-the-window";
+        let people = [2, 3, 4].map(|number| person(number, name, Some(viewer))).into_iter();
+        let people = std::iter::once(person(YOU, "Me", None)).chain(people).collect();
+        let request = |by| ControlRequest { number: by, by, left: 10_000, takes_over: by == 4 };
+        let requests = [2, 3, 4].map(request).into();
+        let everyone = Everyone { people, you: YOU, controls: Some(YOU), requests, ..Everyone::default() };
+        test.remote.session.pretend(everyone, None);
+        for _ in 0..3 {
+            test.run(vec![]);
+        }
+        let buttons = test.remote.control_panel.buttons();
+        // Next to the chat there is no room for all of them. The admin has to be there.
+        assert!(buttons.iter().any(|(answer, _)| *answer == Answer::NotNow(4)));
+        let is_missing = test.says("more would like to take control");
+        assert_eq!((buttons.len() == 6, is_missing), (!chat, chat), "{}", buttons.len());
+        for (answer, area) in buttons {
+            assert!(test.window.contains_rect(area), "{chat} {answer:?} {area}");
+        }
+    }
 }
 
 #[tokio::test]
