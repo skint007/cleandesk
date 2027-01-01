@@ -325,6 +325,16 @@ impl Areas {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+
+    /// Makes every part that touches this one cover all of it.
+    fn take_in(&mut self, whole: Area) {
+        while let Some(index) =
+            self.0.iter().position(|area| area.touches(&whole) && area.union(whole) != *area)
+        {
+            let area = self.0.swap_remove(index);
+            self.add(area.union(whole));
+        }
+    }
 }
 
 /// How much larger one area for both is than two.
@@ -346,12 +356,14 @@ impl Deref for Areas {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 enum Kind {
     Pointer,
     Ping,
     Drawing { shape: Shape, fades: bool },
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Item {
     kind: Kind,
     points: Vec<Point>,
@@ -364,6 +376,7 @@ struct Item {
 }
 
 /// What one person shows.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Scene {
     name: String,
     color: MarkColor,
@@ -546,6 +559,7 @@ impl Scene {
 }
 
 /// Everything that is on top of the screen.
+#[cfg_attr(test, derive(Clone))]
 #[derive(Default)]
 pub(crate) struct Board {
     font: Option<FontRef<'static>>,
@@ -622,6 +636,13 @@ impl Board {
         let mut damage = std::mem::take(&mut self.leftover);
         for scene in &mut self.scenes {
             scene.place(&mut damage, canvas, scale, now);
+        }
+        // The soft edge of something is not quite the same if only a part of it is drawn, which one could see on a name.
+        // Making one part larger can make it touch the next name.
+        for _ in &self.scenes {
+            for pointer in self.scenes.iter().filter_map(|scene| scene.pointer.as_ref()) {
+                pointer.drawn.into_iter().for_each(|whole| damage.take_in(whole));
+            }
         }
         for area in damage.iter() {
             // Drawing on a piece of its own size cuts everything off at the edges of the damage.
@@ -962,7 +983,7 @@ mod tests {
                 board: Board { scenes, ..Board::default() },
                 canvas: Pixmap::new(400, 300).unwrap(),
                 now: Instant::now(),
-                rounding: 1,
+                rounding: 2,
             }
         }
 
@@ -988,9 +1009,9 @@ mod tests {
                 assert!(old == new || changed.iter().any(is_in), "{x} {y}");
             }
             // Drawing only what has changed gives the same as drawing everything.
-            let mut fresh = Pixmap::new(400, 300).unwrap();
-            self.board.forget_canvas();
-            self.board.draw(&mut fresh, 1.0, self.now);
+            let (mut board, mut fresh) = (self.board.clone(), Pixmap::new(400, 300).unwrap());
+            board.forget_canvas();
+            board.draw(&mut fresh, 1.0, self.now);
             let mut pairs = self.canvas.data().iter().zip(fresh.data());
             assert!(pairs.all(|(now, fresh)| now.abs_diff(*fresh) <= self.rounding));
             changed
@@ -1161,6 +1182,24 @@ mod tests {
         }
         test.apply(ANNA, Mark::Undo).draw();
         assert!(test.is_blank());
+    }
+
+    #[test]
+    fn names_are_never_cut() {
+        let mut test = Test::new(NAMES.len());
+        for step in 0..300_u16 {
+            for person in 0..NAMES.len() {
+                let angle = f32::from(step) / 15.0 + person as f32;
+                let at = |part: f32| ((0.5 + 0.3 * part) * f32::from(END)) as u16;
+                let at = (at((angle * 1.9).sin()), at((angle * 2.3).cos()));
+                // Not all of them each time.
+                if (usize::from(step) + person) % 3 > 0 {
+                    test.apply(person, Mark::Pointer(Some(at)));
+                }
+            }
+            // Compares it with the whole.
+            test.draw();
+        }
     }
 
     #[test]

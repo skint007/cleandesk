@@ -804,21 +804,23 @@ enum Look {
 fn button(ui: &mut Ui, icon: Icon, look: Look, tip: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(HEIGHT), Sense::click());
     let fill = match look {
+        Look::Chosen(color) => rgb(color.rgb()),
         Look::Leave if response.hovered() => LEAVING,
         _ if response.hovered() => HOVERED,
         Look::On => ON,
-        Look::Chosen(color) => rgb(color.rgb()),
         _ => BACKGROUND,
     };
     let color = match look {
         Look::Off | Look::Dimmed => DIMMED,
         Look::On => Color32::from_rgb(207, 227, 255),
-        // It is darker under the pointer.
-        Look::Chosen(_) if response.hovered() => TEXT,
         Look::Chosen(color) => rgb(color.edge()),
         Look::Plain | Look::Leave => TEXT,
     };
     ui.painter().rect_filled(rect, 7.0, fill);
+    if let Look::Chosen(_) = look {
+        // A dark one would hardly be different from the bar.
+        ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    }
     let area = Rect::from_center_size(rect.center(), Vec2::splat(ICON));
     icons::paint(ui.painter(), area, icon, color);
     if look == Look::Off {
