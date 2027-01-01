@@ -13,15 +13,15 @@ use tracing::info;
 /// Answers the one request that such a connection is for. `folder` has the files as
 /// `packaging/release.sh` puts them there. `offered` says
 /// whether there are any to be had, at the time of the request.
-pub async fn serve(
+pub async fn serve<F: Future<Output = Result<bool>>>(
     folder: &Path,
-    offered: impl Fn() -> Result<bool>,
+    offered: impl Fn() -> F,
     (mut reader, mut writer): Halves,
 ) -> Result<()> {
     let request = tokio::time::timeout(PEER_TIMEOUT, read_msg(&mut reader, CONTROL_LIMIT))
         .await
         .context("no request within the time limit")??;
-    let folder = offered()?.then_some(folder);
+    let folder = offered().await?.then_some(folder);
     match request {
         UpdateRequest::Latest => {
             let latest = match folder {
@@ -51,7 +51,7 @@ pub async fn serve(
                     return Ok(());
                 }
                 // An admin may have just found out that it is bad. What is incomplete is not installed.
-                anyhow::ensure!(offered()?, "updates were turned off");
+                anyhow::ensure!(offered().await?, "updates were turned off");
                 tokio::time::timeout(PEER_TIMEOUT, writer.write_all(&buffer[..read]))
                     .await
                     .context("the other side stopped responding")??;
