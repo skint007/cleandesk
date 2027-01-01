@@ -275,7 +275,8 @@ user who is signed in there. Downloads go to your own Downloads folder, and "Sen
 folder that the panel shows. Whole folders work too. This also works while only viewing.
 
 Nothing is overwritten: if a name is taken, the copy is called "photo (1).jpg". Transfers go on when you
-close the panel, but stop when you disconnect. Files that were not complete by then are deleted.
+close the panel, but stop when you disconnect. Files that were not complete by then are deleted. If a file gets shorter
+while it is copied, for example because a program is writing it again, the panel says that the copy is incomplete.
 
 The viewer can reach whatever the user who is signed in can reach. On Windows, nobody being signed in means
 no files. A Mac may ask at first whether CleanDesk Agent may use the Desktop, Documents and Downloads
