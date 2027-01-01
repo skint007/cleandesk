@@ -67,6 +67,8 @@ impl Form {
 pub(super) struct Shown {
     /// Gets the id of the thread once the window is there.
     ready: oneshot::Receiver<u32>,
+    /// The id, if [`Self::wait`] has got it already.
+    thread: Option<u32>,
     /// Windows gives the id to another thread only after this is gone. Without it, the message that closes our
     /// window could end some other program.
     _thread: JoinHandle<()>,
@@ -77,7 +79,13 @@ impl Shown {
     /// the thread shows another.
     pub fn new(show: impl FnOnce(oneshot::Sender<u32>) + Send + 'static) -> Self {
         let (ready_tx, ready) = oneshot::channel();
-        Self { ready, _thread: std::thread::spawn(move || show(ready_tx)) }
+        Self { ready, thread: None, _thread: std::thread::spawn(move || show(ready_tx)) }
+    }
+
+    /// Waits until the window is there, or has failed. Only once, and not for long.
+    pub async fn wait(&mut self) {
+        let ready = tokio::time::timeout(Duration::from_secs(1), &mut self.ready).await;
+        self.thread = ready.ok().and_then(Result::ok);
     }
 }
 
@@ -85,7 +93,7 @@ impl Drop for Shown {
     fn drop(&mut self) {
         // If the window is not there yet, the thread now notices that nobody wants it any more.
         self.ready.close();
-        if let Ok(thread) = self.ready.try_recv() {
+        if let Some(thread) = self.thread.or_else(|| self.ready.try_recv().ok()) {
             // SAFETY: the message carries no addresses, so it is harmless whoever gets it. For who that is, see `_thread`.
             unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
         }

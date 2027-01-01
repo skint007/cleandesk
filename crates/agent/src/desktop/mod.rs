@@ -315,7 +315,8 @@ async fn deliberately<T: PartialEq, F: Future<Output = Result<T>>>(no: T, ask: i
 }
 
 /// How many people can be connected at once. Each one costs about a quarter of a processor core with a large screen that
-/// changes all the time, and has a color of their own, of which there are as many.
+/// changes all the time, and has a color of their own, of which there are as many. The windows in the corner of the screen
+/// leave room for a note with that many names.
 pub const MOST_PEOPLE: usize = 4;
 
 #[derive(Clone)]

@@ -106,11 +106,14 @@ pub(super) async fn confirm(question: Question) -> Result<bool> {
 }
 
 pub async fn announce(text: String) -> Box<dyn Any + Send> {
-    Box::new(Shown::new(move |ready| {
+    let mut shown = Shown::new(move |ready| {
         if let Err(e) = windows_notice::announce(&text, ready) {
             warn!("could not show who is connected: {e}");
         }
-    }))
+    });
+    // The one before goes after this.
+    shown.wait().await;
+    Box::new(shown)
 }
 
 /// Keeps the calling thread on whichever desktop has the display: the normal one, or the secure one

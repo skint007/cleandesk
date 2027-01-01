@@ -265,7 +265,7 @@ impl Drop for Banner {
 /// A small window in the bottom right corner that clicks pass through.
 fn show_banner(main: MainThreadMarker, text: &str) -> Option<Retained<NSPanel>> {
     let area = NSScreen::mainScreen(main)?.visibleFrame();
-    let height = 18.0 * text.lines().count() as f64;
+    let height = 16.0 * text.lines().count() as f64 + 2.0;
     let size = CGSize::new(320.0, height + 10.0);
     let origin = CGPoint::new(area.origin.x + area.size.width - size.width - 12.0, area.origin.y + 12.0);
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(

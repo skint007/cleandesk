@@ -37,7 +37,14 @@ pub(super) async fn show(mut tray: Tray) {
     };
     while tray.status.changed().await.is_ok() {
         let status = tray.status.borrow_and_update().clone();
-        if handle.update(|icon| icon.status = status).await.is_none() {
+        let change = |icon: &mut TrayIcon| {
+            let before = std::mem::replace(&mut icon.status, status.clone());
+            // Whoever is gone goes first, see `identity`. In a menu that keeps its shape, the library takes each entry for
+            // the one that was in its place.
+            icon.status.connected.retain(|person| before.connected.contains(person));
+        };
+        if handle.update(change).await.is_none() || handle.update(|icon| icon.status = status).await.is_none()
+        {
             return;
         }
     }
@@ -92,8 +99,10 @@ impl ksni::Tray for TrayIcon {
                 }
                 Entry::Action { label, chosen: None, choice } => {
                     let activate = Box::new(move |icon: &mut Self, token| icon.choose(choice, token));
-                    let enabled = choice.is_some();
-                    menu.push(StandardItem { label, enabled, activate, ..StandardItem::default() }.into());
+                    let (enabled, accessible_desc) = (choice.is_some(), identity(&label, choice));
+                    let item =
+                        StandardItem { label, accessible_desc, enabled, activate, ..StandardItem::default() };
+                    menu.push(item.into());
                 }
                 Entry::Action { label, chosen: Some(chosen), choice } => {
                     if group.is_empty() {
@@ -116,6 +125,20 @@ impl ksni::Tray for TrayIcon {
     }
 }
 
+/// What tells entries with the same label apart. Otherwise, a click on somebody who has just left could count for somebody
+/// else with the same name.
+fn identity(label: &str, choice: Option<Choice>) -> String {
+    match choice {
+        Some(
+            Choice::Disconnect(number)
+            | Choice::Chat(number)
+            | Choice::Call(number)
+            | Choice::AskAgain(number),
+        ) => format!("{label}, number {number}"),
+        _ => String::new(),
+    }
+}
+
 impl TrayIcon {
     fn choose(&self, choice: Option<Choice>, token: Option<String>) {
         match choice {
@@ -124,5 +147,25 @@ impl TrayIcon {
             Some(choice) => _ = self.choices.send(choice),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ksni::Tray as _;
+
+    use super::super::tray::{Connected, person};
+    use super::*;
+
+    #[test]
+    fn nobody_is_taken_for_somebody_with_the_same_name() {
+        let connected = vec![person(7, "Anna"), Connected { session: 9, ..person(0, "Anna") }];
+        let status = Status { online: true, connected, ..Status::default() };
+        let icon = TrayIcon { status, choices: tokio::sync::mpsc::unbounded_channel().0 };
+        let entries = icon.menu().into_iter().filter_map(|item| match item {
+            MenuItem::Standard(item) if item.label == "Disconnect Anna" => Some(item.accessible_desc),
+            _ => None,
+        });
+        assert_eq!(entries.collect::<Vec<_>>(), ["Disconnect Anna, number 7", "Disconnect Anna, number 9"]);
     }
 }
