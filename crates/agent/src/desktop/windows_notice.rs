@@ -84,7 +84,7 @@ impl Drop for Shown {
         // If the window is not there yet, the thread now notices that nobody wants it any more.
         self.ready.close();
         if let Ok(thread) = self.ready.try_recv() {
-            // SAFETY: the message carries no addresses, and the id still belongs to our thread, see `_thread`.
+            // SAFETY: the message carries no addresses, so it is harmless whoever gets it. For who that is, see `_thread`.
             unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
         }
     }

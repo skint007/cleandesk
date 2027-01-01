@@ -521,7 +521,7 @@ fn find(
 }
 
 pub(super) fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
-    /// ScreenCaptureKit hands this over on another thread and does not touch it again.
+    /// ScreenCaptureKit hands this over on another thread.
     struct Handover(Retained<SCShareableContent>);
     // SAFETY: nothing in it can be changed, and references are counted in a way that works from any thread. Apple does not
     // say whether the rest does too. But it makes the object on a thread of its own choice and only hands it over there,
