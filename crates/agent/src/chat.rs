@@ -325,6 +325,7 @@ impl Room {
                 }
             }
             FromWindow::Wrote(text) => {
+                // Each one, because the window does so too.
                 self.written = self.written.wrapping_add(1);
                 if text.is_empty() || !self.pace.take(std::time::Instant::now()) {
                     return;
@@ -332,6 +333,7 @@ impl Room {
                 for (_, outbox) in &self.people {
                     outbox.pass_on(None, text.clone());
                 }
+                // Without a number, so that another window forgets it if somebody comes, see `Keep::own`.
                 self.history.add(Message { id: 0, own: true, by: None, text, state: State::Shown });
             }
             FromWindow::Failed(reason) => {
@@ -505,7 +507,7 @@ mod tests {
         test.room.hear(FromWindow::Shown(2));
         assert_eq!((heard(&anna), heard(&ben)), (vec!["8 None".into()], vec![]));
 
-        // This was written before the window knew of Ben. He gets it too, so it stays in the window, see `Keep::own`.
+        // This was written before the window knew of Ben. He gets it too, and the window has just heard that it may stay.
         test.room.hear(FromWindow::Wrote(ChatText::from("hello".to_owned())));
         assert_eq!(
             (heard(&anna), heard(&ben)),
@@ -532,6 +534,21 @@ mod tests {
         test.room.leave(3);
         assert!(test.kept().is_empty() && test.room.window.is_none());
         while test.next().await != "closed" {}
+    }
+
+    #[tokio::test]
+    async fn the_count_of_what_the_window_has_sent_is_right() {
+        let mut test = Test::new().await;
+        test.join(1, "Anna");
+        // Nobody gets most of these, but the window has numbers for them.
+        for text in std::iter::once("").chain(std::iter::repeat_n("quiet", 50)) {
+            test.room.hear(FromWindow::Wrote(ChatText::from(text.to_owned())));
+        }
+        test.join(2, "Ben");
+        assert_eq!([test.next().await, test.next().await], ["1 Some(([], 0))", "2 Some(([], 51))"]);
+        // Another window starts from the beginning.
+        test.room.start(false).await;
+        assert!(test.room.window.is_some() && test.room.written == 0);
     }
 
     #[tokio::test]

@@ -159,7 +159,7 @@ struct App {
 
 impl App {
     fn write(&mut self, text: ChatText) {
-        self.written += 1;
+        self.written = self.written.wrapping_add(1);
         let _ = self.said.send(FromWindow::Wrote(text.clone()));
         let state = cleandesk_chat::State::Shown;
         self.history.add(Message { id: self.written, own: true, by: None, text, state });
