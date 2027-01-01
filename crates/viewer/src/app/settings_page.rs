@@ -161,9 +161,22 @@ impl App {
                 ui.add_space(4.0);
                 self.show_submit(ui, "Connect", left);
                 ui.add_space(8.0);
-                ui.label(RichText::new(version()).small().weak());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(version()).small().weak());
+                    self.show_licence_links(ui);
+                });
             });
         });
+    }
+
+    /// Whoever gets the program has to be able to read them, also without a server.
+    fn show_licence_links(&mut self, ui: &mut Ui) {
+        if ui.link(RichText::new("Licences").small()).clicked() {
+            self.dialog = Some(Dialog::Licences(LICENCES.lines().collect()));
+        }
+        if ui.link(RichText::new("Font licence").small()).clicked() {
+            self.dialog = Some(Dialog::FontLicence);
+        }
     }
 
     pub(super) fn open_settings(&mut self, page: Page) {
@@ -229,15 +242,9 @@ impl App {
                     ui.add_space(2.0);
                     ui.label(RichText::new(version()).small().weak());
                 });
-                // Whoever gets the program has to be able to read them.
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
-                    if ui.link(RichText::new("Licences").small()).clicked() {
-                        self.dialog = Some(Dialog::Licences(LICENCES.lines().collect()));
-                    }
-                    if ui.link(RichText::new("Font licence").small()).clicked() {
-                        self.dialog = Some(Dialog::FontLicence);
-                    }
+                    self.show_licence_links(ui);
                 });
             });
         });
