@@ -10,8 +10,9 @@ use cleandesk_audio::Volume;
 use cleandesk_chat::{History, Message, Pace, State};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, Cursor, InputEvent, InputLock,
-    Lockable, Mark, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT, ViewerToAgent, shortened,
+    AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, ControlWish, Cursor, Everyone,
+    InputEvent, InputLock, Lockable, Mark, NoControl, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
+    ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
 use openh264::decoder::Decoder;
@@ -26,6 +27,7 @@ use crate::voice::Call;
 /// Agents send at most 3840. Graphics cards have a limit too, and going over it is fatal.
 const MAX_SIDE: usize = 4096;
 const MAX_SCREENS: usize = 64;
+const MAX_PEOPLE: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
@@ -53,6 +55,10 @@ struct Shared {
     pointer: Option<(u16, u16)>,
     cursor: Cursor,
     lock: Option<InputLock>,
+    /// Who is connected and who controls.
+    everyone: Everyone,
+    /// Why the user does not have control, if that is news.
+    no_control: Option<NoControl>,
     /// The key for files and sound, once the session has started.
     files: Option<Secret>,
     call: CallState,
@@ -129,6 +135,8 @@ impl Session {
             pointer: None,
             cursor: Cursor::default(),
             lock: None,
+            everyone: Everyone::default(),
+            no_control: None,
             files: None,
             call: CallState::Off,
             wish: Wish::Nothing,
@@ -243,6 +251,30 @@ impl Session {
     /// Asks the computer to lock its own keyboard and mouse, or to unlock them. [`Self::lock`] says what comes of it.
     pub fn lock_input(&self, on: bool) {
         let _ = self.messages.send(ViewerToAgent::LockInput(on));
+    }
+
+    /// Who is connected to the computer, and who controls it. Nobody at first.
+    pub fn everyone(&self) -> Everyone {
+        lock(&self.shared).everyone.clone()
+    }
+
+    /// Whether the user has control. Without that, the computer ignores what they do.
+    pub fn has_control(&self) -> bool {
+        let everyone = &lock(&self.shared).everyone;
+        everyone.controls == Some(everyone.you)
+    }
+
+    /// Takes control or gives it back, or answers someone else who wants it. [`Self::everyone`] says what comes of it, and
+    /// [`Self::take_no_control`] why not.
+    pub fn control(&self, wish: ControlWish) {
+        // Whatever was said before is about something else.
+        lock(&self.shared).no_control = None;
+        let _ = self.messages.send(ViewerToAgent::Control(wish));
+    }
+
+    /// Why the user did not get control or has lost it, if that is news since the last call.
+    pub fn take_no_control(&self) -> Option<NoControl> {
+        lock(&self.shared).no_control.take()
     }
 
     /// How things are with the call. It is only ever [`CallState::On`] after [`Self::start_call`] or
@@ -407,7 +439,7 @@ async fn run(
                     wake();
                     continue;
                 }
-                AgentToViewer::Chat(text) => {
+                AgentToViewer::Chat { text, .. } => {
                     if !text.is_empty() && pace.take(Instant::now()) {
                         lock(chat).add(Message { id: 0, own: false, text, state: State::Shown });
                         wake();
@@ -430,6 +462,22 @@ async fn run(
                 }
                 AgentToViewer::Call(state) => {
                     lock(shared).hear_call(state);
+                    wake();
+                    continue;
+                }
+                AgentToViewer::Everyone(mut everyone) => {
+                    if everyone.people.len().max(everyone.requests.len()) > MAX_PEOPLE {
+                        bail!("the computer says that {} people are connected", everyone.people.len());
+                    }
+                    for person in &mut everyone.people {
+                        person.name = shortened(std::mem::take(&mut person.name));
+                    }
+                    lock(shared).everyone = everyone;
+                    wake();
+                    continue;
+                }
+                AgentToViewer::NoControl(why) => {
+                    lock(shared).no_control = Some(why.shortened());
                     wake();
                     continue;
                 }

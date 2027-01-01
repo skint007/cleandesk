@@ -10,7 +10,9 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 use tracing::info;
 
+use crate::control::Right;
 use crate::lock;
+use crate::shared::SharedDesktop;
 
 /// The keys of the open sessions.
 #[derive(Default)]
@@ -18,6 +20,8 @@ pub(crate) struct Files(Mutex<Vec<Access>>);
 
 struct Access {
     key: Secret,
+    /// The number of the session.
+    number: u64,
     ended: watch::Receiver<()>,
 }
 
@@ -29,16 +33,23 @@ pub(crate) struct Allowed<'a> {
 }
 
 impl Files {
-    pub fn allow(&self) -> (Secret, Allowed<'_>) {
+    /// For the session with this number.
+    pub fn allow(&self, number: u64) -> (Secret, Allowed<'_>) {
         let key = Secret::generate();
         let (ended_tx, ended) = watch::channel(());
-        lock(&self.0).push(Access { key: key.clone(), ended });
+        lock(&self.0).push(Access { key: key.clone(), number, ended });
         (key.clone(), Allowed { files: self, key, _ended: ended_tx })
     }
 
     /// Changes when the session ends that this key belongs to. `None` if there is none.
     pub fn session(&self, key: &Secret) -> Option<watch::Receiver<()>> {
-        lock(&self.0).iter().find(|access| access.key == *key).map(|access| access.ended.clone())
+        Some(self.find(key)?.1)
+    }
+
+    fn find(&self, key: &Secret) -> Option<(u64, watch::Receiver<()>)> {
+        let all = lock(&self.0);
+        let access = all.iter().find(|access| access.key == *key)?;
+        Some((access.number, access.ended.clone()))
     }
 
     pub async fn serve(
@@ -48,12 +59,19 @@ impl Files {
         mut input: OwnedReadHalf,
         mut output: OwnedWriteHalf,
         place: Place<IpAddr>,
+        desktop: &SharedDesktop,
     ) {
-        let Some(mut ended) = self.session(key) else {
+        let Some((number, mut ended)) = self.find(key) else {
             return cleandesk_files::refuse(&anyhow!("the session is over"), &mut input, &mut output).await;
         };
         // Only now, because anyone can get that far with a wrong key.
         drop(place);
+        // Only at the start. What is on its way goes on if somebody else gets control.
+        if let FileRequest::Upload { .. } = request
+            && let Err(reason) = desktop.may(number, Right::SendFiles)
+        {
+            return cleandesk_files::refuse(&anyhow!(reason), &mut input, &mut output).await;
+        }
         match &request {
             FileRequest::List { .. } => {}
             FileRequest::Download { path } => info!("sending {path}"),
@@ -193,8 +211,8 @@ mod tests {
     #[test]
     fn a_session_only_takes_its_own_key_with_it() {
         let files = Files::default();
-        let (anna, allowed) = files.allow();
-        let (ben, _allowed) = files.allow();
+        let (anna, allowed) = files.allow(1);
+        let (ben, _allowed) = files.allow(2);
         let (annas, bens) = (files.session(&anna).unwrap(), files.session(&ben).unwrap());
         drop(allowed);
         assert!(files.session(&anna).is_none() && annas.has_changed().is_err());

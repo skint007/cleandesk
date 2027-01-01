@@ -274,11 +274,13 @@ computer that is locked, it is there once someone has unlocked it.
 
 The folder in the session's bar opens a panel with the other computer's files, starting in the folder of the
 user who is signed in there. Downloads go to your own Downloads folder, and "Send files here" copies to the
-folder that the panel shows. Whole folders work too. This also works while only viewing.
+folder that the panel shows. Whole folders work too.
 
 Nothing is overwritten: if a name is taken, the copy is called "photo (1).jpg". Transfers go on when you
 close the panel, but stop when you disconnect. Files that were not complete by then are deleted. If a file gets shorter
 while it is copied, for example because a program is writing it again, the panel says that the copy is incomplete.
+
+Sending files needs control of the computer. Looking at files and downloading them does not.
 
 The viewer can reach whatever the user who is signed in can reach. On Windows, nobody being signed in means
 no files. A Mac may ask at first whether CleanDesk Agent may use the Desktop, Documents and Downloads
@@ -300,9 +302,9 @@ other computer has to play its sound through PipeWire, as most desktops do.
 
 ## Talk to each other
 
-The phone in the session's bar starts a call with whoever is at the other computer. They can also call you, with "Call"
-in the menu of the CleanDesk icon. It is voice only, always with the microphone and the speakers that each system uses by
-default. Nothing is recorded. Headphones are not needed: CleanDesk takes out what the microphone hears from the speakers.
+The phone in the session's bar starts a call with whoever is at the other computer, while you control it. They can also
+call you, with "Call" in the menu of the CleanDesk icon. It is voice only, always with the microphone and the speakers
+that each system uses by default. Nothing is recorded. Headphones are not needed: CleanDesk takes out what the microphone hears from the speakers.
 
 The microphone at the computer only goes on after someone there has said yes to that call. It asks each time, also if
 the computer lets people in without asking, or if you are always allowed. No answer within 30 seconds means no.

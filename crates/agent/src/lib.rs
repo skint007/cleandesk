@@ -4,6 +4,7 @@
 pub mod call;
 pub mod chat;
 mod config;
+mod control;
 pub mod desktop;
 mod door;
 pub mod files;
@@ -39,7 +40,7 @@ use tracing::{info, warn};
 pub use config::{Config, Trusted, data_dir};
 use desktop::Backend;
 use desktop::tray::{Choice, Tray};
-use door::{Connected, Door};
+use door::Door;
 use shared::SharedDesktop;
 
 /// How long a viewer has to use a ticket.
@@ -52,16 +53,19 @@ pub(crate) struct Offer {
     pub viewer: String,
     /// What the server had looked up for this offer. Ask [`Door::asks`] what counts.
     pub access: Access,
+    /// The server says that they are an admin or the owner of this computer. That counts for the whole session.
+    pub takes_over: bool,
     expires: Instant,
 }
 
 pub(crate) struct Agent {
     pub backend: Backend,
     /// What the sessions have of it. Only open while there is one.
-    pub desktop: SharedDesktop,
+    pub desktop: Arc<SharedDesktop>,
     offers: Mutex<Vec<Offer>>,
-    /// Name of the connected viewer. Only one can connect at a time.
-    pub active: Mutex<Option<String>>,
+    /// The sessions, also those that are only about to start or to end, and the names of their viewers. As many as
+    /// [`Backend::most_people`].
+    pub active: Mutex<Vec<(u64, String)>>,
     pub door: Arc<Door>,
     /// Counts them.
     sessions: AtomicU64,
@@ -89,7 +93,7 @@ impl Agent {
             call: watch::Sender::new(0),
             lines: Arc::default(),
             backend,
-            desktop: SharedDesktop::default(),
+            desktop: Arc::default(),
             offers: Mutex::default(),
             active: Mutex::default(),
             files: files::Files::default(),
@@ -129,7 +133,7 @@ impl Agent {
         let status = self.door.status();
         let connected = || status.borrow().connected.clone();
         if let Some((_, name)) = connected() {
-            match self.backend.confirm_quit(&name).await {
+            match self.desktop.ask(self.backend.confirm_quit(&name)).await {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(e) => {
@@ -144,7 +148,7 @@ impl Agent {
         drop(active);
         // In good order, or a key that the viewer holds down would stay pressed.
         let end = async {
-            while lock(&self.active).is_some() {
+            while !lock(&self.active).is_empty() {
                 if let Some((session, _)) = connected() {
                     self.ended.send_replace(session);
                 }
@@ -160,11 +164,9 @@ impl Agent {
         true
     }
 
-    /// Shows in the tray that someone is connected until the result is dropped.
-    /// The number is for [`Self::ended`].
-    pub fn show_connected(&self, name: &str) -> (u64, Connected<'_>) {
-        let session = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
-        (session, self.door.connected(session, name))
+    /// The number of a new session, also for [`Self::ended`].
+    pub fn next_session(&self) -> u64 {
+        self.sessions.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Tickets work once, and only until they expire.
@@ -311,9 +313,9 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
                 agent.door.ask_again(|person| people.contains(&person.id));
                 agent.door.say_allowed();
             }
-            ServerToAgent::Offer { offer, ticket, person, viewer, access } => {
+            ServerToAgent::Offer { offer, ticket, person, viewer, access, takes_over } => {
                 let expires = Instant::now() + TICKET_LIFETIME;
-                agent.add_offer(Offer { ticket, person, viewer, access, expires });
+                agent.add_offer(Offer { ticket, person, viewer, access, takes_over: takes_over.0, expires });
                 tx.send(AgentToServer::OfferReady { offer }).await.context("connection closed")?;
             }
         }
@@ -365,7 +367,7 @@ mod tests {
         let (tray, mut trays) = mpsc::unbounded_channel();
         let input = mpsc::unbounded_channel().0;
         let (keyboard, phone) = (OwnKeyboard::default(), OwnPhone::default());
-        let backend = Backend::TestPattern { answer: Answer::No, input, tray, keyboard, phone };
+        let backend = Backend::TestPattern { people: 1, answer: Answer::No, input, tray, keyboard, phone };
         let agent = tokio::spawn(run(config, path.clone(), std::future::pending(), backend));
         let test = async {
             let tray = trays.recv().await.unwrap();

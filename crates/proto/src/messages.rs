@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{ChatProblem, ChatText, Secret};
 
@@ -34,6 +34,19 @@ pub fn shortened(text: String) -> String {
     match (start, end) {
         (Some(start), Some(end)) if start < end => format!("{}…{}", &text[..start], &text[end..]),
         _ => text,
+    }
+}
+
+/// A part of a message that was added later. It has to be the last one. Programs from before that ignore it, because
+/// they do not look at what is left of a message, and if they send the message, this is the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Added<T>(pub T);
+
+impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Added<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The only reason to fail is that there is nothing left.
+        Ok(Self(T::deserialize(deserializer).unwrap_or_default()))
     }
 }
 
@@ -202,6 +215,9 @@ pub enum ServerToAgent {
         /// Their name.
         viewer: String,
         access: Access,
+        /// They are an admin or the owner of the computer. So they get control if whoever has it does not answer. Servers
+        /// until 0.7.1 do not say it.
+        takes_over: Added<bool>,
     },
     /// What is set now. Sent at login and after every change.
     Access(Access),
@@ -335,8 +351,12 @@ pub enum ViewerToAgent {
         id: u32,
         text: ChatText,
     },
-    /// About talking to whoever is at the computer. See [`CallState`] for what comes of it.
+    /// About talking to whoever is at the computer. See [`CallState`] for what comes of it. Starting one needs control.
     Call(CallRequest),
+    /// About who controls the computer. [`AgentToViewer::Everyone`] says what comes of it, and [`AgentToViewer::NoControl`]
+    /// why not. Without control, the computer ignores input, the clipboard and the lock, and files that are sent there. It
+    /// also ignores the choice of a screen while somebody else has control.
+    Control(ControlWish),
     /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
     /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
     Files {
@@ -389,9 +409,13 @@ pub enum AgentToViewer {
     Cursor(Cursor),
     /// Sent once it is known what can be locked, and after every change.
     Lock(InputLock),
-    /// The person at the computer has written this. Whoever controls the computer can do that too, so nothing may
-    /// depend on it.
-    Chat(ChatText),
+    /// Someone else has written this.
+    Chat {
+        /// `None` for the person at the computer. Whoever controls the computer can write there too, so nothing may depend
+        /// on it. Not only the number, because they can be gone by now.
+        by: Option<Participant>,
+        text: ChatText,
+    },
     /// Whether a [`ViewerToAgent::Chat`] is visible at the computer now.
     ChatAnswer {
         id: u32,
@@ -399,8 +423,89 @@ pub enum AgentToViewer {
     },
     /// Sent after every change.
     Call(CallState),
+    /// Who is connected, and who controls. Sent at the start and after every change.
+    Everyone(Everyone),
+    /// Why the receiver does not have control, or not any more. Not sent if they have given it back or handed it over
+    /// themselves.
+    NoControl(NoControl),
     /// The session is over; the connection closes after this.
     Ended(String),
+}
+
+/// Who is connected to the computer, and who of them controls it. Always all of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Everyone {
+    /// In the order in which they came.
+    pub people: Vec<Participant>,
+    /// The number of the receiver.
+    pub you: u64,
+    /// The number of who controls. `None` if it is free, as at first.
+    pub controls: Option<u64>,
+    /// Who waits for control, in the order in which they have asked. Only while somebody has it.
+    pub requests: Vec<ControlRequest>,
+    /// The number of who has a call with the person at the computer, or is about to have one.
+    pub call: Option<u64>,
+}
+
+/// Someone who is connected to the computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participant {
+    /// Another one for each session. Never used again.
+    pub number: u64,
+    /// What they call themselves, or the name of their viewer. Nothing may depend on it being true.
+    pub name: String,
+    /// Nobody else who is connected has the same, unless there are more people than colors.
+    pub color: MarkColor,
+}
+
+/// Someone wants control, and whoever has it can say something about that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRequest {
+    /// For [`ControlWish::Answer`]. Another one for each request.
+    pub number: u64,
+    /// The number of the [`Participant`].
+    pub by: u64,
+    /// How long it still waits for an answer, in milliseconds, when this was sent.
+    pub left: u32,
+    /// Without an answer, they get control after that time. Otherwise the request is over then.
+    pub takes_over: bool,
+}
+
+/// What a viewer wants with the control of the computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlWish {
+    /// To have it. If somebody else does, they are asked.
+    Take,
+    /// Not to have it any more, or not to wait for it any more.
+    GiveUp,
+    /// The answer to a [`ControlRequest`], from who controls. Ignored if that is over.
+    Answer { request: u64, hand_over: bool },
+}
+
+/// Why someone does not have control. The names are those of the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoControl {
+    /// Whoever has it has said "not now".
+    Declined,
+    /// Whoever has it did not answer in time.
+    NoAnswer,
+    /// They did not answer in time, and this person may take it over then.
+    TakenOver { by: String },
+    /// This person has got it instead.
+    Given { to: String },
+    /// They have asked a short time ago, and can ask again after this many seconds.
+    TooSoon { seconds: u32 },
+}
+
+impl NoControl {
+    /// For one of the other side, which can say anything.
+    pub fn shortened(self) -> Self {
+        match self {
+            Self::TakenOver { by } => Self::TakenOver { by: shortened(by) },
+            Self::Given { to } => Self::Given { to: shortened(to) },
+            other => other,
+        }
+    }
 }
 
 /// What the viewer wants with a call.
@@ -696,6 +801,43 @@ pub enum MouseButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_from_before_understand_an_offer() {
+        /// As it was until 0.7.
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum Before {
+            Ping,
+            Offer { offer: u64, ticket: Secret, person: PersonId, viewer: String, access: Access },
+        }
+        let ticket = Secret::generate();
+        let (person, viewer) = ("p".to_owned(), "Anna".to_owned());
+        let before = Before::Offer {
+            offer: 7,
+            ticket: ticket.clone(),
+            person: person.clone(),
+            viewer: viewer.clone(),
+            access: Access::Ask,
+        };
+        let now = |takes_over| ServerToAgent::Offer {
+            offer: 7,
+            ticket: ticket.clone(),
+            person: person.clone(),
+            viewer: viewer.clone(),
+            access: Access::Ask,
+            takes_over: Added(takes_over),
+        };
+        let understood = |bytes: &[u8]| match postcard::from_bytes(bytes).unwrap() {
+            ServerToAgent::Offer { offer: 7, access: Access::Ask, takes_over, .. } => takes_over.0,
+            other => panic!("{other:?}"),
+        };
+        for takes_over in [true, false] {
+            let bytes = postcard::to_allocvec(&now(takes_over)).unwrap();
+            assert_eq!(postcard::from_bytes::<Before>(&bytes).unwrap(), before);
+            assert_eq!(understood(&bytes), takes_over);
+        }
+        assert!(!understood(&postcard::to_allocvec(&before).unwrap()));
+    }
 
     #[test]
     fn long_texts_keep_both_ends() {

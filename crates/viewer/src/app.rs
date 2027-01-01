@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleandesk_audio::Volume;
 use cleandesk_proto::{
-    Access, CallState, Device, DeviceId, NO_SOUND_IN_CALL, Person, PersonId, ServerInfo, ServerToViewer,
-    ViewerToServer, You, net,
+    Access, CallState, ControlWish, Device, DeviceId, NO_SOUND_IN_CALL, NoControl, Person, PersonId,
+    ServerInfo, ServerToViewer, ViewerToServer, You, net,
 };
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -125,11 +125,13 @@ struct Remote {
     session: Session,
     texture: Option<TextureHandle>,
     /// Every session starts with viewing, so that connecting does not interrupt someone who is using the
-    /// computer.
+    /// computer. With [`Mode::Controlling`], the user wants control, and [`Remote::controls`] says whether they have it.
     mode: Mode,
     pen: Pen,
     /// When the user last tried to do something that needs control.
     refused: Option<Instant>,
+    /// Why they do not have control, and since when we know.
+    no_control: Option<(String, Instant)>,
     /// Why the other computer's keyboard and mouse are not locked, and since when we know.
     unlocked: Option<(String, Instant)>,
     pointer: Pointer,
@@ -587,6 +589,7 @@ impl eframe::App for App {
         self.leave_ended(ctx);
         if let Some(remote) = &mut self.remote {
             remote.chat.announce(ctx, &remote.session);
+            remote.follow_control();
             remote.follow_call(ctx);
         }
         self.note_place(ctx);
@@ -620,7 +623,7 @@ impl eframe::App for App {
             if self.grab.take_refused() {
                 remote.refused = Some(Instant::now());
             }
-            let controlling = phase == Phase::Active && remote.mode == Mode::Controlling;
+            let controlling = phase == Phase::Active && remote.controls();
             // Then keys are for the chat, also while controlling. The clipboard stays shared meanwhile, because
             // starting to share it again would replace what was copied on the other computer.
             let typing = remote.chat.has_keyboard();
@@ -688,6 +691,7 @@ impl Remote {
             mode: Mode::Viewing,
             pen: Pen::default(),
             refused: None,
+            no_control: None,
             unlocked: None,
             pointer: Pointer::default(),
             fullscreen: false,
@@ -706,6 +710,38 @@ impl Remote {
             call: None,
             call_failed: None,
             call_panel: CallPanel::new(),
+        }
+    }
+
+    /// Whether what the user does here goes to the other computer.
+    fn controls(&self) -> bool {
+        self.mode == Mode::Controlling && self.session.has_control()
+    }
+
+    /// Changes what the user does with the other computer. The last thing that it has heard about control is always what
+    /// the mode says.
+    fn set_mode(&mut self, mode: Mode) {
+        if self.mode == Mode::Pointing {
+            self.pen.put_away(&mut |mark| self.session.mark(mark));
+        }
+        if self.mode == Mode::Controlling {
+            self.session.lock_input(false);
+            self.session.control(ControlWish::GiveUp);
+        }
+        if mode == Mode::Controlling {
+            self.session.control(ControlWish::Take);
+        }
+        self.mode = mode;
+        (self.refused, self.no_control) = (None, None);
+    }
+
+    /// Notices when the user did not get control, or has lost it. To be called also while the window is hidden.
+    fn follow_control(&mut self) {
+        if let Some(why) = self.session.take_no_control() {
+            if self.mode == Mode::Controlling {
+                self.set_mode(Mode::Viewing);
+            }
+            self.no_control = Some((explain(&why), Instant::now()));
         }
     }
 
@@ -796,12 +832,12 @@ impl Remote {
                         |pos| usable && rect.contains(pos) && ctx.layer_id_at(pos) == Some(picture.layer_id);
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-                    if self.mode != Mode::Controlling
+                    if !self.controls()
                         && let Some(pointer) = self.session.pointer()
                     {
                         paint_pointer(ui, rect, pointer);
                     }
-                    if self.mode == Mode::Controlling {
+                    if self.controls() {
                         // Taken out first, because `free` needs access to the same state.
                         let (events, latest) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
                         let send = |event| _ = self.session.input().send(event);
@@ -902,18 +938,9 @@ impl Remote {
             Some(Action::ToggleCall) if self.has_call() => self.session.end_call(),
             Some(Action::ToggleCall) => self.session.start_call(),
             Some(Action::SetVolume(volume)) => self.volume.set(volume),
-            Some(Action::SetMode(mode)) => {
-                if self.mode == Mode::Pointing {
-                    self.pen.put_away(&mut |mark| self.session.mark(mark));
-                }
-                if self.mode == Mode::Controlling {
-                    self.session.lock_input(false);
-                }
-                self.mode = mode;
-                self.refused = None;
-            }
+            Some(Action::SetMode(mode)) => self.set_mode(mode),
             Some(Action::Mark(mark)) => self.session.mark(mark),
-            Some(Action::LockInput(on)) if self.mode == Mode::Controlling => self.session.lock_input(on),
+            Some(Action::LockInput(on)) if self.controls() => self.session.lock_input(on),
             Some(Action::LockInput(_)) => self.refused = Some(Instant::now()),
             Some(Action::SelectScreen(screen)) => {
                 self.session.select_screen(screen);
@@ -993,6 +1020,17 @@ impl Remote {
         if self.mode == Mode::Viewing && pressed.is_some_and(free) {
             self.refused = Some(Instant::now());
         }
+        if let Some((why, at)) = &self.no_control
+            && let Some(left) = PROBLEM_TIME.checked_sub(at.elapsed())
+        {
+            ui.ctx().request_repaint_after(left);
+            self.bar.introduce(left);
+            return paint_hint(ui, rect, self.hint_place(), why.clone());
+        }
+        // They are about to have it.
+        if self.mode == Mode::Controlling {
+            return;
+        }
         let Some(left) = self.refused.and_then(|at| HINT_TIME.checked_sub(at.elapsed())) else {
             return;
         };
@@ -1041,6 +1079,18 @@ impl Remote {
             ui.ctx().request_repaint_after(left);
             paint_hint(ui, rect, 180.0, reason.clone());
         }
+    }
+}
+
+/// Why the user does not have control.
+fn explain(why: &NoControl) -> String {
+    match why {
+        NoControl::Declined => "Whoever controls this computer has said \"not now\".".into(),
+        NoControl::NoAnswer => "Whoever controls this computer did not answer.".into(),
+        NoControl::TakenOver { by } => format!("{by} has taken over control, because you did not answer."),
+        NoControl::Given { to } => format!("{to} has control now."),
+        NoControl::TooSoon { seconds: 1 } => "You can ask for control again in a second.".into(),
+        NoControl::TooSoon { seconds } => format!("You can ask for control again in {seconds} seconds."),
     }
 }
 

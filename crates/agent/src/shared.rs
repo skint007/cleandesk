@@ -1,36 +1,156 @@
 //! The desktop that all sessions share. The first one opens it, and it ends with the last one.
 //!
-//! Each session has a [`Seat`]. What it leaves behind is only its own: the keys that it holds, its marks, its lock.
+//! Each session has a [`Seat`]. Who of them may do what is decided in [`crate::control`], and this does what follows from
+//! that. What someone leaves behind when they lose control or leave is only their own.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::Result;
-use cleandesk_proto::{AgentToViewer, Cursor, InputEvent, Mark, MarkColor, MouseButton, Point, keys};
-use tokio::sync::{Mutex, mpsc, watch};
+use cleandesk_proto::{
+    AgentToViewer, ControlWish, Cursor, Everyone, InputEvent, Mark, MarkColor, MouseButton, PersonId, Point,
+    keys,
+};
+use tokio::sync::{MutexGuard, mpsc, watch};
+use tokio::time::Instant;
 
+use crate::call::SETTLE;
+use crate::control::{ASKED, Control, Right};
 use crate::desktop::{Caller, Clipboard, Desktop, Frames, InputLock, Marks, Screens};
+use crate::lock;
 
 /// Knows the desktop, but does not keep it open. Only the seats do that, so nothing is captured without one.
 #[derive(Default)]
-pub(crate) struct SharedDesktop(Mutex<Weak<Desktop>>);
+pub(crate) struct SharedDesktop {
+    /// Locked while it opens.
+    opening: tokio::sync::Mutex<()>,
+    open: Mutex<Weak<Open>>,
+    /// Who is here and who controls. Changes at once, and [`Open::hands`] makes sure that nobody can do anything before
+    /// the rest has followed.
+    control: watch::Sender<Control>,
+    /// By the number of the session.
+    marks: Mutex<Vec<(u64, Marks)>>,
+}
+
+struct Open {
+    desktop: Desktop,
+    hands: tokio::sync::Mutex<Hands>,
+}
+
+/// What the one who controls does to the desktop. Nobody can do anything without locking this.
+#[derive(Default)]
+struct Hands {
+    /// The turn that they belong to, see [`Control::turn`]. They have to be cleaned up once it is over.
+    turn: Option<u64>,
+    held: Held,
+}
 
 impl SharedDesktop {
     /// Gives `caller` a seat at the desktop that is open, or opens one. `open` is not used if there is one already.
-    pub async fn join(&self, open: impl Future<Output = Result<Desktop>>, caller: &Caller) -> Result<Seat> {
-        // Locked until it is open, so that whoever comes meanwhile waits for it. If that fails, or the one who opens it
-        // leaves, it is their turn to try.
-        let mut shared = self.0.lock().await;
+    /// `number` is the one of the session.
+    pub async fn join(
+        self: &Arc<Self>,
+        open: impl Future<Output = Result<Desktop>>,
+        number: u64,
+        caller: &Caller,
+    ) -> Result<Seat> {
+        // Whoever comes while it opens waits for it. If that fails, or the one who opens it leaves, it is their turn to
+        // try.
+        let _opening = self.opening.lock().await;
         // One that has ended by itself is no use, even if somebody has not noticed that yet.
-        let desktop = match shared.upgrade().filter(|desktop| !desktop.is_over()) {
-            Some(desktop) => desktop,
+        let is_usable = |open: &Arc<Open>| !open.desktop.is_over();
+        let there = lock(&self.open).upgrade().filter(is_usable);
+        let open = match there {
+            Some(open) => open,
             None => {
-                let desktop = Arc::new(open.await?);
-                *shared = Arc::downgrade(&desktop);
-                desktop
+                let open = Arc::new(Open { desktop: open.await?, hands: Default::default() });
+                *lock(&self.open) = Arc::downgrade(&open);
+                open
             }
         };
-        Ok(Seat::new(desktop, caller))
+        Ok(Seat::new(self.clone(), open, number, caller))
+    }
+
+    /// Whether the session with this number may do that now. Fails with the reason.
+    pub fn may(&self, number: u64, what: Right) -> Result<(), &'static str> {
+        self.control.borrow().may(number, what)
+    }
+
+    /// Tells everybody if something is different after that.
+    fn change<T>(&self, change: impl FnOnce(&mut Control) -> T) -> T {
+        let mut result = None;
+        self.control.send_if_modified(|control| {
+            let before = control.clone();
+            result = Some(change(control));
+            *control != before
+        });
+        result.expect("it was called")
+    }
+
+    /// Asks something at the computer. Nobody who is connected can answer it, or cover it.
+    pub async fn ask<T>(self: &Arc<Self>, question: impl Future<Output = T>) -> T {
+        let pause = self.pause(ASKED).await;
+        if pause.was_open {
+            tokio::time::sleep(SETTLE).await;
+        }
+        question.await
+    }
+
+    /// Lets go of everything and ignores all input and marks, until the result is dropped. Something is asked at the
+    /// computer, so its own keyboard and mouse have to work too. `reason` is why they cannot be locked.
+    ///
+    /// Everything that was done before has happened when this returns. But it can take up to [`SETTLE`] until the last
+    /// click has reached a window.
+    pub async fn pause(self: &Arc<Self>, reason: &str) -> Pause {
+        self.change(Control::ask);
+        let mut pause = Pause { desktop: self.clone(), is_free: true, was_open: false };
+        for (_, marks) in lock(&self.marks).iter() {
+            marks.send(Mark::Pointer { at: None, color: MarkColor::default() });
+            marks.send(Mark::Clear);
+        }
+        let open = lock(&self.open).upgrade();
+        if let Some(open) = open {
+            pause.was_open = true;
+            let Desktop { input, lock, .. } = &open.desktop;
+            let mut hands = open.hands(&self.control).await;
+            let_go(&mut hands.held, input).await;
+            pause.is_free = if lock.is_wanted() { lock.refuse(reason).await } else { lock.end().await };
+        }
+        pause
+    }
+}
+
+/// See [`SharedDesktop::pause`].
+pub(crate) struct Pause {
+    desktop: Arc<SharedDesktop>,
+    /// The computer's own keyboard and mouse are not locked any more.
+    pub is_free: bool,
+    /// Somebody was there who could have done something.
+    was_open: bool,
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.desktop.change(Control::answered);
+    }
+}
+
+impl Open {
+    /// Waits until nobody else is doing anything, and lets go of what someone holds who has lost control. If this is
+    /// dropped in the middle of that, the next one goes on with it.
+    async fn hands(&self, control: &watch::Sender<Control>) -> MutexGuard<'_, Hands> {
+        let mut hands = self.hands.lock().await;
+        let turn = control.borrow().turn();
+        if hands.turn != turn {
+            if hands.turn.is_some() {
+                self.desktop.clipboard.end();
+                // First, because whoever sits there needs their keyboard and mouse back.
+                self.desktop.lock.end().await;
+                let_go(&mut hands.held, &self.desktop.input).await;
+            }
+            hands.turn = turn;
+        }
+        hands
     }
 }
 
@@ -42,35 +162,49 @@ pub(crate) enum Action {
     /// A position in the last list of screens that this session got.
     SelectScreen(usize),
     LockInput(bool),
-    /// They want to lock it, but cannot now, and why.
-    RefuseLock(&'static str),
 }
 
 /// What one session has of the desktop.
 pub(crate) struct Seat {
-    desktop: Arc<Desktop>,
-    held: Held,
+    shared: Arc<SharedDesktop>,
+    open: Arc<Open>,
+    number: u64,
     clipboard: Clipboard,
     screens: Screens,
-    marks: Marks,
     lock: InputLock,
+    changes: watch::Receiver<Control>,
+    /// What the viewer knows, without the times.
+    told: Option<Everyone>,
+    /// What it has to hear next.
+    waiting: VecDeque<AgentToViewer>,
 }
 
 impl Seat {
-    fn new(desktop: Arc<Desktop>, caller: &Caller) -> Self {
+    fn new(shared: Arc<SharedDesktop>, open: Arc<Open>, number: u64, caller: &Caller) -> Self {
+        let desktop = &open.desktop;
+        lock(&shared.marks).push((number, (desktop.marks)(caller.who())));
         Self {
-            held: Held::default(),
             clipboard: desktop.clipboard.another(),
             screens: desktop.screens.another(),
-            marks: (desktop.marks)(caller.who()),
             lock: desktop.lock.another(caller.who()),
-            desktop,
+            changes: shared.control.subscribe(),
+            told: None,
+            waiting: VecDeque::new(),
+            shared,
+            open,
+            number,
         }
+    }
+
+    /// The session starts. From now on, the others see who it is. `takes_over` is what the server says about them.
+    pub fn enter(&mut self, person: PersonId, name: String, takes_over: bool) {
+        self.shared.change(|control| control.join(self.number, person, name, takes_over));
+        self.changes.mark_changed();
     }
 
     /// The pictures, starting with the one that is there.
     pub fn frames(&self) -> Frames {
-        self.desktop.frames.clone()
+        self.open.desktop.frames.clone()
     }
 
     /// Where the pointer is on the screen that is shown.
@@ -83,56 +217,139 @@ impl Seat {
         self.screens.cursor.clone()
     }
 
-    /// Everything that only one person can do at a time goes through here, and nowhere else. So this is the place to
-    /// decide who may. [`Self::make_way`] and [`Self::leave`] only let go of things.
+    pub fn may(&self, what: Right) -> Result<(), &'static str> {
+        self.shared.may(self.number, what)
+    }
+
+    /// Everything that only one person can do at a time goes through here, and nowhere else. Ignored if they may not.
     pub async fn control(&mut self, action: Action) {
+        let input = &self.open.desktop.input;
+        let mut hands = self.open.hands(&self.shared.control).await;
+        // Only asked now, because that can have changed while we waited.
         match action {
-            Action::Input(event) => self.held.pass_on(event, &self.desktop.input).await,
-            Action::ShareClipboard(share) => self.clipboard.share(share),
-            Action::Clipboard(text) => self.clipboard.set(text),
-            Action::SelectScreen(position) => {
-                // What is held belongs to the old screen.
-                self.held.pass_on(InputEvent::ReleaseAll, &self.desktop.input).await;
-                self.screens.select(position);
+            Action::Input(event) => {
+                if self.may(Right::Input).is_ok() {
+                    hands.held.pass_on(event, input).await;
+                }
             }
-            Action::LockInput(lock) => self.lock.set(lock),
-            Action::RefuseLock(reason) => _ = self.lock.refuse(reason).await,
+            Action::ShareClipboard(share) => {
+                self.clipboard.share(share && self.may(Right::Clipboard).is_ok());
+            }
+            Action::Clipboard(text) => {
+                if self.may(Right::Clipboard).is_ok() {
+                    self.clipboard.set(text);
+                }
+            }
+            Action::SelectScreen(position) => {
+                if self.may(Right::Screen).is_ok() {
+                    // What is held belongs to the old screen.
+                    hands.held.pass_on(InputEvent::ReleaseAll, input).await;
+                    self.screens.select(position);
+                }
+            }
+            Action::LockInput(true) => match self.may(Right::Lock) {
+                Ok(()) => self.lock.set(true),
+                Err(reason) => self.lock.deny(reason),
+            },
+            Action::LockInput(false) => self.lock.set(false),
         }
+    }
+
+    /// Does what they want about who controls.
+    pub async fn wish(&mut self, wish: ControlWish) {
+        let (number, now) = (self.number, Instant::now());
+        self.shared.change(|control| match wish {
+            ControlWish::Take => control.take(number, now),
+            ControlWish::GiveUp => control.give_up(number, now),
+            ControlWish::Answer { request, hand_over } => control.answer(number, request, hand_over, now),
+        });
+        self.clean_up().await;
+    }
+
+    /// Lets go of what someone holds who has lost control. This also happens before anybody else does something, but
+    /// maybe nobody does.
+    pub async fn clean_up(&self) {
+        drop(self.open.hands(&self.shared.control).await);
+    }
+
+    /// Whether they have a call, or are about to.
+    pub fn calls(&self, is_on: bool) {
+        self.shared.change(|control| control.set_call(self.number, is_on));
     }
 
     /// Everybody has marks of their own.
     pub fn mark(&self, mark: Mark) {
-        self.marks.send(mark);
-    }
-
-    /// Lets go of everything, so that whoever is at the computer can see and answer a question. `reason` is why they
-    /// cannot be locked out now. Returns `false` if their keyboard and mouse stay locked.
-    pub async fn make_way(&mut self, reason: &str) -> bool {
-        let_go(&mut self.held, &self.desktop.input).await;
-        self.marks.send(Mark::Pointer { at: None, color: MarkColor::default() });
-        self.marks.send(Mark::Clear);
-        if self.lock.is_wanted() { self.lock.refuse(reason).await } else { self.lock.end().await }
+        // Locked first, so that none can come after a pause has removed them.
+        let marks = lock(&self.shared.marks);
+        if self.may(Right::Mark).is_ok()
+            && let Some((_, own)) = marks.iter().find(|(number, _)| *number == self.number)
+        {
+            own.send(mark);
+        }
     }
 
     /// Waits for something to tell the viewer. `None` once the desktop has ended by itself, for example because someone
     /// there does not want to share it any more.
     pub async fn news(&mut self) -> Option<AgentToViewer> {
-        tokio::select! {
-            text = self.clipboard.copied() => Some(AgentToViewer::Clipboard(text)),
-            (all, shown) = self.screens.changed() => {
-                Some(AgentToViewer::Screens { all, selected: shown as u32 })
+        loop {
+            if let Some(news) = self.waiting.pop_front() {
+                return Some(news);
             }
-            lock = self.lock.changed() => Some(AgentToViewer::Lock(lock)),
-            () = self.desktop.input.closed() => None,
+            let deadline = self.shared.control.borrow().deadline();
+            let late = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            // Whatever follows from one of these must not wait, because this can be dropped then.
+            tokio::select! {
+                text = self.clipboard.copied() => {
+                    // Copied just before they have lost control.
+                    if self.may(Right::Clipboard).is_ok() {
+                        return Some(AgentToViewer::Clipboard(text));
+                    }
+                }
+                (all, shown) = self.screens.changed() => {
+                    return Some(AgentToViewer::Screens { all, selected: shown as u32 });
+                }
+                lock = self.lock.changed() => return Some(AgentToViewer::Lock(lock)),
+                Ok(()) = self.changes.changed() => self.look(),
+                // All of them do that, because anyone's viewer can be stuck.
+                () = late => self.shared.change(|control| control.expire(Instant::now())),
+                () = self.open.desktop.input.closed() => return None,
+            }
+        }
+    }
+
+    /// Finds out what is new about who is here and who controls.
+    fn look(&mut self) {
+        let (number, now) = (self.number, Instant::now());
+        let (why, everyone) =
+            self.shared.change(|control| (control.take_news(number), control.everyone(number, now)));
+        self.waiting.extend(why.map(AgentToViewer::NoControl));
+        let mut known = everyone.clone();
+        for request in &mut known.requests {
+            request.left = 0;
+        }
+        if self.told.as_ref() != Some(&known) {
+            self.told = Some(known);
+            self.waiting.push_back(AgentToViewer::Everyone(everyone));
         }
     }
 
     /// To be called at the end of a session. Once this returns, nothing that it did is still about to happen.
-    pub async fn leave(mut self) {
-        // First, because whoever sits there needs their keyboard and mouse back.
-        self.lock.let_go().await;
+    pub async fn leave(self) {
+        self.shared.change(|control| control.leave(self.number, Instant::now()));
         // A click that is still waiting could answer the question about the next one, who can be the same.
-        let_go(&mut self.held, &self.desktop.input).await;
+        self.clean_up().await;
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.shared.change(|control| control.leave(self.number, Instant::now()));
+        lock(&self.shared.marks).retain(|(number, _)| *number != self.number);
     }
 }
 
@@ -204,11 +421,11 @@ mod tests {
     use std::time::Duration;
 
     use anyhow::bail;
-    use cleandesk_proto::Screen;
+    use cleandesk_proto::{NoControl, Screen};
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::desktop::{Frame, OwnKeyboard, ScreensBackend};
+    use crate::desktop::{ClipboardBackend, Frame, OwnKeyboard, Queue, ScreensBackend};
     use crate::video::frame_channel;
 
     /// The other side of a desktop that only does what a test wants. It ends if this is dropped.
@@ -217,8 +434,10 @@ mod tests {
         input: mpsc::Receiver<InputEvent>,
         screens: ScreensBackend,
         keyboard: OwnKeyboard,
+        clipboard: ClipboardBackend,
         /// Whose marks could be seen.
-        marks: Arc<std::sync::Mutex<Vec<String>>>,
+        marks: Arc<Mutex<Vec<String>>>,
+        queues: Arc<Mutex<Vec<Queue>>>,
     }
 
     impl Computer {
@@ -228,17 +447,29 @@ mod tests {
             let (screens, backend) = Screens::new(None);
             backend.report(vec![(1, Screen { width: 2, height: 2 }), (2, Screen { width: 4, height: 2 })]);
             let keyboard = OwnKeyboard::default();
-            let names = Arc::<std::sync::Mutex<Vec<String>>>::default();
+            let (names, queues) = (Arc::<Mutex<Vec<String>>>::default(), Arc::<Mutex<Vec<Queue>>>::default());
             let marks = Box::new({
-                let names = names.clone();
+                let (names, queues) = (names.clone(), queues.clone());
                 move |who: &str| {
-                    crate::lock(&names).push(who.to_owned());
-                    Marks::new().0
+                    let (marks, queue) = Marks::new();
+                    lock(&names).push(who.to_owned());
+                    lock(&queues).push(queue);
+                    marks
                 }
             });
-            let (clipboard, lock) = (Clipboard::new().0, InputLock::new(keyboard.clone()));
-            let desktop = Desktop { frames, input, clipboard, screens, marks, lock };
-            (desktop, Self { frames: frame_tx, input: input_rx, screens: backend, keyboard, marks: names })
+            let (clipboard, clipboard_backend) = Clipboard::new();
+            let own_lock = InputLock::new(keyboard.clone());
+            let desktop = Desktop { frames, input, clipboard, screens, marks, lock: own_lock };
+            let (input, screens, clipboard) = (input_rx, backend, clipboard_backend);
+            let computer =
+                Self { frames: frame_tx, input, screens, keyboard, clipboard, marks: names, queues };
+            (desktop, computer)
+        }
+
+        /// What someone has shown since the last time.
+        fn seen(&self, who: &str) -> Vec<Mark> {
+            let index = lock(&self.marks).iter().rposition(|name| name == who).unwrap();
+            lock(&self.queues)[index].marks.try_iter().collect()
         }
 
         fn show(&self, value: u8) {
@@ -278,92 +509,318 @@ mod tests {
         panic!("there is one already")
     }
 
-    #[tokio::test]
-    async fn one_leaves_and_the_other_goes_on() {
-        let shared = SharedDesktop::default();
-        let (desktop, mut computer) = Computer::new();
-        let mut anna = shared.join(async { Ok(desktop) }, &caller("Anna")).await.unwrap();
-        computer.show(1);
-        let mut ben = shared.join(open_another(), &caller("Ben")).await.unwrap();
-        assert_eq!(*crate::lock(&computer.marks), ["Anna", "Ben"]);
-        // Also the one who came later, although nothing has changed since.
-        let (mut annas, mut bens) = (anna.frames(), ben.frames());
-        assert_eq!((picture(&mut annas).await, picture(&mut bens).await), (1, 1));
+    const ANNA: u64 = 1;
+    const BEN: u64 = 2;
+    const CLEO: u64 = 3;
 
-        let button = |pressed| InputEvent::PointerButton { button: MouseButton::Left, pressed };
-        anna.control(Action::Input(key(keys::A, true))).await;
-        anna.control(Action::Input(button(true))).await;
-        ben.control(Action::Input(key(keys::B, true))).await;
-        // Nobody lets go of what another one holds.
-        ben.control(Action::Input(key(keys::A, false))).await;
-        ben.control(Action::LockInput(true)).await;
-        ben.control(Action::ShareClipboard(true)).await;
+    async fn join(
+        shared: &Arc<SharedDesktop>,
+        open: impl Future<Output = Result<Desktop>>,
+        number: u64,
+    ) -> Result<Seat> {
+        let name = ["Anna", "Ben", "Cleo"][number as usize - 1];
+        let mut seat = shared.join(open, number, &caller(name)).await?;
+        // Cleo is an admin.
+        seat.enter(name.into(), name.into(), number == CLEO);
+        Ok(seat)
+    }
+
+    /// Two people at a computer. Anna controls it.
+    async fn two() -> (Arc<SharedDesktop>, Computer, Seat, Seat) {
+        let shared = Arc::<SharedDesktop>::default();
+        let (desktop, computer) = Computer::new();
+        let mut anna = join(&shared, async { Ok(desktop) }, ANNA).await.unwrap();
+        let ben = join(&shared, open_another(), BEN).await.unwrap();
+        anna.wish(ControlWish::Take).await;
+        (shared, computer, anna, ben)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// What the session hears until `pick` accepts something.
+    async fn hears<T>(seat: &mut Seat, mut pick: impl FnMut(AgentToViewer) -> Option<T>) -> T {
         soon(async {
-            while !computer.keyboard.is_locked() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            loop {
+                if let Some(found) = pick(seat.news().await.expect("it has ended")) {
+                    return found;
+                }
             }
         })
-        .await;
-        assert_eq!(computer.done(), [key(keys::A, true), button(true), key(keys::B, true)]);
+        .await
+    }
 
-        // Leaving waits until what it did has happened.
-        let mut released = Vec::new();
-        drop(annas);
-        let leaving = tokio::spawn(anna.leave());
-        while !leaving.is_finished() {
-            released.extend(computer.done());
-            tokio::task::yield_now().await;
-        }
-        released.extend(computer.done());
-        assert_eq!(released, [key(keys::A, false), button(false)]);
-        assert!(computer.keyboard.is_locked() && !computer.frames.is_closed());
-        computer.show(2);
-        assert_eq!(picture(&mut bens).await, 2);
-        ben.control(Action::Input(key(keys::B, false))).await;
-        assert_eq!(computer.done(), [key(keys::B, false)]);
-        ben.control(Action::SelectScreen(0)).await;
-
-        // With the last one, everything ends.
-        drop(bens);
-        drop(ben);
-        assert!(computer.frames.is_closed() && computer.input.recv().await.is_none());
-        soon(async {
-            while computer.keyboard.is_locked() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+    /// Until this one has control there, or nobody.
+    async fn sees(seat: &mut Seat, controls: Option<u64>) {
+        hears(seat, |news| match news {
+            AgentToViewer::Everyone(everyone) => (everyone.controls == controls).then_some(()),
+            _ => None,
         })
         .await;
     }
 
+    fn button(pressed: bool) -> InputEvent {
+        InputEvent::PointerButton { button: MouseButton::Left, pressed }
+    }
+
+    /// Runs this while the computer does what it is told, and returns what that was. Letting go waits for that.
+    async fn meanwhile(computer: &mut Computer, work: impl Future<Output = ()>) -> Vec<InputEvent> {
+        let mut work = std::pin::pin!(work);
+        let mut done = Vec::new();
+        soon(async {
+            loop {
+                tokio::select! {
+                    biased;
+                    event = computer.input.recv() => done.extend(event),
+                    () = &mut work => break,
+                }
+            }
+        })
+        .await;
+        done.extend(computer.done());
+        done.retain(|event| *event != InputEvent::ReleaseAll);
+        done
+    }
+
     #[tokio::test]
-    async fn all_hear_of_another_screen() {
-        let shared = SharedDesktop::default();
-        let (desktop, computer) = Computer::new();
-        let mut anna = shared.join(async { Ok(desktop) }, &caller("Anna")).await.unwrap();
-        let mut ben = shared.join(open_another(), &caller("Ben")).await.unwrap();
-        let shows = async |seat: &mut Seat, screen| {
-            let said = async {
-                while !matches!(
-                    seat.news().await,
-                    Some(AgentToViewer::Screens { selected, all }) if selected == screen && all.len() == 2
-                ) {}
+    async fn one_leaves_and_the_other_goes_on() {
+        let (shared, mut computer, mut anna, mut ben) = two().await;
+        assert_eq!(*lock(&computer.marks), ["Anna", "Ben"]);
+        computer.show(1);
+        let mut cleo = join(&shared, open_another(), CLEO).await.unwrap();
+        // Also the one who came later, although nothing has changed since.
+        let (mut annas, mut bens, mut cleos) = (anna.frames(), ben.frames(), cleo.frames());
+        assert_eq!([picture(&mut annas).await, picture(&mut bens).await, picture(&mut cleos).await], [1; 3]);
+
+        // Only Anna can do something, and Ben lets go of nothing.
+        ben.control(Action::Input(key(keys::B, true))).await;
+        anna.control(Action::Input(key(keys::A, true))).await;
+        anna.control(Action::Input(button(true))).await;
+        ben.control(Action::Input(key(keys::A, false))).await;
+        ben.control(Action::LockInput(true)).await;
+        anna.control(Action::LockInput(true)).await;
+        until("the lock", || computer.keyboard.is_locked()).await;
+        ben.control(Action::LockInput(false)).await;
+        // Those who only watch take nothing along.
+        drop(bens);
+        assert_eq!(meanwhile(&mut computer, ben.leave()).await, [key(keys::A, true), button(true)]);
+        assert!(computer.keyboard.is_locked() && !computer.frames.is_closed());
+
+        // Leaving waits until what she did has happened.
+        drop(annas);
+        assert_eq!(meanwhile(&mut computer, anna.leave()).await, [key(keys::A, false), button(false)]);
+        assert!(!computer.keyboard.is_locked() && !computer.frames.is_closed());
+        computer.show(2);
+        assert_eq!(picture(&mut cleos).await, 2);
+        cleo.wish(ControlWish::Take).await;
+        cleo.control(Action::Input(key(keys::B, true))).await;
+        assert_eq!(computer.done(), [key(keys::B, true)]);
+
+        // With the last one, everything ends.
+        cleo.control(Action::LockInput(true)).await;
+        until("the lock", || computer.keyboard.is_locked()).await;
+        drop(cleos);
+        drop(cleo);
+        assert!(computer.frames.is_closed() && lock(&shared.marks).is_empty());
+        until("the end of the lock", || !computer.keyboard.is_locked()).await;
+        while computer.input.recv().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn nothing_is_left_over_for_the_next_one() {
+        // Handed over, given back, and taken by an admin who got no answer.
+        for way in 0..3 {
+            let (shared, mut computer, mut anna, mut ben) = two().await;
+            if way == 2 {
+                drop(std::mem::replace(&mut ben, join(&shared, open_another(), CLEO).await.unwrap()));
+            }
+            anna.control(Action::Input(key(keys::A, true))).await;
+            anna.control(Action::ShareClipboard(true)).await;
+            anna.control(Action::LockInput(true)).await;
+            until("the lock", || computer.keyboard.is_locked()).await;
+            computer.keyboard.get_stuck(true);
+            assert_eq!(computer.done(), [key(keys::A, true)]);
+            ben.wish(ControlWish::Take).await;
+            let request = hears(&mut anna, |news| match news {
+                AgentToViewer::Everyone(everyone) => everyone.requests.first().map(|open| open.number),
+                _ => None,
+            })
+            .await;
+
+            // The lock takes a moment to end, and until then Ben cannot do anything.
+            let keyboard = computer.keyboard.clone();
+            let changing = async {
+                match way {
+                    0 => anna.wish(ControlWish::Answer { request, hand_over: true }).await,
+                    1 => anna.wish(ControlWish::GiveUp).await,
+                    // Anna's viewer is stuck, so her session does nothing at all.
+                    _ => sees(&mut ben, Some(CLEO)).await,
+                }
+                ben.control(Action::Input(key(keys::B, true))).await;
+                assert!(!keyboard.is_locked());
             };
-            soon(said).await;
+            let unlocking = async {
+                until("the change", || shared.control.borrow().turn() == Some(2)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                keyboard.get_stuck(false);
+            };
+            let both = async { _ = tokio::join!(changing, unlocking) };
+            let done = meanwhile(&mut computer, both).await;
+            assert_eq!(done, [key(keys::A, false), key(keys::B, true)], "{way}");
+            // What was copied there is not for her any more.
+            assert!(computer.clipboard.period().is_none());
+            anna.control(Action::ShareClipboard(true)).await;
+            anna.control(Action::Input(button(true))).await;
+            assert!(computer.clipboard.period().is_none() && computer.done().is_empty());
+            ben.control(Action::ShareClipboard(true)).await;
+            assert!(computer.clipboard.period().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_control_does_not_depend_on_the_one_who_loses_it() {
+        // The one who takes over goes away in the middle of it. The next one goes on with it.
+        let (shared, mut computer, mut anna, mut ben) = two().await;
+        anna.control(Action::Input(key(keys::A, true))).await;
+        anna.control(Action::LockInput(true)).await;
+        until("the lock", || computer.keyboard.is_locked()).await;
+        computer.keyboard.get_stuck(true);
+        let leaving = tokio::time::timeout(Duration::from_millis(50), anna.wish(ControlWish::GiveUp));
+        assert!(leaving.await.is_err());
+        assert_eq!(computer.done(), [key(keys::A, true)]);
+        computer.keyboard.get_stuck(false);
+        let next = async {
+            ben.wish(ControlWish::Take).await;
+            ben.control(Action::Input(key(keys::B, true))).await;
         };
-        shows(&mut anna, 0).await;
-        shows(&mut ben, 0).await;
+        assert_eq!(meanwhile(&mut computer, next).await, [key(keys::A, false), key(keys::B, true)]);
+
+        // A session that has crashed.
+        drop(ben);
+        assert_eq!(shared.control.borrow().turn(), None);
+        let cleaning = async { anna.clean_up().await };
+        assert_eq!(meanwhile(&mut computer, cleaning).await, [key(keys::B, false)]);
+    }
+
+    #[tokio::test]
+    async fn a_question_stops_everybody() {
+        let (shared, mut computer, mut anna, mut ben) = two().await;
+        for seat in [&mut anna, &mut ben] {
+            seat.control(Action::Input(key(keys::A, true))).await;
+        }
+        anna.control(Action::LockInput(true)).await;
+        until("the lock", || computer.keyboard.is_locked()).await;
+        ben.mark(Mark::Undo);
+        assert_eq!((computer.done(), computer.seen("Ben")), (vec![key(keys::A, true)], vec![Mark::Undo]));
+
+        let (answer, answered) = oneshot::channel::<()>();
+        let (is_asked, asked) = oneshot::channel();
+        let asking = tokio::spawn({
+            let shared = shared.clone();
+            async move {
+                let question = async {
+                    let _ = is_asked.send(());
+                    answered.await.is_ok()
+                };
+                shared.ask(question).await
+            }
+        });
+        // It opens only once nothing that they did can reach it, and whoever is there can answer.
+        let released = meanwhile(&mut computer, async { asked.await.unwrap() }).await;
+        assert_eq!(released, [key(keys::A, false)]);
+        assert!(!computer.keyboard.is_locked());
+        for name in ["Anna", "Ben"] {
+            assert_eq!(computer.seen(name).last(), Some(&Mark::Clear), "{name}");
+        }
+        // It also counts for someone who takes control now, or who has just come.
+        meanwhile(&mut computer, anna.wish(ControlWish::GiveUp)).await;
+        let mut cleo = join(&shared, open_another(), CLEO).await.unwrap();
+        cleo.wish(ControlWish::Take).await;
+        for seat in [&mut anna, &mut ben, &mut cleo] {
+            seat.control(Action::Input(key(keys::A, true))).await;
+            seat.control(Action::LockInput(true)).await;
+            seat.mark(Mark::Undo);
+        }
+        assert!(computer.done().is_empty() && !computer.keyboard.is_locked());
+        assert!(["Anna", "Ben", "Cleo"].iter().all(|name| computer.seen(name).is_empty()));
+
+        // Another question is still open after the first one.
+        let mut pause = None;
+        meanwhile(&mut computer, async { pause = Some(shared.pause("because").await) }).await;
+        answer.send(()).unwrap();
+        assert!(soon(asking).await.unwrap());
+        cleo.control(Action::Input(key(keys::A, true))).await;
+        assert!(computer.done().is_empty());
+        drop(pause);
+        cleo.control(Action::Input(key(keys::A, true))).await;
+        cleo.mark(Mark::Undo);
+        assert_eq!(computer.done(), [key(keys::A, true)]);
+        assert_eq!(computer.seen("Cleo").last(), Some(&Mark::Undo));
+        // Whoever is asked about leaves before there is an answer.
+        let asking =
+            tokio::time::timeout(Duration::from_millis(700), shared.ask(std::future::pending::<()>()));
+        meanwhile(&mut computer, async { assert!(asking.await.is_err()) }).await;
+        cleo.control(Action::Input(key(keys::B, true))).await;
+        assert_eq!(computer.done(), [key(keys::B, true)]);
+    }
+
+    #[tokio::test]
+    async fn all_hear_of_changes() {
+        let (_shared, mut computer, mut anna, mut ben) = two().await;
+        let shows = async |seat: &mut Seat, screen| {
+            hears(seat, |news| match news {
+                AgentToViewer::Screens { selected, all } if selected == screen => Some(all.len()),
+                _ => None,
+            })
+            .await
+        };
+        assert_eq!((shows(&mut anna, 0).await, shows(&mut ben, 0).await), (2, 2));
+        // Anna controls, so Ben cannot choose.
+        ben.control(Action::SelectScreen(1)).await;
+        assert_eq!(computer.screens.shown(), Some(1));
+        meanwhile(&mut computer, anna.wish(ControlWish::GiveUp)).await;
         ben.control(Action::SelectScreen(1)).await;
         shows(&mut anna, 1).await;
         shows(&mut ben, 1).await;
         assert_eq!(computer.screens.shown(), Some(2));
+
+        // Only the one who wanted it hears why not.
+        ben.control(Action::LockInput(true)).await;
+        let why = |news| match news {
+            AgentToViewer::Lock(lock) => lock.reason,
+            _ => None,
+        };
+        assert!(hears(&mut ben, why).await.contains("only whoever controls"));
+        anna.wish(ControlWish::Take).await;
+        ben.wish(ControlWish::Take).await;
+        let request = hears(&mut anna, |news| match news {
+            AgentToViewer::Everyone(everyone) => everyone.requests.first().cloned(),
+            AgentToViewer::Lock(lock) => {
+                assert_eq!(lock.reason, None);
+                None
+            }
+            _ => None,
+        })
+        .await;
+        assert!(request.by == BEN && request.left > 5000 && !request.takes_over);
+        anna.wish(ControlWish::Answer { request: request.number, hand_over: false }).await;
+        let declined = |news| matches!(news, AgentToViewer::NoControl(NoControl::Declined)).then_some(());
+        hears(&mut ben, declined).await;
+        // Nothing more happens without a reason.
+        for seat in [&mut anna, &mut ben] {
+            let quiet = async { while seat.news().await.is_some() {} };
+            assert!(tokio::time::timeout(Duration::from_millis(50), quiet).await.is_err());
+        }
     }
 
     #[tokio::test]
     async fn a_desktop_that_ends_by_itself_ends_for_all() {
-        let shared = SharedDesktop::default();
-        let (desktop, computer) = Computer::new();
-        let mut anna = shared.join(async { Ok(desktop) }, &caller("Anna")).await.unwrap();
-        let mut ben = shared.join(open_another(), &caller("Ben")).await.unwrap();
+        let (shared, computer, mut anna, mut ben) = two().await;
         anna.control(Action::Input(key(keys::A, true))).await;
         // Someone there does not want to share it any more.
         drop(computer);
@@ -372,60 +829,58 @@ mod tests {
         }
         // Whoever comes now gets a new one, also while the others are still leaving.
         let (desktop, mut next) = Computer::new();
-        let mut cleo = shared.join(async { Ok(desktop) }, &caller("Cleo")).await.unwrap();
+        let mut cleo = join(&shared, async { Ok(desktop) }, CLEO).await.unwrap();
         soon(anna.leave()).await;
         soon(ben.leave()).await;
+        cleo.wish(ControlWish::Take).await;
         cleo.control(Action::Input(key(keys::B, true))).await;
         assert_eq!(next.done(), [key(keys::B, true)]);
-        let dora = shared.join(open_another(), &caller("Dora")).await.unwrap();
-        drop((cleo, dora));
+        let anna = join(&shared, open_another(), ANNA).await.unwrap();
+        drop((anna, cleo));
         assert!(next.frames.is_closed());
     }
 
     #[tokio::test]
     async fn those_who_come_while_it_opens_wait_for_it() {
-        let shared = SharedDesktop::default();
+        let shared = Arc::<SharedDesktop>::default();
         let (opened, opening) = oneshot::channel();
         let slow = async { Ok(opening.await?) };
         let (desktop, computer) = Computer::new();
         let (anna, ben, ()) = soon(async {
-            tokio::join!(
-                async { shared.join(slow, &caller("Anna")).await },
-                async { shared.join(open_another(), &caller("Ben")).await },
-                async {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    assert!(crate::lock(&computer.marks).is_empty());
-                    opened.send(desktop).ok().unwrap();
-                }
-            )
+            tokio::join!(join(&shared, slow, ANNA), join(&shared, open_another(), BEN), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(lock(&computer.marks).is_empty());
+                // A question does not have to wait for that.
+                drop(soon(shared.pause("because")).await);
+                opened.send(desktop).ok().unwrap();
+            })
         })
         .await;
-        assert!(Arc::ptr_eq(&anna.unwrap().desktop, &ben.unwrap().desktop));
+        assert!(Arc::ptr_eq(&anna.unwrap().open, &ben.unwrap().open));
     }
 
     #[tokio::test]
     async fn if_it_does_not_open_the_next_one_tries() {
-        let shared = SharedDesktop::default();
-        assert!(shared.join(async { bail!("no") }, &caller("Anna")).await.is_err());
+        let shared = Arc::<SharedDesktop>::default();
+        assert!(join(&shared, async { bail!("no") }, ANNA).await.is_err());
 
         // Whoever opens it leaves, while somebody waits for that already.
         let (desktop, computer) = Computer::new();
-        let (anna, ben) = (caller("Anna"), caller("Ben"));
         let leaving =
-            tokio::time::timeout(Duration::from_millis(20), shared.join(std::future::pending(), &anna));
-        let next = shared.join(async { Ok(desktop) }, &ben);
+            tokio::time::timeout(Duration::from_millis(20), join(&shared, std::future::pending(), ANNA));
+        let next = join(&shared, async { Ok(desktop) }, BEN);
         let (anna, ben) = soon(async { tokio::join!(leaving, next) }).await;
         assert!(anna.is_err() && ben.is_ok());
-        assert_eq!(*crate::lock(&computer.marks), ["Ben"]);
+        assert_eq!(*lock(&computer.marks), ["Ben"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_next_one_comes_while_the_last_one_leaves() {
         /// How many keys went down and up, and whether anybody still gets pictures.
         type Seen = (tokio::task::JoinHandle<(usize, usize)>, watch::Sender<Option<Arc<Frame>>>);
-        let shared = SharedDesktop::default();
-        let computers = std::sync::Mutex::new(Vec::<Seen>::new());
-        let join = async |name: &str| {
+        let shared = Arc::<SharedDesktop>::default();
+        let computers = Mutex::new(Vec::<Seen>::new());
+        let come = async |number| {
             let open = async {
                 let (desktop, Computer { frames, mut input, .. }) = Computer::new();
                 let keys = tokio::spawn(async move {
@@ -439,22 +894,29 @@ mod tests {
                     }
                     (down, up)
                 });
-                crate::lock(&computers).push((keys, frames));
+                lock(&computers).push((keys, frames));
                 Ok(desktop)
             };
-            shared.join(open, &caller(name)).await.unwrap()
+            let mut seat = shared.join(open, number, &caller("Anna")).await.unwrap();
+            // Somebody else each time, because nobody may ask again so soon.
+            seat.enter(number.to_string(), "Anna".into(), false);
+            seat
         };
-        let mut last = join("Anna").await;
-        for round in 0..200 {
+        let mut last = come(0).await;
+        last.wish(ControlWish::Take).await;
+        for round in 1..=200 {
             last.control(Action::Input(key(keys::A, true))).await;
             let leaving = tokio::spawn(last.leave());
             if round % 2 == 0 {
                 tokio::task::yield_now().await;
             }
-            last = soon(join("Ben")).await;
+            last = soon(come(round)).await;
+            last.wish(ControlWish::Take).await;
             soon(leaving).await.unwrap();
-            // Either the same one, which has stayed open, or a new one. Any other has ended.
-            let computers = crate::lock(&computers);
+            // They got it, or have asked for it just before the other one left.
+            assert!(last.may(Right::Input).is_ok());
+            // Either the same desktop, which has stayed open, or a new one. Any other has ended.
+            let computers = lock(&computers);
             let open: Vec<_> = computers.iter().map(|(_, frames)| !frames.is_closed()).collect();
             assert!(open.iter().filter(|open| **open).count() == 1 && open.ends_with(&[true]));
         }

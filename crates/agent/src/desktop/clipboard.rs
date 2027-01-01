@@ -90,6 +90,14 @@ impl Clipboard {
         });
     }
 
+    /// Turns it off, whoever shares it.
+    pub(crate) fn end(&self) {
+        let shared = self.open.0.borrow().shared;
+        if let Some(number) = shared {
+            Self { open: self.open.clone(), number }.share(false);
+        }
+    }
+
     /// Puts text on the clipboard, if it is shared.
     pub fn set(&self, text: String) {
         self.open.0.send_if_modified(|state| {

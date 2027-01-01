@@ -110,7 +110,7 @@ pub struct InputLock {
     newest: Arc<Mutex<Newest>>,
     state: watch::Sender<Option<State>>,
     changes: watch::Receiver<Option<State>>,
-    /// How things were at the start, if that was known already.
+    /// What only this viewer has to hear, before the changes: at the start, and for [`Self::deny`].
     first: Option<State>,
 }
 
@@ -212,6 +212,12 @@ impl InputLock {
         newest.wanted.is_some() && newest.is_running()
     }
 
+    /// Changes nothing, but tells this viewer why it cannot lock them.
+    pub(crate) fn deny(&mut self, reason: &str) {
+        let now = self.changes.borrow().clone();
+        self.first = now.map(|state| State { reason: Some(reason.to_owned()), ..state });
+    }
+
     /// The same as [`Self::end`], and tells the viewer why they cannot be locked now.
     pub async fn refuse(&self, reason: &str) -> bool {
         let is_free = self.end().await;
@@ -221,13 +227,6 @@ impl InputLock {
             }
         });
         is_free
-    }
-
-    /// The same as [`Self::end`], unless another session has locked them.
-    pub async fn let_go(&self) {
-        if lock(&self.newest).by == self.number {
-            self.end().await;
-        }
     }
 
     /// Unlocks, whoever has locked them, also if that has begun already, and waits until it is done. Returns `false` if
@@ -537,13 +536,15 @@ mod tests {
         hears(&mut ben, true).await;
         assert_eq!(lock(&by).as_deref(), Some("Anna"));
         ben.set(false);
-        ben.let_go().await;
+        // Only Ben hears this.
+        ben.deny("no");
+        assert_eq!(ben.changed().await.reason.as_deref(), Some("no"));
         drop(ben);
         assert!(computer.is_wanted() && lock(&by).is_some());
         // Whoever comes later hears of it too.
         let mut cleo = computer.another("Cleo");
         hears(&mut cleo, true).await;
-        anna.let_go().await;
+        anna.end().await;
         assert!(!computer.is_wanted() && lock(&by).is_none());
         hears(&mut cleo, false).await;
 

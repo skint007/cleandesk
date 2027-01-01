@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use cleandesk_proto::net::{self, First, Halves, Limit, Place, read_live, spawn_writer};
 use cleandesk_proto::{
-    Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Person,
-    PersonId, Secret, ServerInfo, ServerSetting, ServerSettings, ServerToAgent, ServerToViewer,
+    Access, Added, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply,
+    Person, PersonId, Secret, ServerInfo, ServerSetting, ServerSettings, ServerToAgent, ServerToViewer,
     ViewerToServer, You, write_msg,
 };
 use cleandesk_update::TOTAL_TIMEOUT;
@@ -570,9 +570,11 @@ impl Server {
             let _order = lock(&server.order);
             let (viewer, access) = server.may_connect(&whose, &to)?;
             let ask_again = server.db.must_ask_again(&to, &viewer.id)?;
-            Ok((viewer, access, ask_again))
+            let takes_over = viewer.admin || server.db.owns(&viewer, &to)?;
+            Ok((viewer, access, ask_again, takes_over))
         };
-        let (Viewer { id: person, name: viewer, .. }, access, ask_again) = self.blocking(look_up).await?;
+        let (Viewer { id: person, name: viewer, .. }, access, ask_again, takes_over) =
+            self.blocking(look_up).await?;
         let (address, agent) = lock(&self.agents)
             .get(device)
             .map(|agent| (agent.address.clone(), agent.tx.clone()))
@@ -590,7 +592,11 @@ impl Server {
             if ask_again {
                 agent.send(ServerToAgent::AskAgain(vec![person.clone()])).await.ok()?;
             }
-            agent.send(ServerToAgent::Offer { offer, ticket, person, viewer, access }).await.ok()?;
+            let takes_over = Added(takes_over);
+            agent
+                .send(ServerToAgent::Offer { offer, ticket, person, viewer, access, takes_over })
+                .await
+                .ok()?;
             ready_rx.await.ok()
         })
         .await;
@@ -843,6 +849,24 @@ mod tests {
                 assert!(e.to_string().contains("just changed"), "{e}");
             }
             world.hears().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_computer_hears_who_may_take_over() {
+        let db = Db::in_memory().unwrap();
+        let (owner, guest) = (db.add_viewer("owner", false).unwrap(), db.add_viewer("guest", false).unwrap());
+        let owner_id = db.viewer(&owner).unwrap().unwrap().id;
+        let mut world = world(db);
+        world.server.db.set_owner(&world.device, Some(&owner_id)).unwrap();
+        world.server.db.share("guest", &world.device, true).unwrap();
+        world.hears().await;
+        for (token, expected) in [(world.admin.clone(), true), (owner, true), (guest, false)] {
+            let (server, device) = (world.server.clone(), world.device.clone());
+            let introducing = tokio::spawn(async move { server.introduce(&device, &token).await });
+            let Some(ServerToAgent::Offer { takes_over, .. }) = world.queue.recv().await else { panic!() };
+            assert_eq!(takes_over, Added(expected));
+            introducing.abort();
         }
     }
 
