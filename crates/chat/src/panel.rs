@@ -156,7 +156,8 @@ fn show_message(ui: &mut Ui, message: &Message, computer: &str, first: bool) {
                 ui.add(Label::new(RichText::new(name).small().weak()).truncate().selectable(false));
             });
             if let Some(origin) = message.by.as_ref().filter(|_| !message.own).and_then(origin) {
-                ui.add(Label::new(RichText::new(origin).small().weak()).truncate().selectable(false));
+                // All of it, because the end can be what tells two people apart.
+                ui.add(Label::new(RichText::new(origin).small().weak()).wrap().selectable(false));
             }
         }
         let (fill, color) = if message.own {

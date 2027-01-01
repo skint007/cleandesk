@@ -10,8 +10,8 @@ use cleandesk_audio::Volume;
 use cleandesk_chat::{History, Message, Paces, State};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, ControlWish, Cursor, Everyone,
-    InputEvent, InputLock, Lockable, Mark, NoControl, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
+    AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, ControlRequest, ControlWish, Cursor,
+    Everyone, InputEvent, InputLock, Lockable, Mark, NoControl, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
     ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
@@ -55,14 +55,31 @@ struct Shared {
     pointer: Option<(u16, u16)>,
     cursor: Cursor,
     lock: Option<InputLock>,
-    /// Who is connected and who controls.
+    /// Who is connected and who controls, and when the computer said so.
     everyone: Everyone,
+    heard: Instant,
+    /// How often the user has said what they want about control.
+    wishes: u64,
+    /// The last one that matters for [`Session::standing`]. Nothing from before that is an answer to it.
+    awaited: u64,
     /// Why the user does not have control, if that is news.
     no_control: Option<NoControl>,
     /// The key for files and sound, once the session has started.
     files: Option<Secret>,
     call: CallState,
     wish: Wish,
+}
+
+/// Whether the user has control, after everything that they have wanted so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// The computer has not said yet what comes of the last wish.
+    Unknown,
+    Controls,
+    /// Whoever controls has been asked.
+    Waits(ControlRequest),
+    /// Neither.
+    Nothing,
 }
 
 /// What the user wants with a call. The other computer cannot start one without this.
@@ -76,6 +93,51 @@ enum Wish {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Connecting,
+            picture: None,
+            frames: 0,
+            share_clipboard: false,
+            copied: None,
+            screens: Screens::default(),
+            pointer: None,
+            cursor: Cursor::default(),
+            lock: None,
+            everyone: Everyone::default(),
+            heard: Instant::now(),
+            wishes: 0,
+            awaited: 0,
+            no_control: None,
+            files: None,
+            call: CallState::Off,
+            wish: Wish::Nothing,
+        }
+    }
+
+    fn standing(&self) -> Standing {
+        let Everyone { you, controls, requests, wishes, .. } = &self.everyone;
+        if *wishes < self.awaited {
+            return Standing::Unknown;
+        }
+        if *controls == Some(*you) {
+            return Standing::Controls;
+        }
+        let own = requests.iter().find(|request| request.by == *you);
+        own.cloned().map_or(Standing::Nothing, Standing::Waits)
+    }
+
+    /// The other computer says who is there and who controls, and maybe why it is not the user.
+    fn hear_everyone(&mut self, everyone: Everyone, why: Option<NoControl>) {
+        (self.everyone, self.heard) = (everyone, Instant::now());
+        // Otherwise it is about something that the user has wanted before, and they want something else by now.
+        if self.standing() == Standing::Nothing {
+            self.no_control = why.or(self.no_control.take());
+        } else {
+            self.no_control = None;
+        }
+    }
+
     /// The other computer says how things are with a call.
     fn hear_call(&mut self, state: CallState) {
         let is_over = matches!(state, CallState::Off | CallState::Over(_));
@@ -125,22 +187,7 @@ pub struct Session {
 impl Session {
     /// `name` is what the person at the computer sees. May be empty.
     pub fn open(address: String, ticket: Secret, name: String, wake: Wake) -> Self {
-        let shared = Arc::new(Mutex::new(Shared {
-            phase: Phase::Connecting,
-            picture: None,
-            frames: 0,
-            share_clipboard: false,
-            copied: None,
-            screens: Screens::default(),
-            pointer: None,
-            cursor: Cursor::default(),
-            lock: None,
-            everyone: Everyone::default(),
-            no_control: None,
-            files: None,
-            call: CallState::Off,
-            wish: Wish::Nothing,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new()));
         let (input, input_rx) = mpsc::unbounded_channel();
         let (messages, messages_rx) = mpsc::unbounded_channel();
         let chat = Arc::new(Mutex::new(History::default()));
@@ -253,28 +300,70 @@ impl Session {
         let _ = self.messages.send(ViewerToAgent::LockInput(on));
     }
 
-    /// Who is connected to the computer, and who controls it. Nobody at first.
+    /// Who is connected to the computer, and who controls it. Nobody at first. The time that is left for requests is the
+    /// one from now on.
     pub fn everyone(&self) -> Everyone {
-        lock(&self.shared).everyone.clone()
+        let shared = lock(&self.shared);
+        let mut everyone = shared.everyone.clone();
+        let passed = shared.heard.elapsed().as_millis() as u32;
+        for request in &mut everyone.requests {
+            request.left = request.left.saturating_sub(passed);
+        }
+        everyone
+    }
+
+    pub fn standing(&self) -> Standing {
+        lock(&self.shared).standing()
     }
 
     /// Whether the user has control. Without that, the computer ignores what they do.
     pub fn has_control(&self) -> bool {
-        let everyone = &lock(&self.shared).everyone;
-        everyone.controls == Some(everyone.you)
+        self.standing() == Standing::Controls
     }
 
-    /// Takes control or gives it back, or answers someone else who wants it. [`Self::everyone`] says what comes of it, and
+    /// Takes control or gives it back, or answers someone else who wants it. [`Self::standing`] says what comes of it, and
     /// [`Self::take_no_control`] why not.
     pub fn control(&self, wish: ControlWish) {
-        // Whatever was said before is about something else.
-        lock(&self.shared).no_control = None;
+        let mut shared = lock(&self.shared);
+        shared.wishes += 1;
+        // After "not now" the user still has control, and nothing may interrupt what they do.
+        if !matches!(wish, ControlWish::Answer { hand_over: false, .. }) {
+            shared.awaited = shared.wishes;
+            shared.no_control = None;
+        }
+        // Still locked, so that the computer hears them in the order in which they were counted.
         let _ = self.messages.send(ViewerToAgent::Control(wish));
     }
 
     /// Why the user did not get control or has lost it, if that is news since the last call.
     pub fn take_no_control(&self) -> Option<NoControl> {
         lock(&self.shared).no_control.take()
+    }
+
+    /// Without a computer. Also returns what it would get.
+    #[cfg(test)]
+    pub(crate) fn imagined()
+    -> (Self, mpsc::UnboundedReceiver<InputEvent>, mpsc::UnboundedReceiver<ViewerToAgent>) {
+        let (input, input_rx) = mpsc::unbounded_channel();
+        let (messages, messages_rx) = mpsc::unbounded_channel();
+        let session = Self {
+            address: String::new(),
+            shared: Arc::new(Mutex::new(Shared::new())),
+            input,
+            messages,
+            chat: Arc::default(),
+            written: Cell::new(0),
+            task: tokio::spawn(async {}).abort_handle(),
+        };
+        (session, input_rx, messages_rx)
+    }
+
+    /// As if the computer had said this, and had heard everything that the user wants.
+    #[cfg(test)]
+    pub(crate) fn pretend(&self, everyone: Everyone, why: Option<NoControl>) {
+        let mut shared = lock(&self.shared);
+        let wishes = shared.wishes;
+        shared.hear_everyone(Everyone { wishes, ..everyone }, why);
     }
 
     /// How things are with the call. It is only ever [`CallState::On`] after [`Self::start_call`] or
@@ -401,6 +490,7 @@ async fn run(
     });
 
     let mut paces = Paces::default();
+    let mut no_control = None;
     let read_loop = async {
         loop {
             let phase = match read_live(&mut reader, VIDEO_LIMIT).await? {
@@ -488,13 +578,13 @@ async fn run(
                         person.name = shortened(std::mem::take(&mut person.name));
                         person.viewer = person.viewer.take().map(shortened);
                     }
-                    lock(shared).everyone = everyone;
+                    lock(shared).hear_everyone(everyone, no_control.take());
                     wake();
                     continue;
                 }
                 AgentToViewer::NoControl(why) => {
-                    lock(shared).no_control = Some(why.shortened());
-                    wake();
+                    // Shown together with what it belongs to, which comes next.
+                    no_control = Some(why.shortened());
                     continue;
                 }
                 AgentToViewer::AwaitingApproval => Phase::AwaitingApproval,
@@ -567,6 +657,46 @@ mod tests {
     use cleandesk_proto::Microphone;
 
     use super::*;
+
+    #[tokio::test]
+    async fn the_newest_wish_wins() {
+        let session = Session::open("127.0.0.1:1".into(), Secret::generate(), String::new(), Arc::new(|| {}));
+        const YOU: u64 = 1;
+        const ANNA: u64 = 2;
+        let hear = |wishes, controls, asks: bool, why: Option<NoControl>| {
+            let request = ControlRequest { number: 7, by: YOU, left: 9000, takes_over: false };
+            let requests = asks.then_some(request).into_iter().collect();
+            let everyone = Everyone { you: YOU, controls, requests, wishes, ..Everyone::default() };
+            lock(&session.shared).hear_everyone(everyone, why);
+            session.standing()
+        };
+        assert_eq!(session.standing(), Standing::Nothing);
+        session.control(ControlWish::Take);
+        assert_eq!(session.standing(), Standing::Unknown);
+        assert!(matches!(hear(1, Some(ANNA), true, None), Standing::Waits(request) if request.number == 7));
+        // They cancel it and ask again, just when Anna says no to the first one.
+        session.control(ControlWish::GiveUp);
+        session.control(ControlWish::Take);
+        assert_eq!(hear(1, Some(ANNA), false, Some(NoControl::Declined)), Standing::Unknown);
+        assert_eq!(session.take_no_control(), None);
+        assert_eq!(hear(2, None, false, None), Standing::Unknown);
+        assert_eq!(hear(3, Some(YOU), false, None), Standing::Controls);
+        assert_eq!(session.take_no_control(), None);
+
+        // Somebody else may not have it, which interrupts nothing.
+        session.control(ControlWish::Answer { request: 8, hand_over: false });
+        assert!(session.has_control());
+        // And then they may. From then on nothing goes there, also before the computer has heard of it.
+        session.control(ControlWish::Answer { request: 9, hand_over: true });
+        assert!(!session.has_control());
+        // It was too late, because the other one does not want it any more.
+        assert_eq!(hear(5, Some(YOU), false, None), Standing::Controls);
+        let over = || Some(NoControl::TakenOver { by: "Anna".into() });
+        assert_eq!(hear(5, Some(ANNA), false, over()), Standing::Nothing);
+        // Something else changes before anybody has looked.
+        assert_eq!(hear(5, None, false, None), Standing::Nothing);
+        assert_eq!((session.take_no_control(), session.take_no_control()), (over(), None));
+    }
 
     #[tokio::test]
     async fn the_other_computer_cannot_start_a_call_by_itself() {

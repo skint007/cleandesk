@@ -265,10 +265,13 @@ impl Seat {
     /// Does what they want about who controls.
     pub async fn wish(&mut self, wish: ControlWish) {
         let (number, now) = (self.number, Instant::now());
-        self.shared.change(|control| match wish {
-            ControlWish::Take => control.take(number, now),
-            ControlWish::GiveUp => control.give_up(number, now),
-            ControlWish::Answer { request, hand_over } => control.answer(number, request, hand_over, now),
+        self.shared.change(|control| {
+            control.hear(number);
+            match wish {
+                ControlWish::Take => control.take(number, now),
+                ControlWish::GiveUp => control.give_up(number, now),
+                ControlWish::Answer { request, hand_over } => control.answer(number, request, hand_over, now),
+            }
         });
         self.clean_up().await;
     }

@@ -70,6 +70,8 @@ struct Member {
     /// The name that the server knows, see [`Caller::viewer`].
     viewer: Option<String>,
     color: MarkColor,
+    /// How many times they have said what they want.
+    wishes: u64,
     /// Gets control if nobody answers.
     takes_over: bool,
     /// Why they do not have control, until they were told. Only the newest matters.
@@ -90,7 +92,14 @@ impl Control {
         // The first one that is free, if there is one.
         let color = MarkColor::ALL.into_iter().min_by_key(uses).unwrap_or_default();
         let (name, viewer) = (caller.who().to_owned(), caller.viewer().map(str::to_owned));
-        self.people.push(Member { number, person, name, viewer, color, takes_over, news: None });
+        self.people.push(Member { number, person, name, viewer, color, wishes: 0, takes_over, news: None });
+    }
+
+    /// Counts what someone wants, so that their viewer can tell which state is the answer to that.
+    pub fn hear(&mut self, number: u64) {
+        if let Some(member) = self.people.iter_mut().find(|member| member.number == number) {
+            member.wishes += 1;
+        }
     }
 
     pub fn leave(&mut self, number: u64, now: Instant) {
@@ -250,6 +259,7 @@ impl Control {
             controls: self.holder,
             requests: requests.collect(),
             call: self.call,
+            wishes: self.member(you).map_or(0, |member| member.wishes),
         }
     }
 
