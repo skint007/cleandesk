@@ -114,9 +114,10 @@ async fn approved() -> Result<Approved> {
             }
         };
         let approved = tokio::select! {
+            // First, because an approval that is already there has used up the old token.
             biased;
-            () = too_late => bail!(LEFT),
             approved = approve(token) => approved?,
+            () = too_late => bail!(LEFT),
         };
         // Nothing interrupts this, because the old token is used up. The next one still has to wait.
         if let Some(token) = approved.granted.restore_token().map(str::to_owned) {
@@ -402,20 +403,22 @@ mod clipboard {
     const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"];
     /// The program on the other end may never answer, and neither may the desktop.
     const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
-    /// Longer, because the whole session has no clipboard after that.
-    const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Has to happen before the session starts. `None` if the desktop does not offer it.
     pub async fn request(session: &Session<RemoteDesktop>) -> Option<Portal> {
-        let request = async {
-            let portal = Portal::new().await.ok()?;
-            portal.request(session, Default::default()).await.ok()?;
-            Some(portal)
-        };
-        tokio::time::timeout(REQUEST_TIMEOUT, request).await.unwrap_or_else(|_| {
-            warn!("the desktop did not answer whether it shares its clipboard");
-            None
-        })
+        enable(tokio::time::timeout(TRANSFER_TIMEOUT, Portal::new()).await.ok()?.ok()?, session).await
+    }
+
+    /// An answer that only comes later is no problem. Once the session starts, the desktop says whether it shares its
+    /// clipboard.
+    pub async fn enable(portal: Portal, session: &Session<RemoteDesktop>) -> Option<Portal> {
+        let request = portal.request(session, Default::default());
+        match tokio::time::timeout(TRANSFER_TIMEOUT, request).await {
+            Ok(Err(_)) => return None,
+            Ok(Ok(())) => {}
+            Err(_) => warn!("the desktop did not answer yet whether it shares its clipboard"),
+        }
+        Some(portal)
     }
 
     /// Runs until the session drops its side.

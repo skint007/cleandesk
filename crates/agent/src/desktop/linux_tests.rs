@@ -164,7 +164,8 @@ enum Clipped {
     Done(u32, bool),
 }
 
-/// Never answers the first time that the clipboard is set, and the first time that it hears that text was written.
+/// Never answers the request for it, the first time that the clipboard is set, and the first time that it hears that
+/// text was written.
 struct FakeClipboard {
     calls: mpsc::UnboundedSender<Clipped>,
     written: mpsc::UnboundedSender<pipe::Receiver>,
@@ -176,6 +177,10 @@ impl FakeClipboard {
     #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
         1
+    }
+
+    async fn request_clipboard(&self, _session: OwnedObjectPath, _options: HashMap<String, OwnedVariant>) {
+        std::future::pending::<()>().await;
     }
 
     async fn set_selection(&self, _session: OwnedObjectPath, _options: HashMap<String, OwnedVariant>) {
@@ -211,6 +216,7 @@ async fn a_desktop_that_does_not_answer_does_not_stop_the_clipboard() {
     let remote = RemoteDesktop::with_connection(ours.clone()).await.unwrap();
     let session = Arc::new(remote.create_session(Default::default()).await.unwrap());
     let portal = clipboard::Portal::with_connection(ours).await.unwrap();
+    let portal = clipboard::enable(portal, &session).await.expect("it gave up");
     let (clipboard, backend) = Clipboard::new();
     let sharing = tokio::spawn(clipboard::run(portal, session, backend));
 
