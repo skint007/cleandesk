@@ -39,6 +39,9 @@ use crate::widgets::{note, primary};
 use crate::{Settings, Wake, theme, window};
 use settings_page::{Code, Form, Joining, Page, State};
 
+/// Of everything that is built into CleanDesk. Made by `packaging/licences/generate.py`.
+const LICENCES: &str = include_str!("../../../THIRD-PARTY-LICENCES.txt");
+
 /// How long the explanation stays after a click that does nothing.
 const HINT_TIME: Duration = Duration::from_secs(3);
 /// And how long the reason why there is no sound.
@@ -113,6 +116,8 @@ enum Dialog {
     SetAdmin(Person, bool),
     RemovePerson(Person),
     FontLicence,
+    /// The lines of [`LICENCES`].
+    Licences(Vec<&'static str>),
 }
 
 struct Remote {
@@ -280,8 +285,9 @@ impl App {
                 Event::Disconnected(reason) => {
                     self.link = Link::Down(reason);
                     self.requested = None;
-                    // What they ask for would get lost.
-                    self.dialog = None;
+                    // What they ask for would get lost. Licences can be read without a server.
+                    self.dialog
+                        .take_if(|dialog| !matches!(dialog, Dialog::FontLicence | Dialog::Licences(_)));
                 }
                 Event::Refused(reason) => {
                     self.directory = None;
@@ -334,7 +340,12 @@ impl App {
         let mut done = false;
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(16.0).corner_radius(10.0);
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).show(ctx, |ui| {
-            ui.set_width(if matches!(dialog, Dialog::FontLicence) { 560.0 } else { 320.0 });
+            ui.set_width(match dialog {
+                Dialog::FontLicence => 560.0,
+                // Enough for its longest lines.
+                Dialog::Licences(_) => 610.0,
+                _ => 320.0,
+            });
             match &mut dialog {
                 Dialog::Rename(device, name) => {
                     ui.heading(format!("Rename {}", device.name));
@@ -421,6 +432,23 @@ impl App {
                     ui.label(theme::FONT_COPYRIGHT);
                     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                         ui.label(RichText::new(theme::FONT_LICENCE).monospace().size(12.0));
+                    });
+                    done = ui.button("Close").clicked();
+                }
+                Dialog::Licences(lines) => {
+                    ui.heading("Licences");
+                    let font = egui::FontId::monospace(12.0);
+                    let height = ctx.fonts_mut(|fonts| fonts.row_height(&font));
+                    let space = (ctx.content_rect().height() - 200.0).max(220.0);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let area = egui::ScrollArea::vertical().auto_shrink(false).max_height(space);
+                        // Lays out only the lines that can be seen, because there are thousands.
+                        area.show_rows(ui, height, lines.len(), |ui, rows| {
+                            for line in &lines[rows] {
+                                ui.add(egui::Label::new(RichText::new(*line).font(font.clone())).extend());
+                            }
+                        });
                     });
                     done = ui.button("Close").clicked();
                 }

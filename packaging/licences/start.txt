@@ -1,0 +1,3 @@
+CleanDesk contains work by many others. These are their licences.
+
+The source code of each library with a version is at https://crates.io/crates/NAME/VERSION
