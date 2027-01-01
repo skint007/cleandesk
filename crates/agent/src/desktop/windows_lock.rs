@@ -318,7 +318,7 @@ impl Note {
         let Some(place) = self.overlay.prepare() else { return false };
         if self.window.replace(place.window) != Some(place.window) {
             let all = Area { left: 0, top: 0, right: self.picture.width(), bottom: self.picture.height() };
-            self.overlay.present(&self.picture, all);
+            self.overlay.present(&self.picture, &[all]);
         }
         self.overlay.poll(&self.picture);
         self.overlay.raise();

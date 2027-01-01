@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::Result;
 use cleandesk_proto::{
-    AgentToViewer, ControlWish, Cursor, Everyone, InputEvent, Mark, MarkColor, MouseButton, Participant,
-    PersonId, Point, keys,
+    AgentToViewer, ControlWish, Cursor, Everyone, InputEvent, Mark, MouseButton, Participant, PersonId,
+    Point, keys,
 };
 use tokio::sync::{MutexGuard, mpsc, watch};
 use tokio::time::Instant;
@@ -110,7 +110,7 @@ impl SharedDesktop {
         self.change(Control::ask);
         let mut pause = Pause { desktop: self.clone(), is_free: true, was_open: false };
         for (_, marks) in lock(&self.marks).iter() {
-            marks.send(Mark::Pointer { at: None, color: MarkColor::default() });
+            marks.send(Mark::Pointer(None));
             marks.send(Mark::Clear);
         }
         let open = lock(&self.open).upgrade();
@@ -188,7 +188,6 @@ pub(crate) struct Seat {
 impl Seat {
     fn new(shared: Arc<SharedDesktop>, open: Arc<Open>, number: u64, caller: &Caller) -> Self {
         let desktop = &open.desktop;
-        lock(&shared.marks).push((number, (desktop.marks)(caller.who())));
         Self {
             clipboard: desktop.clipboard.another(),
             screens: desktop.screens.another(),
@@ -205,7 +204,9 @@ impl Seat {
 
     /// The session starts. From now on, the others see who it is. `takes_over` is what the server says about them.
     pub fn enter(&mut self, person: PersonId, takes_over: bool) {
-        self.shared.change(|control| control.join(self.number, person, &self.caller, takes_over));
+        let color = self.shared.change(|control| control.join(self.number, person, &self.caller, takes_over));
+        let marks = (self.open.desktop.marks)(self.caller.who(), color);
+        lock(&self.shared.marks).push((self.number, marks));
         self.changes.mark_changed();
     }
 
@@ -441,11 +442,11 @@ mod tests {
     use std::time::Duration;
 
     use anyhow::bail;
-    use cleandesk_proto::{NoControl, Screen};
+    use cleandesk_proto::{MarkColor, NoControl, Screen};
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::desktop::{ClipboardBackend, Frame, OwnKeyboard, Queue, ScreensBackend};
+    use crate::desktop::{Bell, ClipboardBackend, Frame, OwnKeyboard, Queue, ScreensBackend};
     use crate::video::frame_channel;
 
     /// The other side of a desktop that only does what a test wants. It ends if this is dropped.
@@ -470,8 +471,8 @@ mod tests {
             let (names, queues) = (Arc::<Mutex<Vec<String>>>::default(), Arc::<Mutex<Vec<Queue>>>::default());
             let marks = Box::new({
                 let (names, queues) = (names.clone(), queues.clone());
-                move |who: &str| {
-                    let (marks, queue) = Marks::new();
+                move |who: &str, _: MarkColor| {
+                    let (marks, queue) = Marks::new(Bell::new().0);
                     lock(&names).push(who.to_owned());
                     lock(&queues).push(queue);
                     marks
