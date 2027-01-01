@@ -18,11 +18,13 @@ const SEND_WIDTH: f32 = 60.0;
 pub struct Panel {
     draft: String,
     pace: Pace,
+    /// Something was just sent. The user wants to see it, also if they have scrolled up.
+    to_end: bool,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Self { draft: String::new(), pace: Pace::sending() }
+        Self { draft: String::new(), pace: Pace::sending(), to_end: false }
     }
 }
 
@@ -50,7 +52,12 @@ impl Panel {
             for message in history.iter() {
                 show_message(ui, message, computer, is_first(message, &mut before));
             }
+            if std::mem::take(&mut self.to_end) {
+                ui.scroll_to_cursor_animation(Some(Align::Max), egui::style::ScrollAnimation::none());
+            }
         });
+        // It is only in the history the next time.
+        self.to_end = sent.is_some();
         sent
     }
 
@@ -208,8 +215,83 @@ fn reason(problem: ChatProblem) -> &'static str {
 #[cfg(test)]
 mod tests {
     use cleandesk_proto::MarkColor;
+    use egui::{CentralPanel, Context, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase};
 
     use super::*;
+
+    /// Does what the windows do, which is to paint only for as long as something asks for it. Returns the texts that can be
+    /// seen then.
+    fn run(ctx: &Context, panel: &mut Panel, history: &mut History, event: Option<Event>) -> Vec<String> {
+        let (mut shown, mut wait) = paint(ctx, panel, history, event);
+        for _ in 0..100 {
+            if !wait.is_zero() {
+                return shown;
+            }
+            (shown, wait) = paint(ctx, panel, history, None);
+        }
+        panic!("it never stops painting");
+    }
+
+    /// Also returns when it has to be painted again.
+    fn paint(
+        ctx: &Context,
+        panel: &mut Panel,
+        history: &mut History,
+        event: Option<Event>,
+    ) -> (Vec<String>, std::time::Duration) {
+        let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 440.0)));
+        let input = RawInput { screen_rect, events: event.into_iter().collect(), ..RawInput::default() };
+        let mut sent = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            sent = CentralPanel::default().show(ui, |ui| panel.show(ui, None, "", history, true)).inner;
+        });
+        // Nobody draws it.
+        output.textures_delta.clear();
+        if let Some(text) = sent {
+            history.add(Message { id: 0, own: true, by: None, text, state: State::Shown });
+            return (Vec::new(), std::time::Duration::ZERO);
+        }
+        let wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        });
+        (texts.collect(), wait)
+    }
+
+    #[test]
+    fn what_was_just_sent_is_visible() {
+        let (ctx, mut history) = (Context::default(), History::default());
+        let mut panel = Panel { pace: Pace::receiving(), ..Panel::default() };
+        let modifiers = Modifiers::NONE;
+        run(&ctx, &mut panel, &mut history, None);
+        for number in 0..25 {
+            if number == 20 {
+                // To read something from before. New messages of others do not take that away.
+                let wheel = Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0.0, 3.0),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Wheel,
+                    modifiers,
+                };
+                for event in [Event::PointerMoved(pos2(100.0, 100.0)), wheel] {
+                    run(&ctx, &mut panel, &mut history, Some(event));
+                }
+                let (by, text) = (None, ChatText::from("from others".to_owned()));
+                history.add(Message { id: 1, own: false, by, text, state: State::Shown });
+                let shown = run(&ctx, &mut panel, &mut history, None);
+                assert!(!shown.iter().any(|text| text == "from others" || text == "19"), "{shown:?}");
+            }
+            let enter =
+                Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers };
+            run(&ctx, &mut panel, &mut history, Some(Event::Text(number.to_string())));
+            let shown = run(&ctx, &mut panel, &mut history, Some(enter));
+            assert!(shown.contains(&number.to_string()), "{number}: {shown:?}");
+        }
+    }
 
     #[test]
     fn nobody_can_take_a_message_for_that_of_somebody_else() {

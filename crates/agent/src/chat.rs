@@ -21,7 +21,7 @@ use crate::control::Control;
 use crate::desktop::Backend;
 use crate::lock;
 use crate::window::Missing;
-use window::{FromWindow, Start, ToWindow, Window};
+use window::{FromWindow, Keep, Start, ToWindow, Window};
 
 /// How long the window can take to show a message. The first one has to wait for the program to start.
 const SHOW_TIME: Duration = Duration::from_secs(30);
@@ -150,6 +150,8 @@ struct Room {
     /// When the window has to have shown the next one.
     deadline: Instant,
     window: Option<Window>,
+    /// How many messages this window has sent.
+    written: u32,
     /// Whether the window ever got as far as [`FromWindow::Ready`].
     worked: bool,
     /// Whether the window was started again since it last showed something.
@@ -180,6 +182,7 @@ impl Room {
             is_asking,
             deadline: Instant::now(),
             window: None,
+            written: 0,
             worked: false,
             restarted: false,
             pace: Pace::receiving(),
@@ -223,10 +226,11 @@ impl Room {
     }
 
     fn join(&mut self, who: Participant, outbox: Arc<Outbox>) {
-        let keep: Vec<_> = self.waiting.iter().map(|waiting| waiting.id).collect();
-        self.history.keep(&keep);
+        let others: Vec<_> = self.waiting.iter().map(|waiting| waiting.id).collect();
+        // What the window has sent by now, but is not here yet, goes to them too.
+        self.history.keep(&others, u32::MAX);
         self.people.push((who, outbox));
-        self.tell_people(Some(keep));
+        self.tell_people(Some(Keep { others, own: self.written }));
     }
 
     fn leave(&mut self, number: u64) {
@@ -239,7 +243,7 @@ impl Room {
         }
     }
 
-    fn tell_people(&self, keep: Option<Vec<u32>>) {
+    fn tell_people(&self, keep: Option<Keep>) {
         if let Some(window) = &self.window {
             let people = self.people.iter().map(|(person, _)| person.clone()).collect();
             window.tell_surely(ToWindow::People { people, keep });
@@ -321,6 +325,7 @@ impl Room {
                 }
             }
             FromWindow::Wrote(text) => {
+                self.written = self.written.wrapping_add(1);
                 if text.is_empty() || !self.pace.take(std::time::Instant::now()) {
                     return;
                 }
@@ -364,7 +369,7 @@ impl Room {
                 if front {
                     window.allow_front();
                 }
-                (self.window, self.worked) = (Some(window), false);
+                (self.window, self.written, self.worked) = (Some(window), 0, false);
             }
             Err(Missing::NobodySignedIn) => self.give_up(ChatProblem::NobodySignedIn),
             Err(Missing::Failed) => self.give_up(ChatProblem::NoWindow),
@@ -441,7 +446,10 @@ mod tests {
             match tokio::time::timeout(Duration::from_millis(200), next).await {
                 Err(_) => "nothing".into(),
                 Ok(Ok(ToWindow::Show(message))) => message.text.as_str().into(),
-                Ok(Ok(ToWindow::People { people, keep })) => format!("{} {keep:?}", people.len()),
+                Ok(Ok(ToWindow::People { people, keep })) => {
+                    let keep = keep.map(|keep| (keep.others, keep.own));
+                    format!("{} {keep:?}", people.len())
+                }
                 Ok(Ok(ToWindow::Front)) => "front".into(),
                 Ok(Err(_)) => "closed".into(),
             }
@@ -479,7 +487,7 @@ mod tests {
     async fn nobody_hears_what_was_written_before_they_came() {
         let mut test = Test::new().await;
         let anna = test.join(1, "Anna");
-        assert_eq!(test.next().await, "1 Some([])");
+        assert_eq!(test.next().await, "1 Some(([], 0))");
         test.show(1, 7, "one").await;
         assert_eq!(test.next().await, "one");
         test.room.hear(FromWindow::Shown(1));
@@ -492,10 +500,18 @@ mod tests {
         let ben = test.join(2, "Ben");
         let mut next = [test.next().await, test.next().await];
         next.sort();
-        assert_eq!(next, ["2 Some([2])", "three"]);
+        assert_eq!(next, ["2 Some(([2], 1))", "three"]);
         assert_eq!((heard(&ben), test.kept()), (vec![], vec!["three"]));
         test.room.hear(FromWindow::Shown(2));
         assert_eq!((heard(&anna), heard(&ben)), (vec!["8 None".into()], vec![]));
+
+        // This was written before the window knew of Ben. He gets it too, so it stays in the window, see `Keep::own`.
+        test.room.hear(FromWindow::Wrote(ChatText::from("hello".to_owned())));
+        assert_eq!(
+            (heard(&anna), heard(&ben)),
+            (vec!["computer: hello".into()], vec!["computer: hello".into()])
+        );
+        assert_eq!(test.kept(), ["three", "hello"]);
 
         // Both use the same numbers. Only the one who has written it gets the answer.
         test.show(2, 8, "four").await;
@@ -505,7 +521,7 @@ mod tests {
         assert_eq!((heard(&anna), heard(&ben)), (vec![], vec!["8 None".into()]));
         // Somebody who leaves does not take along what they have written. Coming back is the same as coming later.
         test.room.leave(1);
-        assert_eq!(test.kept(), ["three", "four", "five"]);
+        assert_eq!(test.kept(), ["three", "hello", "four", "five"]);
         test.room.hear(FromWindow::Shown(4));
         let anna = test.join(3, "Anna");
         assert_eq!((heard(&anna), test.kept()), (vec![], vec![]));
