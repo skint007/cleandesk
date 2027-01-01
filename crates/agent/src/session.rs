@@ -119,7 +119,7 @@ async fn session(
     if !asked && asks() {
         bail!("this computer has to ask first now; try again");
     }
-    seat.enter(offer.person.clone(), caller.who().to_owned(), offer.takes_over);
+    seat.enter(offer.person.clone(), offer.takes_over);
     let (files, allowed) = agent.files.allow(number);
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
     let mut call = Call::new(agent.lines.clone(), agent.backend.clone(), caller.clone());
