@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -39,6 +40,39 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         write_private(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Takes the place of what is there, after enrolling.
+    pub fn enrol(mut self, path: &Path) -> Result<()> {
+        let _changing = Self::lock(path)?;
+        // What someone here has chosen stays.
+        self.ask_first = match Self::load(path) {
+            Ok(before) => before.ask_first,
+            // It is there but damaged, so nobody knows. Being asked too often does no harm.
+            Err(_) => path.exists(),
+        };
+        self.save(path)
+    }
+
+    /// To be held while reading and then changing what is at `path`. The agent and someone who enrols the computer
+    /// again are two processes, and one could undo what the other has just saved.
+    pub(crate) fn lock(path: &Path) -> Result<File> {
+        // Of its own, because saving replaces the other one.
+        let mut name = path.file_name().context("path has no file name")?.to_owned();
+        name.push(".lock");
+        let path = path.with_file_name(name);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        // Whoever can open it can lock it, and then nothing could be saved.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path).with_context(|| format!("opening {}", path.display()))?;
+        // Not every file system can do this. Saving matters more then.
+        let _ = file.lock();
+        Ok(file)
     }
 }
 

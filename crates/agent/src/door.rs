@@ -3,29 +3,48 @@
 //! people. Others can take that back, but not give it.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
+use anyhow::Result;
 use cleandesk_proto::{Access, AgentToServer, PersonId};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{info, warn};
 
 use crate::desktop::tray::{Allowed, Status};
 use crate::{Config, Trusted, lock};
 
+/// How long to wait after something could not be saved or said.
+const TRY_AGAIN: Duration = Duration::from_secs(10);
+
+/// What is chosen counts at once. [`Self::keep`] then saves it and tells the server, so nobody else has to wait for
+/// the disk.
 pub(crate) struct Door {
     /// The state of all this, which is also what the tray icon shows. `locked` means that someone here chose to
     /// be asked, and `releasing` that they gave that up and the server has not confirmed it yet.
     status: watch::Sender<Status>,
-    /// Keeps `locked` and `always_allowed` for the next start.
-    config: Mutex<Config>,
+    /// As it was when we started.
+    config: Config,
+    /// What is kept for the next start. Locked while that is written, which can take a while. Comes before `server`
+    /// if both are needed.
+    saved: Mutex<Config>,
     config_path: PathBuf,
-    /// Set while there is a connection to the server.
-    server: Mutex<Option<mpsc::Sender<AgentToServer>>>,
+    server: Mutex<Server>,
     /// Counts those who were ever always allowed.
     numbers: AtomicU64,
+    /// There is something to save or to say.
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct Server {
+    /// Set while there is one.
+    connection: Option<mpsc::Sender<AgentToServer>>,
+    /// What someone here has chosen, until the server was told.
+    choice: Option<Access>,
     /// Who is always allowed, as the server was last told on this connection.
-    said: Mutex<Option<Vec<PersonId>>>,
+    said: Option<Vec<PersonId>>,
 }
 
 impl Door {
@@ -39,11 +58,12 @@ impl Door {
         let status = Status { access, locked: config.ask_first, always_allowed, viewer, ..Status::default() };
         Self {
             status: watch::Sender::new(status),
-            config: Mutex::new(config),
+            saved: Mutex::new(config.clone()),
+            config,
             config_path,
             server: Mutex::default(),
             numbers,
-            said: Mutex::default(),
+            changed: Notify::new(),
         }
     }
 
@@ -51,8 +71,22 @@ impl Door {
         self.status.subscribe()
     }
 
-    pub fn config(&self) -> Config {
-        lock(&self.config).clone()
+    /// As it was when we started. What was chosen since is in [`Self::status`].
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Whether someone here chose to be asked, for telling the server at a login. Tries to save it first, like
+    /// everything that the server hears of.
+    pub async fn is_locked(self: &Arc<Self>) -> Result<bool> {
+        let door = self.clone();
+        let save = move || {
+            let mut saved = lock(&door.saved);
+            let new = door.chosen();
+            door.save(&mut saved, &new);
+            new.ask_first
+        };
+        Ok(tokio::task::spawn_blocking(save).await?)
     }
 
     /// Whether someone here has to allow it when `person` connects, given what the server says is set. Can change at
@@ -86,107 +120,196 @@ impl Door {
 
     /// `change` returns whether it did something.
     fn change_allowed(&self, change: impl FnOnce(&mut Vec<Allowed>) -> bool) {
-        // First, because saving can take a while, and nobody may slip in meanwhile.
         self.status.send_if_modified(|status| change(&mut status.always_allowed));
-        self.try_again();
-    }
-
-    /// Saves who is always allowed and tells the server, unless that was done already. To be called from time to time,
-    /// in case it did not work before.
-    pub fn try_again(&self) {
-        let mut config = lock(&self.config);
-        if config.always_allowed != self.always_allowed() {
-            self.save(&mut config);
-        }
-        self.say(&config);
+        self.changed.notify_one();
     }
 
     /// Tells the server who is always allowed, also if it should know.
     pub fn say_allowed(&self) {
-        let config = lock(&self.config);
-        *lock(&self.said) = None;
-        self.say(&config);
+        lock(&self.server).said = None;
+        self.changed.notify_one();
     }
 
-    /// Includes who is saved but should not be any more, because they would be back after a restart. Otherwise the server
-    /// would forget that it has to take that back. `config` has to be locked by now, so that the newest is said last.
-    fn say(&self, config: &Config) {
-        let mut people: Vec<_> = self.always_allowed().into_iter().map(|person| person.id).collect();
-        for person in &config.always_allowed {
+    /// Saves what is chosen and tells the server, and keeps trying if that does not work.
+    pub async fn keep(self: &Arc<Self>) -> std::convert::Infallible {
+        loop {
+            let door = self.clone();
+            let done = tokio::task::spawn_blocking(move || door.save_and_say()).await;
+            let changed = self.changed.notified();
+            if matches!(done, Ok(true)) {
+                changed.await;
+            } else {
+                let _ = tokio::time::timeout(TRY_AGAIN, changed).await;
+            }
+        }
+    }
+
+    /// Returns whether nothing is left to do.
+    fn save_and_say(&self) -> bool {
+        // Before looking at what there is to save, so that nothing is said that was not saved before.
+        let choice = lock(&self.server).choice;
+        let mut saved = lock(&self.saved);
+        let new = self.chosen();
+        let is_saved = self.save(&mut saved, &new);
+        // Also if it could not be saved, because then the server is the only one who can remember it.
+        self.say(choice, &new, &saved) && is_saved
+    }
+
+    /// For whoever is about to end the agent: saves what is not saved yet. Nothing is written while the result is
+    /// kept. `None` if it cannot be saved, so the choice would be lost.
+    pub fn settle(&self) -> Option<MutexGuard<'_, Config>> {
+        let mut saved = lock(&self.saved);
+        self.save(&mut saved, &self.chosen()).then_some(saved)
+    }
+
+    /// Saves what is not saved yet, before the agent ends. Takes as long as the disk does, because otherwise a choice
+    /// would be undone.
+    pub async fn finish(self: &Arc<Self>) {
+        let door = self.clone();
+        let saved = tokio::task::spawn_blocking(move || door.settle().is_some()).await;
+        if !matches!(saved, Ok(true)) {
+            warn!("the last choice could not be saved, ending anyway");
+        }
+    }
+
+    /// What should be there at the next start.
+    fn chosen(&self) -> Config {
+        let status = self.status.borrow();
+        let people = status.always_allowed.iter();
+        let always_allowed =
+            people.map(|person| Trusted { id: person.id.clone(), name: person.name.clone() }).collect();
+        Config { ask_first: status.locked, always_allowed, ..self.config.clone() }
+    }
+
+    /// Returns whether `new` is saved now. The tray says so if not.
+    fn save(&self, saved: &mut Config, new: &Config) -> bool {
+        let is_new = (saved.ask_first, &saved.always_allowed) != (new.ask_first, &new.always_allowed);
+        let result = if is_new { self.write(new) } else { Ok(()) };
+        let is_saved = result.is_ok();
+        let changed = self
+            .status
+            .send_if_modified(|status| std::mem::replace(&mut status.unsaved, !is_saved) == is_saved);
+        match result {
+            Ok(()) => *saved = new.clone(),
+            // Once is enough for the log.
+            Err(e) if changed => warn!("the choice is lost if the agent restarts now, trying again: {e:#}"),
+            Err(_) => {}
+        }
+        is_saved
+    }
+
+    fn write(&self, new: &Config) -> Result<()> {
+        let _changing = Config::lock(&self.config_path)?;
+        // The computer can have been enrolled again since we started. That must not be undone, but being asked
+        // has to count there too. The opposite does not, because the new server entry knows nothing of it. Neither
+        // does whom to let in, because it can be another server, where the same IDs are other people.
+        match Config::load(&self.config_path) {
+            Ok(other) if other.id != new.id => {
+                if other.ask_first && !new.ask_first {
+                    warn!("this computer was enrolled again, so it will ask first after a restart");
+                }
+                let ask_first = other.ask_first || new.ask_first;
+                Config { ask_first, ..other }.save(&self.config_path)
+            }
+            _ => new.save(&self.config_path),
+        }
+    }
+
+    /// Returns whether the server knows everything, as far as there is a connection. `choice` is what it has not
+    /// been told when `new` was chosen.
+    ///
+    /// Who is always allowed includes those who are saved but should not be any more, because they would be back after a
+    /// restart. Otherwise the server would forget that it has to take that back.
+    fn say(&self, choice: Option<Access>, new: &Config, saved: &Config) -> bool {
+        let mut people: Vec<_> = new.always_allowed.iter().map(|person| person.id.clone()).collect();
+        for person in &saved.always_allowed {
             if !people.contains(&person.id) {
                 people.push(person.id.clone());
             }
         }
-        let mut said = lock(&self.said);
-        if said.as_ref() != Some(&people)
-            && let Some(server) = &*lock(&self.server)
-            && server.try_send(AgentToServer::AlwaysAllowed(people.clone())).is_ok()
+        let mut server = lock(&self.server);
+        let Server { connection: Some(connection), choice: unsaid, said } = &mut *server else {
+            // The next login says it again.
+            return true;
+        };
+        // If they have changed their mind since, that comes next.
+        if let Some(access) = choice
+            && *unsaid == choice
         {
-            *said = Some(people);
+            let is_said = connection.try_send(AgentToServer::SetAccess(access)).is_ok();
+            if !is_said && access == Access::Unattended {
+                // The connection is about to end, most likely. They can choose it again.
+                self.status.send_modify(|status| status.releasing = false);
+            }
+            if is_said || access == Access::Unattended {
+                *unsaid = None;
+            }
         }
-    }
-
-    fn always_allowed(&self) -> Vec<Trusted> {
-        let status = self.status.borrow();
-        let people = status.always_allowed.iter();
-        people.map(|person| Trusted { id: person.id.clone(), name: person.name.clone() }).collect()
+        if said.as_ref() != Some(&people)
+            && connection.try_send(AgentToServer::AlwaysAllowed(people.clone())).is_ok()
+        {
+            *said = Some(people.clone());
+        }
+        unsaid.is_none() && said.as_ref() == Some(&people)
     }
 
     /// Does what someone at the computer has chosen.
     pub fn choose(&self, access: Access) {
-        let server = lock(&self.server).clone();
-        match (access, server) {
-            (Access::Ask, server) => {
+        match access {
+            Access::Ask => {
                 info!("someone here wants to be asked first");
-                self.lock(true);
-                if let Some(server) = server {
-                    // If this fails, the connection is about to end. The next login says it again.
-                    let _ = server.try_send(AgentToServer::SetAccess(Access::Ask));
-                }
+                // First, because saving can take a while, and nobody may slip in meanwhile.
+                self.status.send_modify(|status| {
+                    (status.locked, status.releasing) = (true, false);
+                    status.access = Some(Access::Ask);
+                });
+                lock(&self.server).choice = Some(Access::Ask);
             }
             // From a menu that was opened before. A new one does not offer this.
-            (Access::Unattended, _) if self.status.borrow().connected.is_some() => {
+            Access::Unattended if self.status.borrow().connected.is_some() => {
                 warn!(
                     "not letting people in without asking: someone is connected, who could have chosen that"
                 );
             }
-            (Access::Unattended, Some(server)) => {
+            Access::Unattended => {
+                let mut server = lock(&self.server);
+                if server.connection.is_none() {
+                    warn!("not letting people in without asking: the server cannot be reached");
+                    return;
+                }
                 info!("someone here wants to let people in without asking");
                 // Counts only once the server has confirmed it. Otherwise nobody would keep what was chosen
-                // before. Set first, because the answer can be quick.
+                // before.
                 self.status.send_modify(|status| status.releasing = true);
-                if server.try_send(AgentToServer::SetAccess(Access::Unattended)).is_err() {
-                    self.status.send_modify(|status| status.releasing = false);
-                }
-            }
-            (Access::Unattended, None) => {
-                warn!("not letting people in without asking: the server cannot be reached");
+                server.choice = Some(Access::Unattended);
             }
         }
+        self.changed.notify_one();
     }
 
     /// Notes what the server says is set for this computer.
     pub fn server_says(&self, access: Access) {
-        if access == Access::Unattended && self.status.borrow().releasing {
-            self.lock(false);
-        }
+        let server = lock(&self.server);
         self.status.send_modify(|status| {
+            // It is no answer if the server has not been asked yet.
+            if access == Access::Unattended && status.releasing && server.choice.is_none() {
+                (status.locked, status.releasing) = (false, false);
+            }
             status.access = Some(if status.locked { Access::Ask } else { access });
         });
+        drop(server);
+        self.changed.notify_one();
     }
 
     /// To be called after each login. Tells the server again what was chosen here, because that can have been
     /// while we were logging in. The connection counts as usable until the result is dropped.
-    pub fn online(&self, server: mpsc::Sender<AgentToServer>) -> Online<'_> {
-        let config = lock(&self.config);
-        *lock(&self.server) = Some(server.clone());
-        *lock(&self.said) = None;
+    pub fn online(&self, connection: mpsc::Sender<AgentToServer>) -> Online<'_> {
+        let mut server = lock(&self.server);
+        let choice = self.status.borrow().locked.then_some(Access::Ask);
+        *server = Server { connection: Some(connection), choice, said: None };
         self.status.send_modify(|status| status.online = true);
-        if self.status.borrow().locked {
-            // Has room, because nothing else was sent yet.
-            let _ = server.try_send(AgentToServer::SetAccess(Access::Ask));
-        }
-        self.say(&config);
+        drop(server);
+        self.changed.notify_one();
         Online(self)
     }
 
@@ -210,50 +333,6 @@ impl Door {
         self.status.send_modify(|status| status.connected = Some((session, name.to_owned())));
         Connected(self)
     }
-
-    fn lock(&self, ask_first: bool) {
-        let update = || {
-            self.status.send_modify(|status| {
-                (status.locked, status.releasing) = (ask_first, false);
-                if ask_first {
-                    status.access = Some(Access::Ask);
-                }
-            });
-        };
-        // First, because saving can take a while, and nobody may slip in meanwhile.
-        if ask_first {
-            update();
-        }
-        let mut config = lock(&self.config);
-        config.ask_first = ask_first;
-        self.save(&mut config);
-        drop(config);
-        if !ask_first {
-            update();
-        }
-    }
-
-    /// Notes in `config` who is always allowed once that is saved.
-    fn save(&self, config: &mut Config) {
-        let new = Config { always_allowed: self.always_allowed(), ..config.clone() };
-        // The computer can have been enrolled again since we started. That must not be undone, but being asked
-        // has to count there too. The opposite does not, because the new server entry knows nothing of it. Neither
-        // does whom to let in, because it can be another server, where the same IDs are other people.
-        let saved = match Config::load(&self.config_path) {
-            Ok(other) if other.id != config.id => {
-                if other.ask_first && !config.ask_first {
-                    warn!("this computer was enrolled again, so it will ask first after a restart");
-                }
-                let ask_first = other.ask_first || config.ask_first;
-                Config { ask_first, ..other }.save(&self.config_path)
-            }
-            _ => new.save(&self.config_path),
-        };
-        match saved {
-            Ok(()) => *config = new,
-            Err(e) => warn!("the choice is lost when the agent restarts: {e:#}"),
-        }
-    }
 }
 
 fn allowed(numbers: &AtomicU64, Trusted { id, name }: Trusted) -> Allowed {
@@ -272,7 +351,8 @@ pub(crate) struct Online<'a>(&'a Door);
 
 impl Drop for Online<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.server) = None;
+        let mut server = lock(&self.0.server);
+        *server = Server::default();
         // Whether the server has heard of the last choice comes out at the next login.
         self.0.status.send_modify(|status| (status.online, status.releasing) = (false, false));
     }
@@ -309,6 +389,51 @@ mod tests {
             Config::load(&self.folder.path().join("agent.json")).unwrap()
         }
 
+        /// What [`Door::keep`] does all the time.
+        fn keep(&self) -> bool {
+            self.door.save_and_say()
+        }
+
+        fn choose(&self, access: Access) {
+            self.door.choose(access);
+            self.keep();
+        }
+
+        fn server_says(&self, access: Access) {
+            self.door.server_says(access);
+            self.keep();
+        }
+
+        fn online(&self, server: mpsc::Sender<AgentToServer>) -> Online<'_> {
+            let online = self.door.online(server);
+            self.keep();
+            online
+        }
+
+        fn always_allow(&self, person: &PersonId, name: &str) {
+            self.door.always_allow(person, name);
+            self.keep();
+        }
+
+        fn ask_again(&self, which: impl Fn(&Allowed) -> bool) {
+            self.door.ask_again(which);
+            self.keep();
+        }
+
+        fn say_allowed(&self) {
+            self.door.say_allowed();
+            self.keep();
+        }
+
+        /// Makes saving impossible until the result is removed again.
+        fn block(&self) -> PathBuf {
+            let path = self.folder.path().join("agent.json");
+            std::fs::remove_file(&path).unwrap();
+            // Nothing can be saved where there is a folder.
+            std::fs::create_dir(&path).unwrap();
+            path
+        }
+
         fn status(&self) -> Status {
             self.door.status.borrow().clone()
         }
@@ -340,60 +465,176 @@ mod tests {
         let home = Home::new(false);
         assert_eq!(home.access(), Unattended);
         // Also without a server.
-        home.door.choose(Ask);
+        home.choose(Ask);
         assert_eq!(home.access(), Ask);
         assert!(home.saved().ask_first);
         // Whatever the server says.
-        home.door.server_says(Unattended);
+        home.server_says(Unattended);
         assert_eq!((home.access(), home.status().access), (Ask, Some(Ask)));
 
         let (tx, mut server) = mpsc::channel(4);
-        let _online = home.door.online(tx);
+        let _online = home.online(tx);
         assert_eq!(told(&mut server), [Ask]);
         assert_eq!(home.status(), Status { online: true, ..Home::new(true).status() });
     }
 
+    #[tokio::test]
+    async fn being_asked_does_not_wait_for_the_disk() {
+        let home = Home::new(false);
+        let door = Arc::new(home.door);
+        let (tx, mut server) = mpsc::channel(4);
+        let _online = door.online(tx);
+        let path = home.folder.path().join("agent.json");
+        let is_saved = || Config::load(&path).unwrap().ask_first;
+        // Saving waits for this.
+        let disk = Config::lock(&path).unwrap();
+        let test = async {
+            // Until it has nothing left to do.
+            while !matches!(server.recv().await, Some(AgentToServer::AlwaysAllowed(_))) {}
+            // On another thread, so that the time limit works if this waits after all.
+            let choosing = door.clone();
+            tokio::task::spawn_blocking(move || choosing.choose(Ask)).await.unwrap();
+            assert!(door.asks(Unattended, &"stranger".into()));
+            // Neither does a login say it before that.
+            let login = tokio::time::timeout(Duration::from_millis(200), door.is_locked());
+            assert!(login.await.is_err());
+            // The server hears of it after that.
+            assert!(!is_saved() && server.try_recv().is_err());
+            drop(disk);
+            assert!(matches!(server.recv().await, Some(AgentToServer::SetAccess(Ask))));
+            assert!(is_saved() && door.is_locked().await.unwrap());
+        };
+        // Fails instead of waiting forever.
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(20), test) => result.unwrap(),
+            never = door.keep() => match never {},
+        }
+    }
+
     #[test]
-    #[cfg(unix)]
-    fn being_asked_does_not_wait_for_the_disk() {
+    fn says_if_a_choice_could_not_be_saved() {
+        let home = Home::new(false);
+        assert!(home.keep() && !home.status().unsaved);
+        let path = home.block();
+        home.choose(Ask);
+        assert_eq!((home.access(), home.status().unsaved), (Ask, true));
+        assert!(home.door.settle().is_none());
+        // The server should know, in case we are restarted.
+        let (tx, mut server) = mpsc::channel(4);
+        let _online = home.online(tx);
+        assert_eq!(told(&mut server), [Ask]);
+        assert!(!home.keep());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(home.door.settle().is_some());
+        assert!(home.saved().ask_first && !home.status().unsaved && home.keep());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keeps_trying_to_save_without_a_server() {
+        let home = Home::new(false);
+        let path = home.block();
+        let door = Arc::new(home.door);
+        door.choose(Ask);
+        let test = async {
+            let mut status = door.status();
+            status.wait_for(|status| status.unsaved).await.unwrap();
+            // Until only time is left as a reason to try again.
+            tokio::time::sleep(TRY_AGAIN / 2).await;
+            assert!(status.borrow().unsaved);
+            std::fs::remove_dir(&path).unwrap();
+            status.wait_for(|status| !status.unsaved).await.unwrap();
+        };
+        tokio::select! {
+            result = tokio::time::timeout(3 * TRY_AGAIN, test) => result.unwrap(),
+            never = door.keep() => match never {},
+        }
+        assert!(Config::load(&path).unwrap().ask_first);
+    }
+
+    #[tokio::test]
+    async fn ending_waits_until_the_last_choice_is_saved() {
+        let home = Home::new(false);
+        let door = Arc::new(home.door);
+        let path = home.folder.path().join("agent.json");
+        let disk = Config::lock(&path).unwrap();
+        door.choose(Ask);
+        assert!(tokio::time::timeout(Duration::from_millis(200), door.finish()).await.is_err());
+        drop(disk);
+        door.finish().await;
+        assert!(Config::load(&path).unwrap().ask_first);
+    }
+
+    #[test]
+    fn the_last_choice_counts_if_saving_takes_long() {
+        let home = Home::new(true);
+        let (tx, mut server) = mpsc::channel(4);
+        let _online = home.online(tx);
+        assert_eq!(told(&mut server), [Ask]);
+        home.door.choose(Unattended);
+        // Said by someone else, because we have not asked yet.
+        home.door.server_says(Unattended);
+        assert_eq!(home.access(), Ask);
+        home.door.choose(Ask);
+        home.keep();
+        assert_eq!((told(&mut server), home.status().releasing), (vec![Ask], false));
+        home.door.choose(Ask);
+        home.door.choose(Unattended);
+        home.keep();
+        assert_eq!((told(&mut server), home.access()), (vec![Unattended], Ask));
+        home.server_says(Unattended);
+        assert!(home.access() == Unattended && !home.saved().ask_first);
+    }
+
+    #[test]
+    fn a_busy_connection_hears_of_it_later() {
+        let home = Home::new(false);
+        let (tx, mut server) = mpsc::channel(1);
+        // Takes the only place.
+        let _online = home.online(tx);
+        home.choose(Ask);
+        assert!(!home.keep() && told(&mut server).is_empty());
+        home.keep();
+        assert_eq!(told(&mut server), [Ask]);
+    }
+
+    #[test]
+    fn enrolling_again_at_the_same_moment_loses_nothing() {
         let home = Home::new(false);
         let path = home.folder.path().join("agent.json");
-        std::fs::remove_file(&path).unwrap();
-        // Reading this waits until someone writes to it.
-        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let new = Config { id: "new".into(), ..home.saved() };
         std::thread::scope(|scope| {
-            let choosing = scope.spawn(|| home.door.choose(Ask));
-            let started = std::time::Instant::now();
-            while home.access() != Ask && started.elapsed().as_secs() < 5 {
-                std::thread::yield_now();
-            }
-            let (access, saved) = (home.access(), choosing.is_finished());
-            std::fs::write(&path, "").unwrap();
-            assert_eq!((access, saved), (Ask, false));
+            let other = Config::lock(&path).unwrap();
+            scope.spawn(|| new.enrol(&path).unwrap());
+            scope.spawn(|| home.choose(Ask));
+            std::thread::sleep(Duration::from_millis(200));
+            // Both wait for whoever is changing it.
+            let saved = home.saved();
+            drop(other);
+            assert_eq!((saved.id.as_str(), saved.ask_first), ("old", false));
         });
-        assert!(home.saved().ask_first);
+        assert_eq!((home.saved().id.as_str(), home.saved().ask_first), ("new", true));
     }
 
     #[test]
     fn letting_people_in_needs_the_server() {
         let home = Home::new(true);
-        home.door.choose(Unattended);
+        home.choose(Unattended);
         assert!(home.status().locked && !home.status().releasing);
 
         let (tx, mut server) = mpsc::channel(4);
-        let online = home.door.online(tx);
-        home.door.choose(Unattended);
+        let online = home.online(tx);
+        home.choose(Unattended);
         assert_eq!(told(&mut server), [Ask, Unattended]);
         assert!(home.status().releasing);
         assert_eq!(home.access(), Ask);
         // An answer to something before that.
-        home.door.server_says(Ask);
+        home.server_says(Ask);
         assert!(home.status().releasing && home.saved().ask_first);
-        home.door.server_says(Unattended);
+        home.server_says(Unattended);
         assert!(!home.status().releasing && !home.status().locked && !home.saved().ask_first);
         assert_eq!(home.access(), Unattended);
         // From now on, the server decides.
-        home.door.server_says(Ask);
+        home.server_says(Ask);
         assert_eq!((home.status().access, home.status().locked), (Some(Ask), false));
         drop(online);
         assert!(!home.status().online);
@@ -403,26 +644,26 @@ mod tests {
     fn a_choice_that_the_server_did_not_confirm_is_forgotten() {
         let home = Home::new(true);
         let (tx, _server) = mpsc::channel(4);
-        let online = home.door.online(tx);
-        home.door.choose(Unattended);
+        let online = home.online(tx);
+        home.choose(Unattended);
         drop(online);
         // Set by an admin, who does not have the last word.
-        home.door.server_says(Unattended);
+        home.server_says(Unattended);
         assert_eq!(home.access(), Ask);
 
         // Changing one's mind before the answer comes.
         let (tx, _server) = mpsc::channel(4);
-        let _online = home.door.online(tx);
-        home.door.choose(Unattended);
-        home.door.choose(Ask);
-        home.door.server_says(Unattended);
+        let _online = home.online(tx);
+        home.choose(Unattended);
+        home.choose(Ask);
+        home.server_says(Unattended);
         assert_eq!(home.access(), Ask);
 
         // The connection has just ended.
         let (tx, server) = mpsc::channel(4);
-        let _online = home.door.online(tx);
+        let _online = home.online(tx);
         drop(server);
-        home.door.choose(Unattended);
+        home.choose(Unattended);
         assert!(!home.status().releasing);
     }
 
@@ -430,14 +671,14 @@ mod tests {
     fn whoever_is_connected_cannot_choose() {
         let home = Home::new(true);
         let (tx, mut server) = mpsc::channel(4);
-        let _online = home.door.online(tx);
+        let _online = home.online(tx);
         let connected = home.door.connected(7, "Anna");
         assert_eq!(home.status().connected, Some((7, "Anna".into())));
-        home.door.choose(Unattended);
+        home.choose(Unattended);
         assert_eq!(told(&mut server), [Ask]);
         assert!(!home.status().releasing);
         drop(connected);
-        home.door.choose(Unattended);
+        home.choose(Unattended);
         assert_eq!(told(&mut server), [Unattended]);
     }
 
@@ -446,10 +687,10 @@ mod tests {
         let home = Home::new(true);
         let (anna, ben) = ("a".to_owned(), "b".to_owned());
         assert_eq!(home.lets_in(["a", "b"]), [false, false]);
-        home.door.always_allow(&anna, "Anna");
-        home.door.always_allow(&ben, "Ben");
+        home.always_allow(&anna, "Anna");
+        home.always_allow(&ben, "Ben");
         // Twice changes nothing.
-        home.door.always_allow(&anna, "Anna");
+        home.always_allow(&anna, "Anna");
         assert_eq!((home.lets_in(["a", "b"]), home.access()), ([true, true], Ask));
         let saved = |home: &Home| -> Vec<_> {
             home.saved().always_allowed.into_iter().map(|person| person.name).collect()
@@ -461,7 +702,7 @@ mod tests {
         let home = Home { door: Door::new(home.saved(), path, false), folder: home.folder };
         assert_eq!(home.lets_in(["a", "b"]), [true, true]);
         let (tx, mut server) = mpsc::channel(8);
-        let _online = home.door.online(tx);
+        let _online = home.online(tx);
         let mut told = || {
             let messages = std::iter::from_fn(|| server.try_recv().ok());
             let lists = messages.filter_map(|msg| match msg {
@@ -474,16 +715,16 @@ mod tests {
 
         // From a menu that was opened before Anna got a new number.
         let old = home.status().always_allowed[1].number;
-        home.door.ask_again(|person| person.id == anna);
+        home.ask_again(|person| person.id == anna);
         assert_eq!((home.lets_in(["a", "b"]), saved(&home)), ([false, true], vec!["Ben".into()]));
-        home.door.always_allow(&anna, "Anna");
-        home.door.ask_again(|person| person.number == old);
+        home.always_allow(&anna, "Anna");
+        home.ask_again(|person| person.number == old);
         assert_eq!(home.lets_in(["a", "b"]), [true, true]);
         assert_eq!(told(), ["b", "ba"]);
-        home.door.say_allowed();
+        home.say_allowed();
         assert_eq!(told(), ["ba"]);
         // Choosing to be asked is about everyone else.
-        home.door.choose(Ask);
+        home.choose(Ask);
         assert_eq!(home.lets_in(["a", "c"]), [true, false]);
     }
 
@@ -491,41 +732,38 @@ mod tests {
     fn the_server_hears_of_what_could_not_be_saved() {
         let home = Home::new(false);
         let (tx, mut server) = mpsc::channel(8);
-        let _online = home.door.online(tx);
+        let _online = home.online(tx);
         let mut told = move || {
             std::iter::from_fn(|| server.try_recv().ok()).map(|msg| format!("{msg:?}")).collect::<Vec<_>>()
         };
-        home.door.always_allow(&"a".into(), "Anna");
+        home.always_allow(&"a".into(), "Anna");
         assert_eq!(told(), ["AlwaysAllowed([])", "AlwaysAllowed([\"a\"])"]);
-        // Nothing can be saved where there is a folder.
-        let path = home.folder.path().join("agent.json");
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        home.door.ask_again(|_| true);
+        let path = home.block();
+        home.ask_again(|_| true);
         // Counts already. But it would be forgotten after a restart, so the server has to say it again.
         assert_eq!((home.lets_in(["a", "b"]), told()), ([false, false], vec![]));
-        home.door.say_allowed();
+        home.say_allowed();
         assert_eq!(told(), ["AlwaysAllowed([\"a\"])"]);
         // And this counts until then, so others have to see it.
-        home.door.always_allow(&"b".into(), "Ben");
+        home.always_allow(&"b".into(), "Ben");
         let both = vec!["AlwaysAllowed([\"b\", \"a\"])".into()];
         assert_eq!((home.lets_in(["a", "b"]), told()), ([false, true], both));
-        home.door.ask_again(|person| person.id == "b");
+        home.ask_again(|person| person.id == "b");
         assert_eq!(told(), ["AlwaysAllowed([\"a\"])"]);
         std::fs::remove_dir(&path).unwrap();
-        home.door.try_again();
+        home.keep();
         assert_eq!((told(), home.saved().always_allowed), (vec!["AlwaysAllowed([])".into()], vec![]));
-        home.door.try_again();
+        home.keep();
         assert!(told().is_empty());
 
         // The connection was busy.
         let (tx, mut server) = mpsc::channel(1);
-        let _online = home.door.online(tx);
-        home.door.always_allow(&"b".into(), "Ben");
+        let _online = home.online(tx);
+        home.always_allow(&"b".into(), "Ben");
         let mut heard = || server.try_recv().map(|msg| format!("{msg:?}"));
         assert_eq!(heard().unwrap(), "AlwaysAllowed([])");
         assert!(heard().is_err());
-        home.door.try_again();
+        home.keep();
         assert_eq!(heard().unwrap(), "AlwaysAllowed([\"b\"])");
     }
 
@@ -534,7 +772,7 @@ mod tests {
         let home = Home::new(false);
         let new = Config { id: "new".into(), ..home.saved() };
         new.save(&home.folder.path().join("agent.json")).unwrap();
-        home.door.always_allow(&"a".into(), "Anna");
+        home.always_allow(&"a".into(), "Anna");
         assert_eq!((home.saved().id.as_str(), home.saved().always_allowed), ("new", vec![]));
     }
 
@@ -543,13 +781,13 @@ mod tests {
         let home = Home::new(false);
         let new = Config { id: "new".into(), ..home.saved() };
         new.save(&home.folder.path().join("agent.json")).unwrap();
-        home.door.choose(Ask);
+        home.choose(Ask);
         assert_eq!((home.saved().id.as_str(), home.saved().ask_first), ("new", true));
         // Only the old entry was released.
         let (tx, _server) = mpsc::channel(4);
-        let _online = home.door.online(tx);
-        home.door.choose(Unattended);
-        home.door.server_says(Unattended);
+        let _online = home.online(tx);
+        home.choose(Unattended);
+        home.server_says(Unattended);
         assert_eq!(home.access(), Unattended);
         assert!(home.saved().ask_first);
     }
