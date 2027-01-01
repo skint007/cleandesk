@@ -48,8 +48,7 @@ impl Panel {
             }
             let mut before = None;
             for message in history.iter() {
-                let by = (message.own, message.by.as_ref().map(|person| person.number));
-                show_message(ui, message, computer, before.replace(by) != Some(by));
+                show_message(ui, message, computer, is_first(message, &mut before));
             }
         });
         sent
@@ -118,7 +117,15 @@ fn take_enter(events: &mut Vec<Event>) -> bool {
     events.len() < before
 }
 
-/// `first` says whether the message before it is from somebody else.
+/// Whether the one before it is from somebody else, or is missing. Then it has to say who it is from. `before` is who that
+/// was.
+fn is_first(message: &Message, before: &mut Option<(bool, Option<u64>)>) -> bool {
+    let is_there = !matches!(message.state, State::Missed(_));
+    let by = is_there.then(|| (message.own, message.by.as_ref().map(|person| person.number)));
+    std::mem::replace(before, by) != by
+}
+
+/// `first` is what [`is_first`] says.
 fn show_message(ui: &mut Ui, message: &Message, computer: &str, first: bool) {
     if let State::Missed(count) = message.state {
         let text = match count {
@@ -192,5 +199,46 @@ fn reason(problem: ChatProblem) -> &'static str {
         ChatProblem::NobodySignedIn => "Not shown there, because nobody is signed in.",
         ChatProblem::NoWindow => "Not shown there, because the window for it did not open.",
         ChatProblem::TooFast => "Not shown there, because too many came at once.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cleandesk_proto::MarkColor;
+
+    use super::*;
+
+    #[test]
+    fn nobody_can_take_a_message_for_that_of_somebody_else() {
+        let person =
+            |number| Participant { number, name: "Anna".into(), viewer: None, color: MarkColor::default() };
+        let message = |own, by: Option<u64>, state| Message {
+            id: 0,
+            own,
+            by: by.map(person),
+            text: ChatText::from("text".to_owned()),
+            state,
+        };
+        let shown = |by| message(false, by, State::Shown);
+        let missed = || message(false, None, State::Missed(3));
+        let all = [
+            (shown(Some(1)), true),
+            (shown(Some(1)), false),
+            // With the same name.
+            (shown(Some(2)), true),
+            (shown(None), true),
+            (shown(None), false),
+            (message(true, None, State::Sent), true),
+            (shown(Some(1)), true),
+            // The computer is the next one that is there, and nothing says who wrote those that are missing.
+            (missed(), true),
+            (shown(None), true),
+            (missed(), true),
+            (shown(None), true),
+        ];
+        let mut before = None;
+        for (index, (message, expected)) in all.iter().enumerate() {
+            assert_eq!(is_first(message, &mut before), *expected, "{index}");
+        }
     }
 }

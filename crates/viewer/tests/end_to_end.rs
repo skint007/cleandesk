@@ -1876,9 +1876,9 @@ async fn all_can_listen_but_only_one_has_a_call() {
     let admins = listen(&admin);
     until("sound again", || hears(&admins.1)).await;
     // And now somebody else can have one, also if the person there starts it.
-    world.tray.choices.send(Choice::Call(numbers[1])).unwrap();
+    world.tray.choices.send(Choice::Call(numbers[0])).unwrap();
     next_question(phone, 2).await;
     phone.answer(true);
-    until("the offer", || guest.call() == CallState::Offered).await;
-    assert!(is_over(&admin));
+    until("the offer", || admin.call() == CallState::Offered).await;
+    assert!(is_over(&guest));
 }
