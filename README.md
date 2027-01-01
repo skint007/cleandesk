@@ -381,8 +381,8 @@ there is no such mark. Neither is anything over 1 MB.
 
 The licences of the libraries that are built into the programs are in `THIRD-PARTY-LICENCES.txt`, which that script
 writes. The programs contain it too: `cleandesk-agent licences` and `cleandesk-server licences` print it, and the viewer
-shows it with "Licences" in its settings. What the script cannot find out by itself is in
-`packaging/licences/notices.toml`.
+shows it with "Licences" in its settings and where it asks for the server. What the script cannot find out by itself is
+in `packaging/licences/notices.toml`.
 
 `crates/viewer/tests/end_to_end.rs` runs all three parts together with a fake desktop. To support
 another operating system, add a module in `crates/agent/src/desktop`.
