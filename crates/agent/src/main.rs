@@ -8,7 +8,7 @@ use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use cleandesk_agent::Config;
-use cleandesk_agent::desktop::{Answer, Backend, OwnPhone};
+use cleandesk_agent::desktop::{Answer, Backend, MOST_PEOPLE, OwnPhone};
 use cleandesk_proto::{AGENT_PORT, Access, Secret, net};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -348,5 +348,5 @@ fn test_backend() -> Backend {
             }
         }
     });
-    Backend::TestPattern { people: 1, answer: Answer::Once, input, tray, keyboard, phone }
+    Backend::TestPattern { people: MOST_PEOPLE, answer: Answer::Once, input, tray, keyboard, phone }
 }

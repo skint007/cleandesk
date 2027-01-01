@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::process::{Child, Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ use super::macos_outline::Outline;
 use super::macos_overlay::Overlay;
 use super::tray::Tray;
 use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend, marks,
+    Answer, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend, marks,
     polled_clipboard,
 };
 use crate::video::frame_channel;
@@ -154,8 +154,8 @@ pub fn show_tray(tray: Tray) {
     super::macos_tray::show(tray);
 }
 
-pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let message = with_origin(caller.question(), caller.origin());
+pub async fn ask(asked: String, origin: Option<String>) -> Result<Answer> {
+    let message = with_origin(asked, origin);
     question(message, ["Decline", "Allow"], Some("Always allow")).await
 }
 
@@ -232,25 +232,34 @@ fn show_question(
 }
 
 thread_local! {
-    /// Only used on the main thread.
-    static BANNER: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
+    /// The one that is shown, and its number. Only used on the main thread.
+    static BANNER: RefCell<Option<(u64, Retained<NSPanel>)>> = const { RefCell::new(None) };
 }
 
-pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
-    let text = caller.announcement();
+pub async fn announce(text: String) -> Box<dyn Any + Send> {
+    static BANNERS: AtomicU64 = AtomicU64::new(0);
+    let number = BANNERS.fetch_add(1, Ordering::Relaxed);
     DispatchQueue::main().exec_async(move || {
         let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
-        BANNER.set(show_banner(main, &text));
+        let panel = show_banner(main, &text).map(|panel| (number, panel));
+        if let Some((_, before)) = BANNER.replace(panel) {
+            // Only dropping it would leave it on the screen.
+            before.close();
+        }
     });
-    Box::new(Banner)
+    Box::new(Banner(number))
 }
 
-struct Banner;
+/// Takes the one with this number away when dropped, unless another one has taken its place.
+struct Banner(u64);
 
 impl Drop for Banner {
     fn drop(&mut self) {
-        DispatchQueue::main().exec_async(|| {
-            if let Some(panel) = BANNER.take() {
+        let number = self.0;
+        DispatchQueue::main().exec_async(move || {
+            if let Some((_, panel)) =
+                BANNER.with_borrow_mut(|banner| banner.take_if(|(shown, _)| *shown == number))
+            {
                 panel.close();
             }
         });
@@ -260,7 +269,8 @@ impl Drop for Banner {
 /// A small window in the bottom right corner that clicks pass through.
 fn show_banner(main: MainThreadMarker, text: &str) -> Option<Retained<NSPanel>> {
     let area = NSScreen::mainScreen(main)?.visibleFrame();
-    let size = CGSize::new(320.0, 28.0);
+    let height = 18.0 * text.lines().count() as f64;
+    let size = CGSize::new(320.0, height + 10.0);
     let origin = CGPoint::new(area.origin.x + area.size.width - size.width - 12.0, area.origin.y + 12.0);
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(main),
@@ -279,7 +289,7 @@ fn show_banner(main: MainThreadMarker, text: &str) -> Option<Retained<NSPanel>> 
     );
     let label = NSTextField::labelWithString(&NSString::from_str(text), main);
     label.setAlignment(NSTextAlignment::Center);
-    label.setFrame(CGRect::new(CGPoint::new(8.0, 5.0), CGSize::new(size.width - 16.0, 18.0)));
+    label.setFrame(CGRect::new(CGPoint::new(8.0, 5.0), CGSize::new(size.width - 16.0, height)));
     panel.contentView()?.addSubview(&label);
     panel.orderFrontRegardless();
     Some(panel)

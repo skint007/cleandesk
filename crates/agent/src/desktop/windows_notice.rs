@@ -28,6 +28,8 @@ use crate::service::UserToken;
 
 const ASK_TIME: Duration = Duration::from_secs(30);
 const TIMER: usize = 1;
+/// How a note is written. What does not fit into a line is cut off.
+const NOTE: DRAW_TEXT_FORMAT = DT_CENTER | DT_NOPREFIX | DT_WORD_ELLIPSIS;
 /// The button for [`Answer::Always`]. Not one of the numbers that Windows uses itself.
 const IDALWAYS: i32 = 100;
 
@@ -147,10 +149,11 @@ pub(super) fn ask(
     Ok(notice.answer.get().unwrap_or(Answer::No))
 }
 
-/// Shows a line above the taskbar until it is taken away.
+/// Shows a few lines above the taskbar until they are taken away.
 pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()> {
     let notice = Rc::new(Notice::new(text, "", Form::note(), None));
-    let (size, margin) = ((notice.scale(340), notice.scale(34)), notice.scale(12));
+    let (width, margin) = (notice.scale(340), notice.scale(12));
+    let size = (width, notice.measure_note(width).max(notice.scale(16)) + notice.scale(18));
     let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let window = notice.create(WS_POPUP | WS_BORDER, extended, size, |frame, area| {
         (area.right - frame.0 - margin, area.bottom - frame.1 - margin)
@@ -311,6 +314,21 @@ impl Notice {
         }
     }
 
+    /// The height of a note, which has no small print.
+    fn measure_note(&self, width: i32) -> i32 {
+        // SAFETY: the context is there until we give it back, on the same thread, and has its own font again before that.
+        // The text ends with a zero, and Windows only measures it.
+        unsafe {
+            let screen = GetDC(null_mut());
+            let before = SelectObject(screen, self.font);
+            let mut area = RECT { left: 0, top: 0, right: width, bottom: 0 };
+            let height = DrawTextW(screen, self.text.as_ptr(), -1, &mut area, NOTE | DT_CALCRECT);
+            SelectObject(screen, before);
+            ReleaseDC(null_mut(), screen);
+            height
+        }
+    }
+
     /// Draws the question and the small print. Returns their height.
     ///
     /// The context has to be one that this thread may draw with, and `extra` must not have `DT_MODIFYSTRING`.
@@ -413,8 +431,10 @@ impl Notice {
             } else {
                 let before = SelectObject(dc, self.font);
                 SetTextColor(dc, self.colors().text);
-                let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-                DrawTextW(dc, self.text.as_ptr(), -1, &mut area, format);
+                // In the middle. Windows itself only does that with a single line.
+                let height = area.bottom - area.top;
+                area.top += (height - self.measure_note(area.right - area.left)).max(0) / 2;
+                DrawTextW(dc, self.text.as_ptr(), -1, &mut area, NOTE);
                 SelectObject(dc, before);
             }
             EndPaint(window, &paint);

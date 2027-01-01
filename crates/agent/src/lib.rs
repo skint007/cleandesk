@@ -22,6 +22,8 @@ pub mod update;
 mod video;
 mod window;
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -39,7 +41,7 @@ use tracing::{info, warn};
 
 pub use config::{Config, Trusted, data_dir};
 use desktop::Backend;
-use desktop::tray::{Choice, Tray};
+use desktop::tray::{Choice, Connected, Tray};
 use door::Door;
 use shared::SharedDesktop;
 
@@ -63,14 +65,13 @@ pub(crate) struct Agent {
     /// What the sessions have of it. Only open while there is one.
     pub desktop: Arc<SharedDesktop>,
     offers: Mutex<Vec<Offer>>,
-    /// The sessions, also those that are only about to start or to end, and the names of their viewers. As many as
-    /// [`Backend::most_people`].
-    pub active: Mutex<Vec<(u64, String)>>,
+    /// The sessions, also those that are only about to start or to end. As many as [`Backend::most_people`].
+    pub active: Mutex<Vec<Active>>,
     pub door: Arc<Door>,
     /// Counts them.
     sessions: AtomicU64,
-    /// The session that someone at the computer wants to end.
-    pub ended: watch::Sender<u64>,
+    /// The sessions that have to end, and why. Each one is in here until it is over.
+    pub ended: watch::Sender<HashMap<u64, &'static str>>,
     /// One for everybody.
     pub chat: chat::Chat,
     /// The session whose viewer someone at the computer wants to talk to. Also sent if it is the same again.
@@ -79,16 +80,37 @@ pub(crate) struct Agent {
     pub lines: Arc<call::Lines>,
     pub files: files::Files,
     pub sounds: sound::Sounds,
+    note: tokio::sync::Mutex<Note>,
     /// Held while someone is asked whether to quit.
     quitting: tokio::sync::Mutex<()>,
 }
+
+/// What shows at the computer who is connected.
+#[derive(Default)]
+struct Note {
+    people: Vec<Connected>,
+    /// The note goes away with this.
+    shown: Option<Box<dyn Any + Send>>,
+}
+
+/// A session that takes a place.
+pub(crate) struct Active {
+    pub number: u64,
+    pub person: PersonId,
+    /// The name of their viewer.
+    pub viewer: String,
+}
+
+/// Why a session is over that someone at the computer has ended.
+const ENDED: &str = "the session was ended at the computer";
 
 impl Agent {
     fn new(door: Arc<Door>, backend: Backend) -> Self {
         Self {
             door,
             sessions: AtomicU64::new(0),
-            ended: watch::Sender::new(0),
+            ended: watch::Sender::default(),
+            note: tokio::sync::Mutex::default(),
             chat: chat::Chat::default(),
             call: watch::Sender::new(0),
             lines: Arc::default(),
@@ -116,8 +138,10 @@ impl Agent {
     /// Does what someone at the computer has chosen, except for quitting.
     fn choose(&self, choice: Choice) {
         match choice {
-            Choice::Disconnect(session) => _ = self.ended.send_replace(session),
-            Choice::Chat(session) => self.chat.open(session),
+            Choice::Disconnect(session) => self.end([session], ENDED),
+            Choice::DisconnectAll => self.end_all(),
+            Choice::Chat(session) => self.chat.open(Some(session)),
+            Choice::ChatWithAll => self.chat.open(None),
             Choice::Call(session) => _ = self.call.send_replace(session),
             Choice::Access(access) => self.door.choose(access),
             Choice::AskAgain(number) => self.door.ask_again(|person| person.number == number),
@@ -130,14 +154,19 @@ impl Agent {
     async fn quit(&self) -> bool {
         // They may click again while the question is there.
         let Ok(_asking) = self.quitting.try_lock() else { return false };
-        let status = self.door.status();
-        let connected = || status.borrow().connected.clone();
-        if let Some((_, name)) = connected() {
-            match self.desktop.ask(self.backend.confirm_quit(&name)).await {
+        if !self.connected().is_empty() {
+            // Who is there can change while another question is open.
+            let question = async {
+                match self.connected() {
+                    nobody if nobody.is_empty() => Ok(true),
+                    people => self.backend.confirm_quit(&people).await,
+                }
+            };
+            match self.desktop.ask(question).await {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(e) => {
-                    warn!("not quitting while {name} is connected: {e:#}");
+                    warn!("not quitting while somebody is connected: {e:#}");
                     return false;
                 }
             }
@@ -149,19 +178,70 @@ impl Agent {
         // In good order, or a key that the viewer holds down would stay pressed.
         let end = async {
             while !lock(&self.active).is_empty() {
-                if let Some((session, _)) = connected() {
-                    self.ended.send_replace(session);
-                }
+                self.end_all();
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
         if tokio::time::timeout(Duration::from_secs(5), end).await.is_err() {
-            warn!("the session does not end, quitting anyway");
+            warn!("not all sessions end, quitting anyway");
         }
         self.door.finish().await;
         // For the icon.
         tokio::time::sleep(Duration::from_millis(300)).await;
         true
+    }
+
+    /// Ends these sessions, unless they are over already.
+    pub fn end(&self, sessions: impl IntoIterator<Item = u64>, why: &'static str) {
+        let active = lock(&self.active);
+        let is_there = |session: &u64| active.iter().any(|other| other.number == *session);
+        let sessions: Vec<_> = sessions.into_iter().filter(is_there).collect();
+        self.ended.send_if_modified(|ended| {
+            let before = ended.len();
+            for session in sessions {
+                ended.entry(session).or_insert(why);
+            }
+            ended.len() != before
+        });
+    }
+
+    /// Ends the sessions of all who are connected.
+    fn end_all(&self) {
+        self.end(self.connected().into_iter().map(|person| person.session), ENDED);
+    }
+
+    /// Who is connected.
+    pub fn connected(&self) -> Vec<Connected> {
+        self.door.status().borrow().connected.clone()
+    }
+
+    /// Makes sure that whoever is at the computer can see who is connected.
+    pub async fn show_connected(&self) {
+        let mut note = self.note.lock().await;
+        let people = self.connected();
+        if people == note.people {
+            return;
+        }
+        // The one before only goes once the new one is there, so nobody is connected without a sign of it.
+        note.shown = match &people[..] {
+            [] => None,
+            people => Some(self.backend.announce(desktop::announcement(people)).await),
+        };
+        note.people = people;
+    }
+
+    /// Keeps the note and the tray up to date.
+    async fn follow_sessions(&self) {
+        let (mut status, mut control) = (self.door.status(), self.desktop.follow());
+        loop {
+            self.show_connected().await;
+            self.door.calls(control.borrow_and_update().is_calling());
+            tokio::select! {
+                Ok(()) = status.changed() => {}
+                Ok(()) = control.changed() => {}
+                else => return,
+            }
+        }
     }
 
     /// The number of a new session, also for [`Self::ended`].
@@ -221,6 +301,10 @@ pub async fn run(
         std::future::pending().await
     };
     tokio::spawn(update::stay_current(agent.clone()));
+    let follow_sessions = async {
+        agent.follow_sessions().await;
+        std::future::pending().await
+    };
     // Goes on after this function, because quitting stops the service, which ends us in the same way.
     #[cfg(unix)]
     tokio::spawn(end_when_told(agent.door.clone()));
@@ -248,6 +332,7 @@ pub async fn run(
         result = serve => result.map(|never| match never {}),
         never = agent.door.keep() => match never {},
         () = choose => unreachable!("never ends"),
+        () = follow_sessions => unreachable!("never ends"),
         () = quit.notified() => {
             info!("someone here has quit CleanDesk");
             Ok(())

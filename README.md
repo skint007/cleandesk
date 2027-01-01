@@ -162,7 +162,7 @@ lower one by themselves.
 - **Ask first** (the default): someone at the computer has to allow each connection within 30 seconds. They
   see your name if you have entered one in the viewer's settings, and which viewer you are connecting from. With
   "Always allow", the computer does not ask about that viewer again.
-- **Unattended**: connections start right away. A notification stays up while someone is connected.
+- **Unattended**: connections start right away. A notification with the names stays up while anybody is connected.
 
 Admin viewers can switch between the two in a computer's menu, and rename or remove it there. A change to "Ask first"
 also counts for someone who is just connecting. A computer that has just lost the server asks too, because it cannot
@@ -179,7 +179,7 @@ and someone who was just about to connect can still do so for up to 30 seconds. 
 was removed from the server and invited again has to ask again, also with the same name. The computer relies on the
 server to say who is connecting, so whoever breaks into the server could pass for someone who is always allowed.
 
-The icon turns orange while someone is connected, and its menu can end the session. If the viewer is installed
+The icon turns orange while someone is connected, and its menu can end each session. If the viewer is installed
 on the same computer, the menu also has "Open CleanDesk" (not on a Mac). It brings back the viewer's window if
 one is already open.
 
@@ -252,19 +252,38 @@ While someone is connected, the computer and its screen do not go to sleep by th
 copy files. Afterwards, the computer's own settings apply again. Someone there can still put it to sleep. On Linux,
 the desktop has to have the Inhibit portal, as KDE does.
 
+## Several people at once
+
+Up to 4 people can be connected to a computer at the same time. All of them see the same screen, but only one has
+control. Whoever wants it while somebody else has it asks them: they have 10 seconds to answer, and no answer means no.
+An admin gets it without an answer too. The bar shows who is there and who controls, each with their own
+color.
+
+With "Ask first", each person needs a yes of their own, and the question says who is connected already. At the computer,
+one notification names everybody, and the icon's menu can disconnect or call each of them, or disconnect everybody.
+Anybody can choose any name, so the menu also says what the server calls them. To choose "Let them in without asking"
+there, nobody may be connected.
+
+All can look at files and hear the sound, and there is one chat for everybody. Only one person at a time can talk to
+whoever is at the computer. While they do, the sound is off for all.
+
+If there is no room for you because the computer has not yet noticed that you lost the connection, your old session
+makes room for the new one. Nobody else's does. Each person who is connected costs the computer some more work: about a
+quarter of a processor core with a video on a 1080p screen, and next to nothing while the picture stands still.
+
 ## Chat
 
-The speech bubble in the session's bar opens a panel for writing to whoever is at the other computer, also while only
-viewing. While you are typing there, keys go to the chat and not to the other computer. Click on the picture to go back.
+The speech bubble in the session's bar opens a panel for writing to whoever is at the other computer, and to everybody
+who is connected to it, also while only viewing. While you are typing there, keys go to the chat and not to the other computer. Click on the picture to go back.
 If the panel is closed, a new message shows up over the picture for a moment, and a blue dot stays until you have read it.
 
 At the computer, a small window comes up with the first message, on top but without taking the keyboard away from what
-someone is doing. They can answer there, or write first with "Write to" in the menu of the CleanDesk icon. If they close
+someone is doing. They can answer there, or write first with "Write to" in the menu of the CleanDesk icon. Everybody reads what they write. If they close
 the window, the next message brings it back. On Linux, staying out of the way needs XWayland, which KDE has. Without it,
 some desktops give the keyboard to every new window.
 
 It is only for text of up to 2000 characters. Links can be copied, but a click does not open them. Nothing is saved, and
-the chat is gone when the session ends. Whoever controls the computer can also type in the window there, so an answer
+the chat is gone when the session ends. Those who come later do not see what was written before. Whoever controls the computer can also type in the window there, so an answer
 is no proof of who wrote it.
 
 If a message could not be shown, the panel says so, for example because a Windows computer is at its login screen. On a

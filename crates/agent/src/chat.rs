@@ -46,8 +46,8 @@ enum Request {
     Leave(u64),
     /// The one with this number has written this, and wants an answer with the other number.
     Show(u64, u32, ChatText),
-    /// Someone at the computer wants to write, and has chosen the one with this number for it.
-    Open(u64),
+    /// Someone at the computer wants to write, and has chosen the one with this number for it, or everybody.
+    Open(Option<u64>),
 }
 
 impl Chat {
@@ -68,8 +68,9 @@ impl Chat {
         Member { number, room, outbox, pace: Pace::receiving() }
     }
 
-    /// Shows the window in front, so that someone can write first. Does nothing if the one with this number is gone.
-    pub fn open(&self, number: u64) {
+    /// Shows the window in front, so that someone can write first. Does nothing if the one with this number is gone, or
+    /// everybody.
+    pub fn open(&self, number: Option<u64>) {
         if let Some(room) = &*lock(&self.0) {
             let _ = room.send(Request::Open(number));
         }
@@ -294,9 +295,9 @@ impl Room {
         }
     }
 
-    async fn open(&mut self, number: u64) {
+    async fn open(&mut self, number: Option<u64>) {
         // From a menu that was opened before.
-        if !self.people.iter().any(|(person, _)| person.number == number) {
+        if !self.people.iter().any(|(person, _)| number.is_none_or(|number| person.number == number)) {
             return;
         }
         match &mut self.window {

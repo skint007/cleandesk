@@ -30,6 +30,8 @@ pub(crate) struct SharedDesktop {
     control: watch::Sender<Control>,
     /// By the number of the session.
     marks: Mutex<Vec<(u64, Marks)>>,
+    /// Held while whoever is at the computer is asked something by [`Self::ask`].
+    asking: tokio::sync::Mutex<()>,
 }
 
 struct Open {
@@ -92,8 +94,10 @@ impl SharedDesktop {
         result.expect("it was called")
     }
 
-    /// Asks something at the computer. Nobody who is connected can answer it, or cover it.
+    /// Asks something at the computer. Nobody who is connected can answer it, or cover it. One at a time, so that nobody
+    /// takes one question for another.
     pub async fn ask<T>(self: &Arc<Self>, question: impl Future<Output = T>) -> T {
+        let _turn = self.asking.lock().await;
         let pause = self.pause(ASKED).await;
         if pause.was_open {
             tokio::time::sleep(SETTLE).await;
@@ -787,6 +791,24 @@ mod tests {
         meanwhile(&mut computer, async { assert!(asking.await.is_err()) }).await;
         cleo.control(Action::Input(key(keys::B, true))).await;
         assert_eq!(computer.done(), [key(keys::B, true)]);
+    }
+
+    #[tokio::test]
+    async fn one_question_after_the_other() {
+        let (shared, mut computer, _anna, _ben) = two().await;
+        let log = Mutex::new(Vec::new());
+        let ask = |name: &'static str| {
+            let log = &log;
+            shared.ask(async move {
+                lock(log).push(format!("{name}?"));
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                lock(log).push(format!("{name}!"));
+            })
+        };
+        // The one who leaves while they wait is not asked about, and does not keep the next one waiting.
+        let gone = tokio::time::timeout(Duration::from_millis(10), ask("Cleo"));
+        meanwhile(&mut computer, async { _ = tokio::join!(ask("Dora"), gone, ask("Eve")) }).await;
+        assert_eq!(*lock(&log), ["Dora?", "Dora!", "Eve?", "Eve!"]);
     }
 
     #[tokio::test]

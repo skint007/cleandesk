@@ -12,8 +12,10 @@ pub(crate) const PROGRAM: &str = concat!("CleanDesk ", env!("CARGO_PKG_VERSION")
 pub struct Status {
     /// Whether the directory shows this computer as online.
     pub online: bool,
-    /// Who is connected to this computer, and the number of that session.
-    pub connected: Option<(u64, String)>,
+    /// Who is connected to this computer, in the order in which they came.
+    pub connected: Vec<Connected>,
+    /// Somebody talks to whoever is at the computer, or is about to.
+    pub calling: bool,
     /// `None` until the server has said it.
     pub access: Option<Access>,
     /// Someone here chose to be asked, so nobody else can change it.
@@ -28,6 +30,17 @@ pub struct Status {
     pub viewer: bool,
     /// The agent is about to end, so the icon has to go.
     pub closing: bool,
+}
+
+/// Someone who is connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connected {
+    /// The number of the session. Never used again.
+    pub session: u64,
+    /// What they call themselves. Somebody else can call themselves the same.
+    pub name: String,
+    /// The name of their viewer, which the server vouches for.
+    pub viewer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +59,12 @@ pub enum Choice {
     AskAgain(u64),
     /// End the session with this number.
     Disconnect(u64),
+    /// End all sessions.
+    DisconnectAll,
     /// Write to whoever is connected in the session with this number.
     Chat(u64),
+    /// Write to everybody, whoever that is by now.
+    ChatWithAll,
     /// Talk to whoever is connected in the session with this number.
     Call(u64),
     /// Show the window of the viewer.
@@ -89,22 +106,45 @@ impl Entry {
 
 impl Status {
     pub(crate) fn title(&self) -> String {
-        match &self.connected {
-            Some((_, name)) => format!("{name} is connected"),
-            None if self.online => "Nobody is connected".into(),
-            None => "Not connected to the server".into(),
+        match &self.connected[..] {
+            [person] => format!("{} is connected", person.name),
+            [] if self.online => "Nobody is connected".into(),
+            [] => "Not connected to the server".into(),
+            people => format!("{} people are connected", people.len()),
         }
     }
 
     pub(crate) fn menu(&self) -> Vec<Entry> {
         let mut menu = vec![Entry::Text(self.title())];
-        if let Some((session, name)) = &self.connected {
-            let (label, choice) = (format!("Disconnect {name}"), Some(Choice::Disconnect(*session)));
-            menu.push(Entry::Action { label, chosen: None, choice });
-            let (label, choice) = (format!("Write to {name}"), Some(Choice::Chat(*session)));
-            menu.push(Entry::Action { label, chosen: None, choice });
-            let (label, choice) = (format!("Call {name}"), Some(Choice::Call(*session)));
-            menu.push(Entry::Action { label, chosen: None, choice });
+        let action = |label: String, choice| Entry::Action { label, chosen: None, choice };
+        let disconnect = |Connected { session, name, .. }: &Connected| {
+            action(format!("Disconnect {name}"), Some(Choice::Disconnect(*session)))
+        };
+        // One at a time.
+        let call = |Connected { session, name, .. }: &Connected| {
+            action(format!("Call {name}"), (!self.calling).then_some(Choice::Call(*session)))
+        };
+        match &self.connected[..] {
+            [] => {}
+            [person] => {
+                let write = Some(Choice::Chat(person.session));
+                menu.extend([
+                    disconnect(person),
+                    action(format!("Write to {}", person.name), write),
+                    call(person),
+                ]);
+            }
+            people => {
+                menu.push(Entry::Separator);
+                for person in people {
+                    // Two can have the same name. In a line of its own, because a name can look like both of them.
+                    menu.push(Entry::Text(format!("Connecting from {}", person.viewer)));
+                    menu.extend([disconnect(person), call(person)]);
+                }
+                menu.push(Entry::Separator);
+                menu.push(action("Disconnect everybody".into(), Some(Choice::DisconnectAll)));
+                menu.push(action("Write to everybody".into(), Some(Choice::ChatWithAll)));
+            }
         }
         if self.viewer {
             let (label, choice) = ("Open CleanDesk".into(), Some(Choice::OpenViewer));
@@ -120,7 +160,7 @@ impl Status {
         });
         // For this, the server has to know. And not while someone is connected, who could be the one that is
         // clicking here, to be let in without asking from then on.
-        let possible = self.online && self.connected.is_none() && !self.releasing;
+        let possible = self.online && self.connected.is_empty() && !self.releasing;
         let let_in = "Let them in without asking";
         menu.push(Entry::Action {
             label: if self.releasing { format!("{let_in} (waiting for the server)") } else { let_in.into() },
@@ -153,10 +193,10 @@ impl Status {
             paint.anti_alias = true;
             paint
         };
-        let color = match (&self.connected, self.online) {
-            (Some(_), _) => [226, 120, 35],
-            (None, true) => [45, 125, 220],
-            (None, false) => [125, 130, 138],
+        let color = match (self.connected.is_empty(), self.online) {
+            (false, _) => [226, 120, 35],
+            (true, true) => [45, 125, 220],
+            (true, false) => [125, 130, 138],
         };
         // An outline of the same color rounds the corners.
         let screen = PathBuilder::from_rect(Rect::from_xywh(3.0, 4.0, 18.0, 12.0)?);
@@ -177,6 +217,11 @@ impl Status {
         icon.fill_path(&pointer.finish()?, &paint([255; 3]), FillRule::Winding, scale, None);
         Some(icon)
     }
+}
+
+#[cfg(test)]
+pub(super) fn person(session: u64, name: &str) -> Connected {
+    Connected { session, name: name.into(), viewer: format!("{name}'s computer") }
 }
 
 #[cfg(test)]
@@ -218,7 +263,7 @@ mod tests {
         status = Status { online: true, access: Some(Access::Unattended), ..Status::default() };
         assert_eq!(parts(&status), [(false, Some(ask)), (true, Some(let_in))]);
         // Whoever is connected could be the one that is using the menu.
-        status.connected = Some((7, "Anna".into()));
+        status.connected = vec![person(7, "Anna")];
         assert_eq!(parts(&status), [(false, Some(ask)), (true, None)]);
         assert_eq!(choices(&status)[0], ("Disconnect Anna".into(), None, Some(Choice::Disconnect(7))));
         assert_eq!(choices(&status)[1], ("Write to Anna".into(), None, Some(Choice::Chat(7))));
@@ -229,16 +274,52 @@ mod tests {
         assert_eq!(choices(&status)[3], ("Open CleanDesk".into(), None, Some(Choice::OpenViewer)));
         status.always_allowed.push(Allowed { number: 4, id: "b".into(), name: "Ben".into() });
         let stop = ("Stop always allowing Ben".into(), None, Some(Choice::AskAgain(4)));
-        let choices = choices(&status);
-        assert_eq!(choices[choices.len() - 2], stop);
-        assert_eq!(choices.last(), Some(&("Quit".into(), None, Some(Choice::Quit))));
+        let all = choices(&status);
+        assert_eq!(all[all.len() - 2], stop);
+        assert_eq!(all.last(), Some(&("Quit".into(), None, Some(Choice::Quit))));
+        // There is one call at a time.
+        status.calling = true;
+        assert_eq!(choices(&status)[2], ("Call Anna".into(), None, None));
+    }
+
+    #[test]
+    fn menu_names_everybody() {
+        let connected =
+            vec![person(7, "Anna"), person(8, "Ben"), Connected { session: 9, ..person(0, "Anna") }];
+        let status = Status { online: true, connected, ..Status::default() };
+        let action = |label: &str, choice| Entry::Action { label: label.into(), chosen: None, choice };
+        let menu = status.menu();
+        let expected = [
+            Entry::Text("3 people are connected".into()),
+            Entry::Separator,
+            Entry::Text("Connecting from Anna's computer".into()),
+            action("Disconnect Anna", Some(Choice::Disconnect(7))),
+            action("Call Anna", Some(Choice::Call(7))),
+            Entry::Text("Connecting from Ben's computer".into()),
+            action("Disconnect Ben", Some(Choice::Disconnect(8))),
+            action("Call Ben", Some(Choice::Call(8))),
+            Entry::Text("Connecting from Anna's computer".into()),
+            action("Disconnect Anna", Some(Choice::Disconnect(9))),
+            action("Call Anna", Some(Choice::Call(9))),
+            Entry::Separator,
+            action("Disconnect everybody", Some(Choice::DisconnectAll)),
+            action("Write to everybody", Some(Choice::ChatWithAll)),
+            Entry::Separator,
+        ];
+        assert_eq!(menu[..expected.len()], expected);
+        let calls = |menu: &[Entry]| {
+            let is_call =
+                |entry: &&Entry| matches!(entry, Entry::Action { choice: Some(Choice::Call(_)), .. });
+            menu.iter().filter(is_call).count()
+        };
+        assert_eq!((calls(&menu), calls(&Status { calling: true, ..status }.menu())), (3, 0));
     }
 
     #[test]
     fn icons_differ() {
         let status = |online, connected: Option<&str>| Status {
             online,
-            connected: connected.map(|name| (1, name.to_owned())),
+            connected: connected.into_iter().map(|name| person(1, name)).collect(),
             ..Status::default()
         };
         let icons = [status(true, None), status(false, None), status(true, Some("Anna"))]

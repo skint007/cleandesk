@@ -14,12 +14,15 @@ use crate::desktop::{Answer, Caller};
 use crate::door::Connected;
 use crate::flow::Flow;
 use crate::shared::Action;
-use crate::{Agent, Offer, lock, sound, video};
+use crate::{Active, Agent, Offer, lock, sound, video};
 
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
 const CLOSED: &str = "someone at the computer has quit CleanDesk";
+const AGAIN: &str = "you have connected again, and there is no room for both";
+/// How long a session can take to end, for somebody who waits for its place.
+const MAKE_ROOM: Duration = Duration::from_secs(5);
 const STOPPED: &str = "screen sharing was stopped at the computer";
 
 /// Handles a connection from a viewer, up to its end.
@@ -63,7 +66,7 @@ pub(crate) async fn serve(
         let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
     });
 
-    let reason = match Active::claim(agent, &offer.viewer) {
+    let reason = match Spot::take(agent, &offer).await {
         Err(reason) => reason,
         Ok(mut active) => {
             info!(viewer = offer.viewer, "session requested");
@@ -82,7 +85,7 @@ pub(crate) async fn serve(
 /// Returns why the session ended.
 async fn session(
     agent: &Agent,
-    active: &mut Active<'_>,
+    active: &mut Spot<'_>,
     offer: &Offer,
     caller: &Caller,
     tx: &mpsc::Sender<AgentToViewer>,
@@ -94,7 +97,9 @@ async fn session(
     let prepare = async {
         if asked {
             tx.send(AgentToViewer::AwaitingApproval).await?;
-            match agent.desktop.ask(agent.backend.ask(caller)).await? {
+            // Looked up when it is their turn.
+            let question = async { agent.backend.ask(caller, &agent.connected()).await };
+            match agent.desktop.ask(question).await? {
                 Answer::No => bail!("the request was declined or nobody answered"),
                 Answer::Once => {}
                 Answer::Always => agent.door.always_allow(&offer.person, &offer.viewer),
@@ -108,12 +113,12 @@ async fn session(
         seat = prepare => seat?,
         () = disconnected(incoming) => return Ok("the viewer left"),
         () = agent.door.closed() => return Ok(CLOSED),
+        why = has_to_end(agent, active.number) => return Ok(why),
     };
-    let mut ended = agent.ended.subscribe();
     let mut open_call = agent.call.subscribe();
     let number = active.number;
-    active.show(caller.who());
-    let _notice = agent.backend.announce(caller).await;
+    active.show(caller);
+    agent.show_connected().await;
     // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
     if !asked && asks() {
         bail!("this computer has to ask first now; try again");
@@ -247,7 +252,7 @@ async fn session(
     let reason = tokio::select! {
         biased;
         // On its own, because the work can be waiting for a viewer that does not respond.
-        _ = ended.wait_for(|ended| *ended == number) => Ok("the session was ended at the computer"),
+        why = has_to_end(agent, number) => Ok(why),
         reason = work => reason,
     };
     // Nobody hears or copies anything from here on, also if the rest takes a moment.
@@ -273,8 +278,15 @@ async fn disconnected(incoming: &mut mpsc::Receiver<ViewerToAgent>) {
     while incoming.recv().await.is_some() {}
 }
 
-/// Marks the computer as in use until dropped.
-struct Active<'a> {
+/// Waits until this session has to end. Returns why.
+async fn has_to_end(agent: &Agent, number: u64) -> &'static str {
+    let mut ended = agent.ended.subscribe();
+    let is_over = ended.wait_for(|ended| ended.contains_key(&number)).await;
+    is_over.ok().and_then(|ended| ended.get(&number).copied()).unwrap_or(CLOSED)
+}
+
+/// One of the places for those who are connected, until dropped.
+struct Spot<'a> {
     agent: &'a Agent,
     /// Of the session.
     number: u64,
@@ -282,51 +294,94 @@ struct Active<'a> {
     shown: Option<Connected<'a>>,
 }
 
-impl<'a> Active<'a> {
-    /// Fails with the reason why nobody can connect now.
-    fn claim(agent: &'a Agent, viewer: &str) -> Result<Self, String> {
+/// Why there is no place.
+enum Refused {
+    Closed,
+    /// All are taken. Has what to say about that, and the oldest session of the same person, if there is one.
+    Full(String, Option<u64>),
+}
+
+impl<'a> Spot<'a> {
+    /// Fails with the reason why this person cannot connect now.
+    ///
+    /// Somebody who has lost the connection can be back before the computer notices that. So if all places are taken,
+    /// their own old session makes room, but never one of somebody else.
+    async fn take(agent: &'a Agent, offer: &Offer) -> Result<Self, String> {
+        let started = tokio::time::Instant::now();
+        let mut leaving = None;
+        loop {
+            match Self::claim(agent, offer) {
+                Ok(place) => return Ok(place),
+                Err(Refused::Closed) => return Err(CLOSED.into()),
+                Err(Refused::Full(why, own)) => {
+                    let Some(own) = own.filter(|own| leaving.is_none_or(|leaving| leaving == *own)) else {
+                        return Err(why);
+                    };
+                    if started.elapsed() > MAKE_ROOM {
+                        return Err(why);
+                    }
+                    leaving = Some(own);
+                    agent.end([own], AGAIN);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn claim(agent: &'a Agent, offer: &Offer) -> Result<Self, Refused> {
         let mut active = lock(&agent.active);
         if agent.door.is_closed() {
-            return Err(CLOSED.into());
+            return Err(Refused::Closed);
         }
-        if active.len() >= agent.backend.most_people()
-            && let Some((_, other)) = active.first()
-        {
-            return Err(format!("{other} is already connected to this computer"));
+        if active.len() >= agent.backend.most_people() {
+            let why = match &active[..] {
+                [other] => format!("{} is already connected to this computer", other.viewer),
+                all => format!(
+                    "{} people are connected to this computer, and there is no room for more",
+                    all.len()
+                ),
+            };
+            let own = active.iter().find(|other| other.person == offer.person);
+            return Err(Refused::Full(why, own.map(|own| own.number)));
         }
         let number = agent.next_session();
-        active.push((number, viewer.to_owned()));
+        active.push(Active { number, person: offer.person.clone(), viewer: offer.viewer.clone() });
         Ok(Self { agent, number, shown: None })
     }
 
-    /// Shows in the tray who is connected.
-    fn show(&mut self, name: &str) {
-        self.shown = Some(self.agent.door.connected(self.number, name));
+    /// Shows in the tray that they are connected.
+    fn show(&mut self, caller: &Caller) {
+        self.shown = Some(self.agent.door.connected(caller.connected(self.number)));
     }
 }
 
-impl Drop for Active<'_> {
+impl Drop for Spot<'_> {
     fn drop(&mut self) {
         let mut active = lock(&self.agent.active);
         // At the same time. Whoever sees in the tray that nobody is connected can connect right away.
         self.shown = None;
-        active.retain(|(number, _)| *number != self.number);
+        active.retain(|other| other.number != self.number);
+        self.agent.ended.send_if_modified(|ended| {
+            ended.remove(&self.number);
+            // Nobody waits for that.
+            false
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Instant;
 
-    use cleandesk_proto::Secret;
+    use cleandesk_proto::{Access, Secret};
 
     use super::*;
-    use crate::Config;
     use crate::desktop::Backend;
     use crate::door::Door;
+    use crate::{Config, ENDED};
 
-    #[test]
-    fn whoever_sees_that_nobody_is_connected_can_connect() {
+    fn agent(backend: Backend) -> Agent {
         let config = Config {
             server: String::new(),
             id: String::new(),
@@ -334,19 +389,101 @@ mod tests {
             ask_first: false,
             always_allowed: Vec::new(),
         };
-        let agent = Agent::new(Arc::new(Door::new(config, PathBuf::new(), false)), Backend::Native);
+        Agent::new(Arc::new(Door::new(config, PathBuf::new(), false)), backend)
+    }
+
+    fn offer(person: &str) -> Offer {
+        Offer {
+            ticket: Secret::generate(),
+            person: person.into(),
+            viewer: person.into(),
+            access: Access::Unattended,
+            takes_over: false,
+            expires: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_ones_own_session_makes_room() {
+        let agent = agent(Backend::Native);
+        let take = |name: &'static str| {
+            let agent = &agent;
+            async move { Spot::take(agent, &offer(name)).await }
+        };
+        let mut places = Vec::new();
+        for name in ["Anna", "Ben", "Ben", "Cleo"] {
+            places.push(take(name).await.ok().unwrap());
+        }
+        assert!(take("Dora").await.err().unwrap().starts_with("4 people are connected"));
+        assert!(lock(&agent.active).len() == 4 && agent.ended.borrow().is_empty());
+        // Only one of them, the oldest.
+        let (_, back) = tokio::join!(
+            async {
+                let why = has_to_end(&agent, places[1].number).await;
+                assert!(why == AGAIN && agent.ended.borrow().len() == 1);
+                places.remove(1);
+            },
+            take("Ben")
+        );
+        places.push(back.ok().unwrap());
+        assert!(agent.ended.borrow().is_empty());
+        let names = |agent: &Agent| -> Vec<_> {
+            lock(&agent.active).iter().map(|active| active.viewer.clone()).collect()
+        };
+        assert_eq!(names(&agent), ["Anna", "Ben", "Cleo", "Ben"]);
+        // It does not matter who leaves, and somebody who is gone cannot be ended any more.
+        let gone = places.remove(2).number;
+        agent.end([gone], ENDED);
+        assert!(agent.ended.borrow().is_empty());
+        places.push(take("Dora").await.ok().unwrap());
+        assert_eq!(names(&agent), ["Anna", "Ben", "Ben", "Dora"]);
+    }
+
+    #[tokio::test]
+    async fn the_note_names_all_who_are_connected() {
+        let backend = Backend::TestPattern {
+            people: 2,
+            answer: Answer::No,
+            input: mpsc::unbounded_channel().0,
+            tray: mpsc::unbounded_channel().0,
+            keyboard: Default::default(),
+            phone: Default::default(),
+        };
+        let agent = agent(backend);
+        let noted = async || {
+            agent.show_connected().await;
+            let note = agent.note.lock().await;
+            assert_eq!(note.shown.is_some(), !note.people.is_empty());
+            note.people.iter().map(|person| person.name.clone()).collect::<Vec<_>>()
+        };
+        let mut places = Vec::new();
+        for name in ["Anna", "Ben"] {
+            let mut place = Spot::claim(&agent, &offer(name)).ok().unwrap();
+            place.show(&Caller::new(name, name));
+            places.push(place);
+        }
+        assert_eq!(noted().await, ["Anna", "Ben"]);
+        places.remove(0);
+        assert_eq!(noted().await, ["Ben"]);
+        places.remove(0);
+        assert!(noted().await.is_empty());
+    }
+
+    #[test]
+    fn whoever_sees_that_nobody_is_connected_can_connect() {
+        let agent = agent(Backend::Native);
         let status = agent.door.status();
-        let mut active = Active::claim(&agent, "Anna").ok().unwrap();
-        active.show("Anna");
+        let mut active = Spot::claim(&agent, &offer("Anna")).ok().unwrap();
+        active.show(&Caller::new("Anna", "Anna"));
         std::thread::scope(|scope| {
             // Until this is free, nobody else can connect.
             let busy = lock(&agent.active);
             let ending = scope.spawn(|| drop(active));
             std::thread::sleep(Duration::from_millis(50));
-            assert!(status.borrow().connected.is_some());
+            assert!(!status.borrow().connected.is_empty());
             drop(busy);
             ending.join().unwrap();
         });
-        assert!(status.borrow().connected.is_none() && Active::claim(&agent, "Ben").is_ok());
+        assert!(status.borrow().connected.is_empty() && lock(&agent.active).is_empty());
     }
 }

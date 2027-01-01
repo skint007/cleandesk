@@ -119,6 +119,14 @@ impl Control {
         if self.holder.is_none() {
             return self.give(number);
         }
+        // Nobody has to ask themselves. Their other viewer can be one that has lost its connection, and does not answer.
+        if let Some(holder) = self.holder
+            && self.member(holder).is_some_and(|holder| holder.person == person)
+        {
+            self.give(number);
+            let to = self.member(number).map(|member| member.name.clone()).unwrap_or_default();
+            return self.tell(holder, NoControl::Given { to });
+        }
         if let Some((_, until)) = self.pauses.iter().find(|(other, until)| *other == person && *until > now) {
             let seconds = (*until - now).as_secs_f32().ceil() as u32;
             return self.tell(number, NoControl::TooSoon { seconds });
@@ -196,6 +204,11 @@ impl Control {
             _ => {}
         }
         !is_on || self.call == Some(number)
+    }
+
+    /// Whether somebody has a call, or is about to have one.
+    pub fn is_calling(&self) -> bool {
+        self.call.is_some()
     }
 
     /// Whether somebody else has a call, or is about to have one.
@@ -500,6 +513,21 @@ mod tests {
         // Those that are over are forgotten.
         test.after(60_000).take(CLEO);
         assert_eq!(test.control.pauses.len(), 1);
+    }
+
+    #[test]
+    fn nobody_has_to_ask_themselves() {
+        let mut test = Test::new();
+        // Anna connects again, while the computer does not know yet that she has lost the connection.
+        test.control.join(11, "id of Anna".into(), &Caller::new("Anna", ""), false);
+        test.take(BEN).take(11);
+        assert_eq!((test.holder(), test.waiting()), (Some(11), vec![]));
+        let given = Some(NoControl::Given { to: "Anna".into() });
+        assert_eq!((test.news(ANNA), test.news(BEN), test.news(11)), (given.clone(), given, None));
+        // Somebody else with that name has to ask.
+        test.control.join(12, "id of Eve".into(), &Caller::new("Anna", ""), false);
+        test.take(12);
+        assert_eq!((test.holder(), test.waiting()), (Some(11), vec![12]));
     }
 
     #[test]
