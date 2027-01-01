@@ -831,7 +831,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleandesk-agent"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-audio"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-chat"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cleandesk-proto",
  "egui",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-clipboard"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-files"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "cleandesk-proto",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-proto"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "getrandom",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-release"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-service"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-update"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "cleandesk-proto",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "cleandesk-viewer"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
