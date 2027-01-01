@@ -19,7 +19,7 @@ use cleandesk_proto::{
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event, join};
 use cleandesk_viewer::files::{Files, Status};
-use cleandesk_viewer::session::{Phase, Session};
+use cleandesk_viewer::session::{Phase, Session, Standing};
 use cleandesk_viewer::sound::Source;
 use cleandesk_viewer::voice::Line;
 use cleandesk_viewer::{Settings, Wake};
@@ -1601,6 +1601,11 @@ async fn one_of_several_controls_and_hands_over() {
         everyone.people.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         ["Admin", "Guest", "Cleo"]
     );
+    // They can call themselves anything, so the names that the server knows are there too.
+    assert_eq!(
+        everyone.people.iter().map(|p| p.viewer.as_deref()).collect::<Vec<_>>(),
+        [Some("admin"), Some("guest"), Some("cleo")]
+    );
     assert_eq!((everyone.you, guest.everyone().you), (everyone.people[0].number, everyone.people[1].number));
     let colors: Vec<_> = everyone.people.iter().map(|person| person.color).collect();
     assert_eq!(colors, MarkColor::ALL[..3]);
@@ -1629,8 +1634,12 @@ async fn one_of_several_controls_and_hands_over() {
     until("too soon", || matches!(cleo.take_no_control(), Some(NoControl::TooSoon { .. }))).await;
     admin.control(ControlWish::Take);
     sees(Some("Guest"), &["Admin"]).await;
+    assert!(matches!(admin.standing(), Standing::Waits(request) if request.takes_over));
     answer(&guest, true).await;
     sees(Some("Admin"), &[]).await;
+    // Whoever hands over is not told why they do not have it any more.
+    until("the end", || guest.standing() == Standing::Nothing).await;
+    assert!(guest.take_no_control().is_none() && admin.standing() == Standing::Controls);
     guest.input().send(key(keys::A, true)).unwrap();
     admin.input().send(key(keys::ENTER, true)).unwrap();
     assert_eq!(next_input(&mut world).await, key(keys::A, false));
@@ -1652,6 +1661,37 @@ async fn one_of_several_controls_and_hands_over() {
     guest.control(ControlWish::GiveUp);
     until("nobody", || cleo.everyone().controls.is_none()).await;
     take_control(&cleo).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_an_old_request_does_not_count_for_a_new_one() {
+    let world = world_for(3, Access::Unattended, Answer::No).await;
+    let [admin, guest, cleo] = three(&world).await;
+    take_control(&guest).await;
+    for asks in [&admin, &cleo] {
+        let request = async |session: &Session| {
+            until("a request", || session.everyone().requests.len() == 1).await;
+            session.everyone().requests[0].number
+        };
+        asks.control(ControlWish::Take);
+        let number = request(&guest).await;
+        assert!(matches!(asks.standing(), Standing::Waits(_)));
+        // All at the same moment: a no, somebody who cancels and asks again, and control that gets free.
+        guest.control(ControlWish::Answer { request: number, hand_over: false });
+        guest.control(ControlWish::GiveUp);
+        asks.control(ControlWish::GiveUp);
+        asks.control(ControlWish::Take);
+        // It is never about the first one. They get it, unless it was not free yet when they asked again.
+        until("an answer", || asks.standing() != Standing::Unknown).await;
+        match asks.take_no_control() {
+            None => assert!(matches!(asks.standing(), Standing::Controls)),
+            Some(NoControl::TooSoon { .. }) => assert_eq!(asks.standing(), Standing::Nothing),
+            Some(other) => panic!("{other:?}"),
+        }
+        asks.control(ControlWish::GiveUp);
+        until("free", || guest.everyone().controls.is_none() && asks.standing() == Standing::Nothing).await;
+        take_control(&guest).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

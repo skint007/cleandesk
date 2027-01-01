@@ -9,6 +9,8 @@ use std::time::Duration;
 use cleandesk_proto::{ControlRequest, Everyone, MarkColor, NoControl, Participant, PersonId};
 use tokio::time::Instant;
 
+use crate::desktop::Caller;
+
 /// How long whoever has control can take to answer.
 pub(crate) const ANSWER_TIME: Duration = Duration::from_secs(10);
 /// How long someone cannot ask again after a no, or after no answer.
@@ -62,7 +64,11 @@ struct Member {
     number: u64,
     person: PersonId,
     name: String,
+    /// The name that the server knows, see [`Caller::viewer`].
+    viewer: Option<String>,
     color: MarkColor,
+    /// How many times they have said what they want.
+    wishes: u64,
     /// Gets control if nobody answers.
     takes_over: bool,
     /// Why they do not have control, until they were told. Only the newest matters.
@@ -78,12 +84,20 @@ struct Request {
 
 impl Control {
     /// `number` is the one of the session. Returns what color they get.
-    pub fn join(&mut self, number: u64, person: PersonId, name: String, takes_over: bool) -> MarkColor {
+    pub fn join(&mut self, number: u64, person: PersonId, caller: &Caller, takes_over: bool) -> MarkColor {
         let uses = |color: &MarkColor| self.people.iter().filter(|member| member.color == *color).count();
         // The first one that is free, if there is one.
         let color = MarkColor::ALL.into_iter().min_by_key(uses).unwrap_or_default();
-        self.people.push(Member { number, person, name, color, takes_over, news: None });
+        let (name, viewer) = (caller.who().to_owned(), caller.viewer().map(str::to_owned));
+        self.people.push(Member { number, person, name, viewer, color, wishes: 0, takes_over, news: None });
         color
+    }
+
+    /// Counts what someone wants, so that their viewer can tell which state is the answer to that.
+    pub fn hear(&mut self, number: u64) {
+        if let Some(member) = self.people.iter_mut().find(|member| member.number == number) {
+            member.wishes += 1;
+        }
     }
 
     pub fn leave(&mut self, number: u64, now: Instant) {
@@ -213,9 +227,10 @@ impl Control {
     /// What the one with this number has to know.
     pub fn everyone(&self, you: u64, now: Instant) -> Everyone {
         let people = self.people.iter();
-        let people = people.map(|Member { number, name, color, .. }| Participant {
+        let people = people.map(|Member { number, name, viewer, color, .. }| Participant {
             number: *number,
             name: name.clone(),
+            viewer: viewer.clone(),
             color: *color,
         });
         let requests = self.requests.iter().map(|request| ControlRequest {
@@ -230,6 +245,7 @@ impl Control {
             controls: self.holder,
             requests: requests.collect(),
             call: self.call,
+            wishes: self.member(you).map_or(0, |member| member.wishes),
         }
     }
 
@@ -294,7 +310,7 @@ mod tests {
         fn new() -> Self {
             let mut test = Self { control: Control::default(), now: Instant::now() };
             for (number, name) in [(ANNA, "Anna"), (BEN, "Ben"), (CLEO, "Cleo"), (DORA, "Dora")] {
-                test.control.join(number, format!("id of {name}"), name.into(), number == DORA);
+                test.control.join(number, format!("id of {name}"), &Caller::new(name, ""), number == DORA);
             }
             test.take(ANNA);
             test
@@ -451,7 +467,7 @@ mod tests {
             assert_eq!(test.news(number), Some(NoControl::TooSoon { seconds: 20 }));
             // Connecting again does not help, and neither does a second viewer.
             let person = test.control.member(number).unwrap().person.clone();
-            test.control.join(number + 10, person, "other".into(), false);
+            test.control.join(number + 10, person, &Caller::new("other", ""), false);
             test.take(number + 10);
             assert!(test.waiting().is_empty());
             test.after(20_000).take(number + 10);
@@ -537,9 +553,9 @@ mod tests {
         assert_eq!(colors(&test), MarkColor::ALL);
         // The one that gets free is used again.
         test.control.leave(BEN, test.now);
-        test.control.join(5, "e".into(), "Emma".into(), false);
+        test.control.join(5, "e".into(), &Caller::new("Emma", ""), false);
         assert_eq!(colors(&test), [0, 2, 3, 1].map(|index| MarkColor::ALL[index]));
-        test.control.join(6, "f".into(), "Finn".into(), false);
+        test.control.join(6, "f".into(), &Caller::new("Finn", ""), false);
         assert_eq!(colors(&test).len(), 5);
     }
 
@@ -549,7 +565,11 @@ mod tests {
         test.take(BEN).after(4000).take(DORA);
         let everyone = test.control.everyone(CLEO, test.now);
         assert_eq!((everyone.you, everyone.controls), (CLEO, Some(ANNA)));
-        assert_eq!(everyone.people[1].name, "Ben");
+        // Somebody else could call themselves Ben, so the name that the server knows is there too.
+        assert_eq!(
+            (everyone.people[1].name.as_str(), everyone.people[1].viewer.as_deref()),
+            ("Ben", Some(""))
+        );
         let requests: Vec<_> = everyone.requests.iter().map(|r| (r.by, r.left, r.takes_over)).collect();
         assert_eq!(requests, [(BEN, 6000, false), (DORA, 10_000, true)]);
     }

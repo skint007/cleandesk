@@ -9,11 +9,13 @@ use eframe::egui::{
     vec2,
 };
 
-use cleandesk_proto::{InputLock, Lockable, Mark, MarkColor, Shape};
+use cleandesk_proto::{Everyone, InputLock, Lockable, Mark, MarkColor, Participant, Shape};
 
 use crate::drawing::{Pen, Tool};
 use crate::icons::{self, Icon};
+use crate::people::{self, avatar, other_in_control};
 use crate::session::Screens;
+use crate::widgets::rgb;
 
 /// How long the pointer has to rest at the edge. The other computer has things up there too, and moving
 /// past must not cover them.
@@ -30,21 +32,21 @@ const EDGE_IN_WINDOW: f32 = 12.0;
 
 const HEIGHT: f32 = 34.0;
 const ICON: f32 = 20.0;
-const BACKGROUND: Color32 = Color32::from_rgb(27, 30, 35);
-const OUTLINE: Color32 = Color32::from_rgb(58, 63, 72);
+pub(crate) const BACKGROUND: Color32 = Color32::from_rgb(27, 30, 35);
+pub(crate) const OUTLINE: Color32 = Color32::from_rgb(58, 63, 72);
 const TEXT: Color32 = Color32::from_rgb(228, 231, 235);
 const DIMMED: Color32 = Color32::from_rgb(139, 146, 156);
 const HOVERED: Color32 = Color32::from_rgb(52, 57, 66);
 const ON: Color32 = Color32::from_rgb(39, 67, 100);
-const VIEWING: Color32 = Color32::from_rgb(29, 98, 184);
+pub(crate) const VIEWING: Color32 = Color32::from_rgb(29, 98, 184);
 const POINTING: Color32 = Color32::from_rgb(122, 79, 192);
-const CONTROLLING: Color32 = Color32::from_rgb(184, 95, 23);
+pub(crate) const CONTROLLING: Color32 = Color32::from_rgb(184, 95, 23);
 const PAUSED: Color32 = Color32::from_rgb(242, 184, 75);
 const UNREAD: Color32 = Color32::from_rgb(90, 165, 255);
 const LEAVING: Color32 = Color32::from_rgb(168, 50, 45);
 
 /// What the user's mouse and keyboard do to the other computer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Mode {
     /// Nothing.
     Viewing,
@@ -173,6 +175,10 @@ pub(crate) struct Status<'a> {
     /// There is a picture. Before that, all one can do is leave.
     pub active: bool,
     pub mode: Mode,
+    /// They want to control, but somebody else still does.
+    pub asking: bool,
+    /// Who is connected to the other computer.
+    pub everyone: &'a Everyone,
     pub fullscreen: bool,
     pub screens: &'a Screens,
     pub show_files: bool,
@@ -188,8 +194,21 @@ pub(crate) struct Status<'a> {
     pub volume: f32,
     /// Of the other computer's own keyboard and mouse, once it is known.
     pub lock: Option<InputLock>,
-    /// Of the user's own pointer and drawings there.
-    pub color: MarkColor,
+}
+
+impl Status<'_> {
+    fn controls(&self) -> bool {
+        self.mode == Mode::Controlling && !self.asking
+    }
+
+    /// When something works that needs control, for the end of a sentence. Empty if it does now.
+    fn later(&self) -> String {
+        match other_in_control(self.everyone) {
+            _ if self.controls() => String::new(),
+            Some(other) => format!(" once {} hands over control to you", people::name(other)),
+            None => " once you take control".to_owned(),
+        }
+    }
 }
 
 pub(crate) enum Action {
@@ -200,6 +219,8 @@ pub(crate) enum Action {
     ToggleSound,
     /// Start a call, or end it.
     ToggleCall,
+    /// They want something that needs control.
+    Refused,
     SetVolume(f32),
     SetMode(Mode),
     SelectScreen(usize),
@@ -220,6 +241,8 @@ pub(crate) struct Bar {
     full_width: f32,
     compact_width: f32,
     middle: f32,
+    /// How many people are connected.
+    people: usize,
     /// Open at least until then.
     introduced: Instant,
 }
@@ -234,6 +257,7 @@ impl Bar {
             full_width: 0.0,
             compact_width: 0.0,
             middle: 0.0,
+            people: 0,
             introduced: Instant::now(),
         }
     }
@@ -241,6 +265,11 @@ impl Bar {
     /// Shows it for a moment, so that the user knows that it is there.
     pub fn introduce(&mut self, time: Duration) {
         self.introduced = self.introduced.max(Instant::now() + time);
+    }
+
+    /// How high it is, also while it is hidden.
+    pub fn height(&self) -> f32 {
+        self.size.y
     }
 
     /// Shows it over `picture`, which is where the other computer's screen goes.
@@ -287,7 +316,9 @@ impl Bar {
         }
         let shown = ctx.animate_bool_with_time(egui::Id::unique("bar"), self.visibility.open, 0.15);
         if status.active && shown < 1.0 {
-            paint_line(ctx, picture, status.mode.color(), status.unread);
+            // They still only watch while they wait.
+            let mode = if status.asking { Mode::Viewing } else { status.mode };
+            paint_line(ctx, picture, mode.color(), status.unread);
         }
         if shown == 0.0 {
             return None;
@@ -303,7 +334,16 @@ impl Bar {
         };
         let area =
             floating(ctx, "session bar", top, |ui| contents(ui, status, options, fit, window.width() - 16.0));
-        self.size = area.response.rect.size();
+        let before = std::mem::replace(&mut self.size, area.response.rect.size());
+        let people = status.everyone.people.len();
+        if std::mem::replace(&mut self.people, people) != people {
+            // Everything can fit now, or not any more.
+            (self.full_width, self.compact_width) = (0.0, 0.0);
+            if in_use {
+                // Somebody has come or left. The right end stays where it is, because it has the button that disconnects.
+                self.middle -= (self.size.x - before.x) / 2.0;
+            }
+        }
         match fit {
             Fit::Full => self.full_width = self.size.x,
             Fit::Compact => self.compact_width = self.size.x,
@@ -313,7 +353,8 @@ impl Bar {
         if status.active && status.mode == Mode::Pointing {
             let two_rows = self.full_tools > window.width();
             let below = row(self.middle, self.tools, top.y + self.size.y).center_top();
-            let tools = floating(ctx, "session tools", below, |ui| tools(ui, pen, status.color, two_rows));
+            let tools =
+                floating(ctx, "session tools", below, |ui| tools(ui, pen, status.everyone.color(), two_rows));
             action = action.or(tools.inner);
             self.tools = tools.response.rect.size();
             if !two_rows {
@@ -375,7 +416,7 @@ fn floating<R>(
 /// frame. With a quick movement that can be a button of the bar, although the click was on the other computer's
 /// screen, or the other way around. This goes by the buttons that the user saw when it happened.
 #[derive(Clone, Default)]
-struct Clicks {
+pub(crate) struct Clicks {
     /// The buttons that are visible, and those that will be with this frame.
     visible: Vec<Button>,
     next: Vec<Button>,
@@ -429,7 +470,7 @@ impl Clicks {
     }
 
     /// Says where a button is now, and returns whether it was clicked. Each one needs its own name.
-    fn on(name: impl Hash + Debug, response: &Response) -> bool {
+    pub fn on(name: impl Hash + Debug, response: &Response) -> bool {
         let id = egui::Id::unique(name);
         let button = Button { id, layer: response.layer_id, area: response.rect };
         Self::with(&response.ctx, |clicks| {
@@ -496,10 +537,6 @@ fn own_color(ui: &mut Ui, color: MarkColor) {
     response.on_hover_text(&tip);
 }
 
-fn rgb([r, g, b]: [u8; 3]) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-
 /// Says what the mode is while the bar is hidden, and whether there is something to read.
 fn paint_line(ctx: &egui::Context, picture: Rect, color: Color32, unread: bool) {
     let width = (picture.width() * 0.19).clamp(100.0, 220.0);
@@ -532,7 +569,12 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit, room:
     }
     if fit == Fit::TwoRows {
         let rows = ui.vertical(|ui| {
-            let mode = ui.horizontal(|ui| mode_switch(ui, status.mode, true)).inner;
+            let mode = ui.horizontal(|ui| {
+                let mode = mode_switch(ui, status, true);
+                people_button(ui, status.everyone);
+                mode
+            });
+            let mode = mode.inner;
             // And more than one row for the rest, if it has to be.
             ui.set_max_width(room);
             let action = ui.horizontal_wrapped(|ui| buttons(ui, status, options)).inner;
@@ -540,7 +582,8 @@ fn contents(ui: &mut Ui, status: &Status, options: &mut Options, fit: Fit, room:
         });
         return rows.inner;
     }
-    let mode = mode_switch(ui, status.mode, fit == Fit::Compact);
+    let mode = mode_switch(ui, status, fit == Fit::Compact);
+    people_button(ui, status.everyone);
     separator(ui);
     let action = buttons(ui, status, options);
     mode.map(Action::SetMode).or(action)
@@ -551,7 +594,7 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
     let mut action = None;
     if status.active {
         if status.screens.all.len() > 1
-            && let Some(screen) = screen_list(ui, status.screens)
+            && let Some(screen) = screen_list(ui, status)
         {
             action = Some(Action::SelectScreen(screen));
         }
@@ -561,18 +604,11 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         if Clicks::on("chat", &chat_button(ui, status)) {
             action = Some(Action::ToggleChat);
         }
-        let (look, tip) = if status.call {
-            (Look::On, "Call: hang up")
-        } else {
-            (Look::Plain, "Call: talk to the other person, if they want to")
-        };
-        if Clicks::on("call", &button(ui, icons::PHONE, look, tip)) {
-            action = Some(Action::ToggleCall);
-        }
+        action = call_button(ui, status).or(action);
         action = sound_buttons(ui, status).or(action);
-        toggles(ui, status.mode == Mode::Controlling, options);
+        toggles(ui, status, options);
         if let Some(lock) = &status.lock
-            && Clicks::on("lock", &lock_button(ui, lock, status.mode == Mode::Controlling))
+            && Clicks::on("lock", &lock_button(ui, lock, status))
         {
             action = Some(Action::LockInput(!lock.locked));
         }
@@ -598,8 +634,8 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
 }
 
 /// Clipboard and shortcuts. They only work while controlling, but can be changed before that.
-fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
-    let later = if controlling { "" } else { " once you take control" };
+fn toggles(ui: &mut Ui, status: &Status, options: &mut Options) {
+    let (controlling, later) = (status.controls(), status.later());
     let look = |on| match (on, controlling) {
         (true, true) => Look::On,
         (true, false) => Look::Dimmed,
@@ -635,7 +671,7 @@ fn toggles(ui: &mut Ui, controlling: bool, options: &mut Options) {
 }
 
 /// Says how things are there, also if locking is not possible. A click then still asks for it, because that can change.
-fn lock_button(ui: &mut Ui, lock: &InputLock, controlling: bool) -> Response {
+fn lock_button(ui: &mut Ui, lock: &InputLock, status: &Status) -> Response {
     let (what, but) = match &lock.can {
         Lockable::KeyboardAndMouse => ("keyboard and mouse", String::new()),
         Lockable::OnlyMouse(why) => ("mouse", format!(". Its keyboard keeps working: {why}")),
@@ -644,13 +680,14 @@ fn lock_button(ui: &mut Ui, lock: &InputLock, controlling: bool) -> Response {
             return button(ui, icons::LOCK, Look::Off, &tip);
         }
     };
-    let (look, tip) = match (lock.locked, controlling) {
-        (true, _) => (Look::On, format!("Lock: only you can use the other computer's {what}{but}")),
+    let later = status.later();
+    let (look, tip) = match (lock.locked, status.controls()) {
+        (true, true) => (Look::On, format!("Lock: only you can use the other computer's {what}{but}")),
+        (true, false) => (Look::Dimmed, format!("Lock: the other computer's own {what} is turned off{but}")),
         (false, true) => (Look::Plain, format!("Lock: turn off the other computer's own {what}{but}")),
-        (false, false) => (
-            Look::Dimmed,
-            format!("Lock: turn off the other computer's own {what} once you take control{but}"),
-        ),
+        (false, false) => {
+            (Look::Dimmed, format!("Lock: turn off the other computer's own {what}{later}{but}"))
+        }
     };
     button(ui, icons::LOCK, look, &tip)
 }
@@ -715,12 +752,22 @@ fn narrow_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
     response.on_hover_text(tip)
 }
 
-fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {
+fn screen_list(ui: &mut Ui, status: &Status) -> Option<usize> {
+    let screens = status.screens;
+    let number = |ui: &Ui, button: &Response, color| {
+        let middle = button.rect.center() - vec2(0.0, 2.0);
+        let font = egui::FontId::proportional(10.0);
+        ui.painter().text(middle, Align2::CENTER_CENTER, screens.selected + 1, font, color);
+    };
+    if let Some(other) = other_in_control(status.everyone) {
+        let tip = format!("Screens: everybody sees the one that {} chooses", people::name(other));
+        let button = button(ui, icons::SCREEN, Look::Dimmed, &tip);
+        number(ui, &button, DIMMED);
+        return None;
+    }
     let tip = format!("Choose a screen (showing {} of {})", screens.selected + 1, screens.all.len());
     let button = button(ui, icons::SCREEN, Look::Plain, &tip);
-    let middle = button.rect.center() - vec2(0.0, 2.0);
-    let font = egui::FontId::proportional(10.0);
-    ui.painter().text(middle, Align2::CENTER_CENTER, screens.selected + 1, font, TEXT);
+    number(ui, &button, TEXT);
     let mut chosen = None;
     let toggle = Clicks::on("screens", &button).then_some(egui::SetOpenCommand::Toggle);
     Popup::menu(&button).open_memory(toggle).gap(8.0).show(|ui| {
@@ -736,21 +783,81 @@ fn screen_list(ui: &mut Ui, screens: &Screens) -> Option<usize> {
     chosen
 }
 
+/// Who is connected, with a list of their names. Only there if the user is not alone.
+fn people_button(ui: &mut Ui, everyone: &Everyone) {
+    /// More would take too much room.
+    const MOST: usize = 4;
+    const STEP: f32 = 23.0;
+    let people = &everyone.people;
+    if people.len() < 2 {
+        return;
+    }
+    let more = people.len().saturating_sub(MOST);
+    let more_width = if more > 0 { 22.0 } else { 0.0 };
+    let width = 18.0 + STEP * people.len().min(MOST) as f32 + more_width;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
+    let fill = if response.hovered() { HOVERED } else { BACKGROUND };
+    ui.painter().rect_filled(rect, 7.0, fill);
+    let center = |index: usize| rect.left_center() + vec2(18.0 + STEP * index as f32, 0.0);
+    let controls = |person: &Participant| everyone.controls == Some(person.number);
+    let shown = || people.iter().take(MOST).enumerate();
+    // Whoever controls comes last, so that nobody covers the arrow.
+    for (index, person) in shown().filter(|(_, person)| !controls(person)) {
+        avatar(ui.painter(), center(index), 11.0, person, false, fill);
+    }
+    for (index, person) in shown().filter(|(_, person)| controls(person)) {
+        avatar(ui.painter(), center(index), 11.0, person, true, fill);
+    }
+    if more > 0 {
+        let font = egui::FontId::proportional(13.0);
+        ui.painter().text(center(MOST), Align2::CENTER_CENTER, format!("+{more}"), font, TEXT);
+    }
+    let tip = people::summary(everyone);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+    let toggle = Clicks::on("people", &response).then_some(egui::SetOpenCommand::Toggle);
+    Popup::menu(&response)
+        .open_memory(toggle)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(8.0)
+        .show(|ui| people::list(ui, everyone));
+    response.on_hover_text(tip);
+}
+
+fn call_button(ui: &mut Ui, status: &Status) -> Option<Action> {
+    let Everyone { you, call, .. } = status.everyone;
+    let other = call.filter(|number| number != you).and_then(|number| people::find(status.everyone, number));
+    let (look, tip, action) = if status.call {
+        (Look::On, "Call: hang up".to_owned(), Action::ToggleCall)
+    } else if !status.controls() {
+        let tip = format!("Call: talk to the other person{}", status.later());
+        (Look::Dimmed, tip, Action::Refused)
+    } else if let Some(other) = other {
+        // The other computer says the same if they try it anyway.
+        let tip = format!("Call: {} is talking to the other person already", people::name(other));
+        (Look::Dimmed, tip, Action::ToggleCall)
+    } else {
+        (Look::Plain, "Call: talk to the other person, if they want to".to_owned(), Action::ToggleCall)
+    };
+    Clicks::on("call", &button(ui, icons::PHONE, look, &tip)).then_some(action)
+}
+
 /// Returns the mode that the user has chosen, if it is another one.
-fn mode_switch(ui: &mut Ui, current: Mode, compact: bool) -> Option<Mode> {
+fn mode_switch(ui: &mut Ui, status: &Status, compact: bool) -> Option<Mode> {
     let frame = egui::Frame::new().fill(Color32::from_rgb(16, 18, 21)).corner_radius(8.0).inner_margin(2.0);
     frame
-        .show(ui, |ui| {
-            Mode::ALL.into_iter().filter(|mode| mode_button(ui, *mode, *mode == current, compact)).last()
-        })
+        .show(ui, |ui| Mode::ALL.into_iter().filter(|mode| mode_button(ui, *mode, status, compact)).last())
         .inner
 }
 
 /// One part of the switch, which has a label only while it is on. Returns whether it was turned on.
-fn mode_button(ui: &mut Ui, mode: Mode, on: bool, compact: bool) -> bool {
+fn mode_button(ui: &mut Ui, mode: Mode, status: &Status, compact: bool) -> bool {
+    let (on, is_asking) = (status.mode == mode, status.asking && mode == Mode::Controlling);
+    let other = other_in_control(status.everyone).map(people::name);
+    let (ask, wait);
     let (icon, name, tip, tip_on) = match mode {
         Mode::Viewing => {
-            (icons::EYE, "Viewing", "Only view", "Your mouse and keyboard do nothing on the other computer")
+            let tip = if status.asking { "Cancel, and only view" } else { "Only view" };
+            (icons::EYE, "Viewing", tip, "Your mouse and keyboard do nothing on the other computer")
         }
         Mode::Pointing => (
             icons::HERE,
@@ -758,6 +865,11 @@ fn mode_button(ui: &mut Ui, mode: Mode, on: bool, compact: bool) -> bool {
             "Point and draw",
             "The other person sees your pointer and what you draw. Nothing gets clicked.",
         ),
+        Mode::Controlling if let Some(other) = &other => {
+            ask = format!("Ask {other} for control");
+            wait = format!("Waiting for {other} to hand over control");
+            (icons::POINTER, if is_asking { "Asking" } else { "Controlling" }, ask.as_str(), wait.as_str())
+        }
         Mode::Controlling => (
             icons::POINTER,
             "Controlling",
@@ -770,6 +882,7 @@ fn mode_button(ui: &mut Ui, mode: Mode, on: bool, compact: bool) -> bool {
     let width = ICON + 16.0 + label.as_ref().map_or(0.0, |label| label.size().x + 9.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT - 4.0), Sense::click());
     let fill = match (on, response.hovered()) {
+        (true, _) if is_asking => HOVERED,
         (true, _) => mode.color(),
         (false, true) => HOVERED,
         (false, false) => Color32::TRANSPARENT,
@@ -783,7 +896,7 @@ fn mode_button(ui: &mut Ui, mode: Mode, on: bool, compact: bool) -> bool {
         ui.painter().galley(at, label, Color32::WHITE);
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
-    let clicked = Clicks::on(name, &response) && !on;
+    let clicked = Clicks::on(mode, &response) && !on;
     response.on_hover_text(if on { tip_on } else { tip });
     clicked
 }

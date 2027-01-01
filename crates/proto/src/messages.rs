@@ -426,7 +426,7 @@ pub enum AgentToViewer {
     /// Who is connected, and who controls. Sent at the start and after every change.
     Everyone(Everyone),
     /// Why the receiver does not have control, or not any more. Not sent if they have given it back or handed it over
-    /// themselves.
+    /// themselves. It belongs to the next [`Self::Everyone`], which always follows.
     NoControl(NoControl),
     /// The session is over; the connection closes after this.
     Ended(String),
@@ -445,6 +445,8 @@ pub struct Everyone {
     pub requests: Vec<ControlRequest>,
     /// The number of who has a call with the person at the computer, or is about to have one.
     pub call: Option<u64>,
+    /// How many [`ViewerToAgent::Control`] of the receiver this knows about. Whatever it says is older than the others.
+    pub wishes: u64,
 }
 
 impl Everyone {
@@ -465,6 +467,8 @@ pub struct Participant {
     pub number: u64,
     /// What they call themselves, or the name of their viewer. Nothing may depend on it being true.
     pub name: String,
+    /// The name of their viewer, which the server vouches for, if it is another one.
+    pub viewer: Option<String>,
     /// Nobody else who is connected has the same, unless there are more people than colors.
     pub color: MarkColor,
 }
