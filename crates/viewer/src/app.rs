@@ -969,8 +969,8 @@ impl Remote {
                         self.explain_mode(ui, rect, &everyone, &free);
                     }
                     self.welcome_control(ui, rect);
-                    self.notes.paint(ui, area, Instant::now());
-                    self.chat.paint_preview(ui, area, &self.name);
+                    let free = self.chat.paint_preview(ui, area, &self.name);
+                    self.notes.paint(ui, free, Instant::now());
                     self.explain_silence(ui, rect);
                     self.explain_lock(ui, rect);
                 }

@@ -84,7 +84,7 @@ use sound::Sound;
 pub use test_pattern::{Button, OwnKeyboard, OwnPhone};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tray::Tray;
+use tray::{Connected, Tray};
 
 use crate::window::Missing;
 use crate::{call, chat};
@@ -127,9 +127,28 @@ impl Caller {
         self.name.as_ref().map(|_| format!("Connecting from {}", self.viewer))
     }
 
-    pub fn announcement(&self) -> String {
-        format!("{} is connected to this computer", self.who())
+    /// For the tray and everything else that says who is connected.
+    pub(crate) fn connected(&self, session: u64) -> Connected {
+        Connected { session, name: self.who().to_owned(), viewer: self.viewer.clone() }
     }
+}
+
+/// Says who is connected. Each name has its own line, because it can have a comma in it.
+pub(crate) fn announcement(people: &[Connected]) -> String {
+    match people {
+        [person] => format!("{} is connected to this computer", person.name),
+        _ => {
+            let names = people.iter().map(|person| format!("\n{}", person.name));
+            format!("{} people are connected to this computer:{}", people.len(), names.collect::<String>())
+        }
+    }
+}
+
+/// What is below the question whether to let `caller` in, where these are connected already.
+fn small_print(caller: &Caller, others: &[Connected]) -> Option<String> {
+    let others = others.iter().map(|other| format!("{} is connected already", other.name));
+    let lines: Vec<_> = caller.origin().into_iter().chain(others).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Something that needs a yes from whoever is at the computer.
@@ -149,11 +168,23 @@ pub(crate) struct Question {
 }
 
 impl Question {
-    /// Before the agent ends together with the session of whoever is connected. They could be the one who has clicked
-    /// on "Quit", by accident.
-    pub fn quit(name: &str) -> Self {
+    /// Before the agent ends together with the sessions of those who are connected. One of them could have clicked on
+    /// "Quit", by accident.
+    pub fn quit(people: &[Connected]) -> Self {
+        let text = match people {
+            [person] => {
+                let name = &person.name;
+                format!("{name} is connected to this computer. Quit CleanDesk and end the session?")
+            }
+            _ => {
+                let count = people.len();
+                format!(
+                    "{count} people are connected to this computer. Quit CleanDesk and end their sessions?"
+                )
+            }
+        };
         Self {
-            text: format!("{name} is connected to this computer. Quit CleanDesk and end the session?"),
+            text,
             origin: None,
             no: "Cancel",
             yes: "Quit",
@@ -270,18 +301,23 @@ impl Frame {
     }
 }
 
-/// Asks again if the yes comes so quickly that nobody can have read the question. It can appear just where someone is about
-/// to click.
-async fn deliberately<F: Future<Output = Result<bool>>>(ask: impl Fn() -> F) -> Result<bool> {
+/// Asks again if any other answer than `no` comes so quickly that nobody can have read the question. It can appear just
+/// where someone is about to click, also because they have answered the one before.
+async fn deliberately<T: PartialEq, F: Future<Output = Result<T>>>(no: T, ask: impl Fn() -> F) -> Result<T> {
     const TOO_SOON: Duration = Duration::from_secs(1);
     loop {
         let asked = Instant::now();
-        let is_yes = ask().await?;
-        if !is_yes || asked.elapsed() >= TOO_SOON {
-            return Ok(is_yes);
+        let answer = ask().await?;
+        if answer == no || asked.elapsed() >= TOO_SOON {
+            return Ok(answer);
         }
     }
 }
+
+/// How many people can be connected at once. Each one costs about a quarter of a processor core with a large screen that
+/// changes all the time, and has a color of their own, of which there are as many. The windows in the corner of the screen
+/// leave room for a note with that many names.
+pub const MOST_PEOPLE: usize = 4;
 
 #[derive(Clone)]
 pub enum Backend {
@@ -312,10 +348,10 @@ impl Backend {
         }
     }
 
-    /// How many people can be connected at once. Only tests have more than one so far.
+    /// Usually [`MOST_PEOPLE`].
     pub(crate) fn most_people(&self) -> usize {
         match self {
-            Self::Native => 1,
+            Self::Native => MOST_PEOPLE,
             Self::TestPattern { people, .. } => *people,
         }
     }
@@ -341,18 +377,21 @@ impl Backend {
         matches!(self, Self::Native) && viewer::find().is_some()
     }
 
-    /// Asks whoever is at the computer to let `caller` in.
-    pub async fn ask(&self, caller: &Caller) -> Result<Answer> {
+    /// Asks whoever is at the computer to let `caller` in, where these are connected already.
+    pub(crate) async fn ask(&self, caller: &Caller, others: &[Connected]) -> Result<Answer> {
         match self {
-            Self::Native => native::ask(caller).await,
+            Self::Native => {
+                let ask = || native::ask(caller.question(), small_print(caller, others));
+                deliberately(Answer::No, ask).await
+            }
             Self::TestPattern { answer, .. } => Ok(*answer),
         }
     }
 
-    /// Asks whether to quit although someone with this name is connected.
-    pub(crate) async fn confirm_quit(&self, name: &str) -> Result<bool> {
+    /// Asks whether to quit although these are connected.
+    pub(crate) async fn confirm_quit(&self, people: &[Connected]) -> Result<bool> {
         match self {
-            Self::Native => native::confirm(Question::quit(name)).await,
+            Self::Native => deliberately(false, || native::confirm(Question::quit(people))).await,
             Self::TestPattern { answer, .. } => Ok(*answer != Answer::No),
         }
     }
@@ -360,7 +399,7 @@ impl Backend {
     /// Asks about the microphone. No answer means no, and dropping the result takes the question away.
     pub(crate) async fn confirm(&self, question: Question) -> Result<bool> {
         match self {
-            Self::Native => deliberately(|| native::confirm(question.clone())).await,
+            Self::Native => deliberately(false, || native::confirm(question.clone())).await,
             Self::TestPattern { phone, .. } => Ok(phone.ask(question).await),
         }
     }
@@ -387,10 +426,10 @@ impl Backend {
         }
     }
 
-    /// Shows that `caller` is connected until the returned value is dropped.
-    pub async fn announce(&self, caller: &Caller) -> Box<dyn Any + Send> {
+    /// Shows this small note until the returned value is dropped. A new one can be there before the one before is gone.
+    pub(crate) async fn announce(&self, text: String) -> Box<dyn Any + Send> {
         match self {
-            Self::Native => native::announce(caller).await,
+            Self::Native => native::announce(text).await,
             Self::TestPattern { .. } => Box::new(()),
         }
     }
@@ -407,7 +446,18 @@ mod tests {
         assert_eq!(named.origin().unwrap(), "Connecting from laptop");
         assert_eq!((named.viewer(), Caller::new("laptop", "laptop").viewer()), (Some("laptop"), None));
         let unnamed = Caller::new(" \u{202e}<\n>", "laptop");
-        assert_eq!(unnamed.announcement(), "laptop is connected to this computer");
+        let (named, unnamed_one) = (named.connected(7), unnamed.connected(8));
+        assert_eq!((named.name.as_str(), named.viewer.as_str()), ("Anna Lee", "laptop"));
+        let one = std::slice::from_ref(&unnamed_one);
+        assert_eq!(announcement(one), "laptop is connected to this computer");
+        assert!(Question::quit(one).text.starts_with("laptop is connected"));
+        let both = [named, unnamed_one];
+        assert_eq!(announcement(&both), "2 people are connected to this computer:\nAnna Lee\nlaptop");
+        assert!(Question::quit(&both).text.starts_with("2 people are connected"));
+        let ben = Caller::new("Ben", "phone");
+        assert_eq!(small_print(&ben, &[]).unwrap(), "Connecting from phone");
+        let all = "Connecting from phone\nAnna Lee is connected already\nlaptop is connected already";
+        assert_eq!(small_print(&ben, &both).unwrap(), all);
         assert_eq!((unnamed.origin(), unnamed.viewer()), (None, None));
         assert_eq!(Caller::new(&"x".repeat(100), "").who().len(), 40);
     }
@@ -425,10 +475,10 @@ mod tests {
                 }
             }
         };
-        assert!(deliberately(answers(true, &[10, 300, 1050])).await.unwrap());
+        assert!(deliberately(false, answers(true, &[10, 300, 1050])).await.unwrap());
         assert_eq!(times.replace(0), 3);
         // Nobody has to say no twice.
-        assert!(!deliberately(answers(false, &[10])).await.unwrap());
+        assert!(!deliberately(false, answers(false, &[10])).await.unwrap());
     }
 
     #[test]

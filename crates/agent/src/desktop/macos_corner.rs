@@ -9,8 +9,9 @@ use objc2_core_foundation::CGPoint;
 use tokio::runtime::Handle;
 use winit::raw_window_handle::HasWindowHandle;
 
-/// From the right edge, and from the bottom, where the note is that someone is connected.
-const MARGIN: (f64, f64) = (12.0, 52.0);
+/// From the right edge, and from the bottom, where the note is that names everybody who is connected. This leaves room for
+/// the largest one.
+const MARGIN: (f64, f64) = (12.0, 124.0);
 
 pub(crate) struct Corner;
 

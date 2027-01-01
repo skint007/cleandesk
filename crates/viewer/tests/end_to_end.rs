@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cleandesk_agent::desktop::tray::{Choice, Tray};
-use cleandesk_agent::desktop::{Answer, Backend, Button, OwnKeyboard, OwnPhone};
+use cleandesk_agent::desktop::{Answer, Backend, Button, MOST_PEOPLE, OwnKeyboard, OwnPhone};
 use cleandesk_audio::Incoming;
 use cleandesk_chat::State;
 use cleandesk_proto::net;
@@ -216,9 +216,16 @@ async fn tickets_and_sessions_are_exclusive() {
     let guessed = Session::open(address, Secret::generate(), String::new(), wake());
     ends_because(&guessed, "not valid").await;
 
-    let (address, fresh) = ticket(&mut directory, &device).await;
+    let mut admins = viewer(&world, &world.admin);
+    let (address, fresh) = ticket(&mut admins, &device).await;
     let second = Session::open(address, fresh, String::new(), wake());
     ends_because(&second, "guest is already connected").await;
+
+    // The place is their own. They can have lost the connection, and the computer does not know it yet.
+    let (address, fresh) = ticket(&mut directory, &device).await;
+    let again = Session::open(address, fresh, String::new(), wake());
+    until("a frame", || again.frames() > 0).await;
+    ends_because(&first, "connected again").await;
 }
 
 /// The number of connections that stay open out of many.
@@ -531,7 +538,7 @@ async fn nothing_stays_locked() {
     // The viewer is gone, and later someone at the computer ends the session.
     drop(session);
     for is_lost in [true, false] {
-        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+        until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
         let (address, next) = ticket(&mut directory, &device).await;
         let session = Session::open(address, next, String::new(), wake());
         until("a session without a lock", || session.lock().is_some_and(|lock| !lock.locked)).await;
@@ -541,12 +548,12 @@ async fn nothing_stays_locked() {
         if is_lost {
             drop(session);
         } else {
-            let number = world.tray.status.borrow().connected.clone().unwrap().0;
+            let number = world.tray.status.borrow().connected[0].session;
             world.tray.choices.send(Choice::Disconnect(number)).unwrap();
         }
         until("the end of the lock", || !keyboard.is_locked()).await;
     }
-    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
     let (address, next) = ticket(&mut directory, &device).await;
     let session = Session::open(address, next, String::new(), wake());
 
@@ -574,7 +581,7 @@ async fn nothing_stays_locked() {
 
     // Also not in another session.
     drop(session);
-    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
     let (address, next) = ticket(&mut directory, &device).await;
     let session = Session::open(address, next, String::new(), wake());
     take_control(&session).await;
@@ -783,7 +790,7 @@ async fn sound_needs_an_open_session() {
     .await;
 
     // Someone at the computer ends the session. The sound stops too, and its key is worth nothing any more.
-    let (number, _) = world.tray.status.borrow().connected.clone().unwrap();
+    let number = world.tray.status.borrow().connected[0].session;
     world.tray.choices.send(Choice::Disconnect(number)).unwrap();
     tokio::time::timeout(LIMIT, receiving).await.expect("goes on").unwrap();
     refused(&source).await;
@@ -834,7 +841,7 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     assert!(session.voice().is_none());
 
     // Whoever clicks on that in the tray can be the viewer. So the same question comes, and then the viewer is asked.
-    let number = world.tray.status.borrow().connected.clone().unwrap().0;
+    let number = world.tray.status.borrow().connected[0].session;
     world.tray.choices.send(Choice::Call(number)).unwrap();
     next_question(phone, 2).await;
     phone.answer(true);
@@ -980,7 +987,7 @@ async fn the_viewer_cannot_answer_for_the_other_side() {
         }
     }
     drop(session);
-    until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+    until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
 
     // A viewer that is not ours, and that tries to slip a click in between two questions.
     let (address, second) = ticket(&mut directory, &device).await;
@@ -1042,7 +1049,7 @@ async fn the_microphone_goes_off_with_the_session() {
     for (number, end) in
         ["the viewer is gone", "someone there ends it", "the line is lost"].into_iter().enumerate()
     {
-        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+        until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
         let (address, ticket) = ticket(&mut directory, &device).await;
         let session = Session::open(address, ticket, String::new(), wake());
         until("the session", || session.phase() == Phase::Active).await;
@@ -1056,7 +1063,7 @@ async fn the_microphone_goes_off_with_the_session() {
         match number {
             0 => drop(session),
             1 => {
-                let session = world.tray.status.borrow().connected.clone().unwrap().0;
+                let session = world.tray.status.borrow().connected[0].session;
                 world.tray.choices.send(Choice::Disconnect(session)).unwrap();
             }
             _ => {
@@ -1105,13 +1112,14 @@ async fn the_person_at_the_computer_decides() {
     let (address, first) = ticket(&mut directory, &device).await;
     let session = Session::open(address, first, "Anna".into(), wake());
     until("a frame", || session.frames() > 0).await;
-    let (number, name) = status().connected.unwrap();
-    assert_eq!(name, "Anna");
+    let person = status().connected.remove(0);
+    assert_eq!((person.name.as_str(), person.viewer.as_str()), ("Anna", "admin"));
+    let number = person.session;
     // From a menu that was opened during another session.
     choose(Choice::Disconnect(number + 1));
     choose(Choice::Disconnect(number));
     ends_because(&session, "ended at the computer").await;
-    until("nobody", || status().connected.is_none()).await;
+    until("nobody", || status().connected.is_empty()).await;
 
     // It also counts for someone who is just about to connect.
     let (address, waiting) = ticket(&mut directory, &device).await;
@@ -1179,7 +1187,7 @@ async fn quitting_ends_the_session_but_asks_first() {
             tokio::time::sleep(Duration::from_millis(1000)).await;
             assert!(!world.agent.is_finished() && !world.tray.status.borrow().closing);
             drop(session);
-            until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+            until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
             world.tray.choices.send(Choice::Quit).unwrap();
         } else {
             ends_because(&session, "ended at the computer").await;
@@ -1204,9 +1212,9 @@ async fn whoever_is_connected_cannot_be_let_in_for_good() {
 
     // As from a menu that was opened before. Ending the session comes after it, so it was handled by then.
     choose(Choice::Access(Access::Unattended));
-    choose(Choice::Disconnect(status().connected.unwrap().0));
+    choose(Choice::Disconnect(status().connected[0].session));
     ended(&session).await;
-    until("nobody", || status().connected.is_none()).await;
+    until("nobody", || status().connected.is_empty()).await;
     assert!(status().locked && !status().releasing);
 
     // Without anybody connected, it works.
@@ -1229,7 +1237,7 @@ async fn always_allowing_someone() {
         let session = Session::open(address, ticket, "The boss".into(), wake());
         until("a frame", || session.frames() > 0).await;
         drop(session);
-        until("nobody", || world.tray.status.borrow().connected.is_none()).await;
+        until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
     }
     visit(&world, &mut guest, &device).await;
     assert_eq!(allowed(&world).iter().map(|person| person.name.as_str()).collect::<Vec<_>>(), ["guest"]);
@@ -1303,7 +1311,7 @@ async fn asking_again_is_chosen_in_the_tray() {
     device_where(&mut guest, |d| !d.always_allowed).await;
     assert!(!matches!(session.phase(), Phase::Ended(_)));
     drop(session);
-    until("nobody", || status().connected.is_none()).await;
+    until("nobody", || status().connected.is_empty()).await;
     let session = Session::open(address, second, String::new(), wake());
     until("a frame", || session.frames() > 0).await;
     // It was asked, because the answer was "always" again.
@@ -1536,16 +1544,21 @@ async fn joining_a_newer_server_says_so() {
     assert!(error.is::<net::VersionMismatch>(), "{error:#}");
 }
 
+/// Starts a session of the one with this token, who calls themselves like this.
+async fn connect(world: &World, token: &Secret, name: &str) -> Session {
+    let mut directory = viewer(world, token);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    Session::open(address, ticket, name.into(), wake())
+}
+
 /// Three people who are connected to the same computer: an admin, a guest, and Cleo.
 async fn three(world: &World) -> [Session; 3] {
     let cleo = world.db.add_viewer("cleo", false).unwrap();
     world.db.share("cleo", "test pc", true).unwrap();
     let mut sessions = Vec::new();
     for (token, name) in [(&world.admin, "Admin"), (&world.guest, "Guest"), (&cleo, "Cleo")] {
-        let mut directory = viewer(world, token);
-        let device = device_where(&mut directory, |d| d.online).await;
-        let (address, ticket) = ticket(&mut directory, &device).await;
-        let session = Session::open(address, ticket, name.into(), wake());
+        let session = connect(world, token, name).await;
         until("a frame", || session.frames() > 0).await;
         sessions.push(session);
     }
@@ -1580,6 +1593,77 @@ async fn next_input(world: &mut World) -> InputEvent {
         }
     };
     tokio::time::timeout(LIMIT, next).await.expect("nothing happens there")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_people_at_one_computer() {
+    let mut world = world_for(MOST_PEOPLE, Access::Ask, Answer::Once).await;
+    let choose = |choice| world.tray.choices.send(choice).unwrap();
+    let connected = || -> Vec<_> {
+        let people = world.tray.status.borrow().connected.clone();
+        people.into_iter().map(|person| (person.name, person.viewer)).collect()
+    };
+    let is = |people: &[(&str, &str)]| {
+        connected() == people.iter().map(|&(name, viewer)| (name.into(), viewer.into())).collect::<Vec<_>>()
+    };
+    let add = |name: &str| {
+        let token = world.db.add_viewer(name, false).unwrap();
+        world.db.share(name, "test pc", true).unwrap();
+        token
+    };
+    let [admin, guest, cleo] = three(&world).await;
+    // Calls themselves like somebody else. At the computer, they can be told apart.
+    let (dora, eve) = (add("dora"), add("eve"));
+    let fourth = connect(&world, &dora, "Admin").await;
+    until("four", || [&admin, &guest, &cleo, &fourth].iter().all(|s| s.everyone().people.len() == 4)).await;
+    assert!(is(&[("Admin", "admin"), ("Guest", "guest"), ("Cleo", "cleo"), ("Admin", "dora")]));
+    ends_because(&connect(&world, &eve, "Eve").await, "4 people are connected").await;
+
+    // They work together.
+    take_control(&guest).await;
+    guest.input().send(InputEvent::Key { code: keys::A, pressed: true }).unwrap();
+    fourth.control(ControlWish::Take);
+    answer(&guest, true).await;
+    until("control", || fourth.has_control()).await;
+    cleo.send_chat(ChatText::from("hello".to_owned()));
+    for session in [&admin, &guest, &fourth] {
+        until("the message", || read(session).contains(&(Some("Cleo".into()), "hello".into()))).await;
+    }
+    fourth.start_call();
+    next_question(&world.phone, 1).await;
+    until("no second call", || world.tray.status.borrow().calling).await;
+    world.phone.answer(false);
+    until("the next one", || !world.tray.status.borrow().calling).await;
+
+    // Somebody who is back before the computer knows that they were gone. Nobody else has to go for that, and what was
+    // theirs does not wait for the old session.
+    let back = connect(&world, &dora, "Dora").await;
+    until("a frame", || back.frames() > 0).await;
+    ends_because(&fourth, "connected again").await;
+    assert!(is(&[("Admin", "admin"), ("Guest", "guest"), ("Cleo", "cleo"), ("Dora", "dora")]));
+    until("free", || back.everyone().controls.is_none()).await;
+    take_control(&back).await;
+
+    // Two clicks right after each other.
+    let number = |place: usize| world.tray.status.borrow().connected[place].session;
+    let (first, third) = (number(0), number(2));
+    choose(Choice::Disconnect(first));
+    choose(Choice::Disconnect(third));
+    for session in [&admin, &cleo] {
+        ends_because(session, "ended at the computer").await;
+    }
+    until("two", || is(&[("Guest", "guest"), ("Dora", "dora")])).await;
+    assert!(back.has_control());
+    let fifth = connect(&world, &eve, "Eve").await;
+    until("a frame", || fifth.frames() > 0).await;
+
+    choose(Choice::DisconnectAll);
+    for session in [&guest, &back, &fifth] {
+        ends_because(session, "ended at the computer").await;
+    }
+    until("nobody", || is(&[])).await;
+    assert_eq!(next_input(&mut world).await, InputEvent::Key { code: keys::A, pressed: true });
+    assert_eq!(next_input(&mut world).await, InputEvent::Key { code: keys::A, pressed: false });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1797,6 +1881,23 @@ async fn whoever_controls_cannot_let_the_next_one_in() {
     // It goes on once that is answered.
     guest.input().send(enter(true)).unwrap();
     assert_eq!(next_input(&mut world).await, enter(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_gets_in_with_the_yes_to_a_call() {
+    let world = world_for(2, Access::Ask, Answer::Once).await;
+    let guest = connect(&world, &world.guest, "Guest").await;
+    until("a frame", || guest.frames() > 0).await;
+    take_control(&guest).await;
+    guest.start_call();
+    next_question(&world.phone, 1).await;
+    // This one would be answered right away, but it is not there before the first one is gone.
+    let admin = connect(&world, &world.admin, "Admin").await;
+    until("the question", || admin.phase() == Phase::AwaitingApproval).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(admin.phase() == Phase::AwaitingApproval && world.tray.status.borrow().connected.len() == 1);
+    world.phone.answer(false);
+    until("a frame", || admin.frames() > 0).await;
 }
 
 /// What others have written, as one sees it: the name of who it was, or nothing for the person at the computer.

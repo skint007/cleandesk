@@ -294,7 +294,7 @@ async fn prove_itself(agent: &Agent, program: &Program) {
         let _ = status.wait_for(|status| status.online).await;
         ONLINE.store(true, Ordering::Relaxed);
         // Somebody who got in is proof enough.
-        let change = status.wait_for(|status| !status.online || status.connected.is_some());
+        let change = status.wait_for(|status| !status.online || !status.connected.is_empty());
         let lost = matches!(tokio::time::timeout(PROBATION, change).await, Ok(Ok(status)) if !status.online);
         if !lost {
             break;
@@ -496,7 +496,7 @@ fn take_over(agent: &Agent, program: &Program, unit: &Path, new: &Path, version:
 async fn nobody_connected(agent: &Agent) {
     let mut status = agent.door.status();
     // Fails only when the agent ends.
-    let _ = status.wait_for(|status| status.connected.is_none()).await;
+    let _ = status.wait_for(|status| status.connected.is_empty()).await;
 }
 
 /// What is replaced as a whole: the program, or on a Mac the app that it is in.

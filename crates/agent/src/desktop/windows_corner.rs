@@ -15,8 +15,9 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::native::is_normal_desktop_in_front;
 use super::windows_lock::is_hidden;
 
-/// From the right edge, and from the bottom, where the note is that someone is connected.
-const MARGIN: (i32, i32) = (12, 62);
+/// From the right edge, and from the bottom, where the note is that names everybody who is connected. This leaves room for
+/// the largest one.
+const MARGIN: (i32, i32) = (12, 136);
 
 pub(crate) struct Corner;
 

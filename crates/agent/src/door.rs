@@ -12,7 +12,7 @@ use cleandesk_proto::{Access, AgentToServer, PersonId};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{info, warn};
 
-use crate::desktop::tray::{Allowed, Status};
+use crate::desktop::tray::{self, Allowed, Status};
 use crate::{Config, Trusted, lock};
 
 /// How long to wait after something could not be saved or said.
@@ -35,8 +35,6 @@ pub(crate) struct Door {
     numbers: AtomicU64,
     /// There is something to save or to say.
     changed: Notify,
-    /// The sessions that are open, and the names of who is connected.
-    connected: Mutex<Vec<(u64, String)>>,
 }
 
 #[derive(Default)]
@@ -69,7 +67,6 @@ impl Door {
             server: Mutex::default(),
             numbers,
             changed: Notify::new(),
-            connected: Mutex::default(),
         }
     }
 
@@ -277,7 +274,7 @@ impl Door {
                 lock(&self.server).choice = Some(Access::Ask);
             }
             // From a menu that was opened before. A new one does not offer this.
-            Access::Unattended if self.status.borrow().connected.is_some() => {
+            Access::Unattended if !self.status.borrow().connected.is_empty() => {
                 warn!(
                     "not letting people in without asking: someone is connected, who could have chosen that"
                 );
@@ -340,17 +337,16 @@ impl Door {
         let _ = self.status().wait_for(|status| status.closing).await;
     }
 
-    /// Notes that someone is connected until the result is dropped. `session` is its number.
-    pub fn connected(&self, session: u64, name: &str) -> Connected<'_> {
-        self.change_connected(|all| all.push((session, name.to_owned())));
+    /// Notes that someone is connected until the result is dropped.
+    pub fn connected(&self, person: tray::Connected) -> Connected<'_> {
+        let session = person.session;
+        self.status.send_modify(|status| status.connected.push(person));
         Connected(self, session)
     }
 
-    /// The tray only knows one of them, which is the one who came first.
-    fn change_connected(&self, change: impl FnOnce(&mut Vec<(u64, String)>)) {
-        let mut all = lock(&self.connected);
-        change(&mut all);
-        self.status.send_modify(|status| status.connected = all.first().cloned());
+    /// Notes whether somebody has a call, or is about to.
+    pub fn calls(&self, is_on: bool) {
+        self.status.send_if_modified(|status| std::mem::replace(&mut status.calling, is_on) != is_on);
     }
 }
 
@@ -363,7 +359,7 @@ pub(crate) struct Connected<'a>(&'a Door, u64);
 
 impl Drop for Connected<'_> {
     fn drop(&mut self) {
-        self.0.change_connected(|all| all.retain(|(session, _)| *session != self.1));
+        self.0.status.send_modify(|status| status.connected.retain(|person| person.session != self.1));
     }
 }
 
@@ -384,6 +380,7 @@ mod tests {
     use cleandesk_proto::Secret;
 
     use super::*;
+    use crate::desktop::Caller;
 
     struct Home {
         door: Door,
@@ -719,8 +716,11 @@ mod tests {
         let home = Home::new(true);
         let (tx, mut server) = mpsc::channel(4);
         let _online = home.online(tx);
-        let connected = home.door.connected(7, "Anna");
-        assert_eq!(home.status().connected, Some((7, "Anna".into())));
+        let person = |session, name: &str| Caller::new(name, "laptop").connected(session);
+        let connected = home.door.connected(person(7, "Anna"));
+        // Somebody else comes and leaves.
+        drop(home.door.connected(person(8, "Ben")));
+        assert_eq!(home.status().connected, [person(7, "Anna")]);
         home.choose(Unattended);
         assert_eq!(told(&mut server), [Ask]);
         assert!(!home.status().releasing);

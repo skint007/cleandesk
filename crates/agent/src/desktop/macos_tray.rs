@@ -171,11 +171,13 @@ fn tag(choice: Choice) -> isize {
         Choice::Access(Access::Unattended) => 1,
         Choice::OpenViewer => 2,
         Choice::Quit => 3,
+        Choice::DisconnectAll => 4,
+        Choice::ChatWithAll => 5,
         // These take turns.
-        Choice::Disconnect(session) => session as isize * 4 + 4,
-        Choice::AskAgain(number) => number as isize * 4 + 5,
-        Choice::Chat(session) => session as isize * 4 + 6,
-        Choice::Call(session) => session as isize * 4 + 7,
+        Choice::Disconnect(session) => session as isize * 4 + 6,
+        Choice::AskAgain(number) => number as isize * 4 + 7,
+        Choice::Chat(session) => session as isize * 4 + 8,
+        Choice::Call(session) => session as isize * 4 + 9,
     }
 }
 
@@ -185,8 +187,10 @@ fn choice(tag: isize) -> Option<Choice> {
         1 => Some(Choice::Access(Access::Unattended)),
         2 => Some(Choice::OpenViewer),
         3 => Some(Choice::Quit),
+        4 => Some(Choice::DisconnectAll),
+        5 => Some(Choice::ChatWithAll),
         _ => {
-            let rest = u64::try_from(tag.checked_sub(4)?).ok()?;
+            let rest = u64::try_from(tag.checked_sub(6)?).ok()?;
             Some(match rest % 4 {
                 0 => Choice::Disconnect(rest / 4),
                 1 => Choice::AskAgain(rest / 4),
@@ -252,7 +256,7 @@ impl Chooser {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tray::Allowed;
+    use super::super::tray::{Allowed, person as connected};
     use super::*;
 
     #[test]
@@ -268,6 +272,10 @@ mod tests {
             Choice::AskAgain(41),
             Choice::Chat(0),
             Choice::Chat(41),
+            Choice::Call(0),
+            Choice::Call(41),
+            Choice::DisconnectAll,
+            Choice::ChatWithAll,
         ] {
             assert_eq!(choice(tag(original)), Some(original));
         }
@@ -291,7 +299,7 @@ mod tests {
         let free = Status { online: true, access: Some(Access::Ask), ..Status::default() };
 
         // Someone connects.
-        let with_anna = Status { connected: Some((7, "Anna".into())), ..free.clone() };
+        let with_anna = Status { connected: vec![connected(7, "Anna")], ..free.clone() };
         let open = revise(&free.menu(), &with_anna.menu());
         assert_eq!(open[0], Entry::Text("Anna is connected".into()));
         assert_eq!(choices(&open), [(Some(true), ask), (Some(false), None), quit]);
@@ -300,7 +308,7 @@ mod tests {
         assert_eq!(open, free.menu());
 
         // The next one is not who the menu was about.
-        let with_ben = Status { connected: Some((8, "Ben".into())), ..free.clone() };
+        let with_ben = Status { connected: vec![connected(8, "Ben")], ..free.clone() };
         let open = revise(&with_anna.menu(), &with_ben.menu());
         assert_eq!(open[0], Entry::Text("Ben is connected".into()));
         let gone = Entry::Action { label: "Disconnect Anna".into(), chosen: None, choice: None };
@@ -308,6 +316,18 @@ mod tests {
         let nothing = (None, None);
         assert_eq!(choices(&open), [nothing, nothing, nothing, (Some(true), ask), (Some(false), None), quit]);
         assert_eq!(revise(&open, &with_ben.menu()), open);
+
+        // Somebody comes to Anna. What was about her alone is not any more, and writing would reach both.
+        let both = Status { connected: vec![connected(7, "Anna"), connected(8, "Ben")], ..free.clone() };
+        let open = revise(&with_anna.menu(), &both.menu());
+        assert_eq!(open[0], Entry::Text("2 people are connected".into()));
+        let (end, call) = ((None, Some(Choice::Disconnect(7))), (None, Some(Choice::Call(7))));
+        assert_eq!(choices(&open), [end, nothing, call, (Some(true), ask), (Some(false), None), quit]);
+        // And one of several leaves. Nobody else gets the place under the pointer.
+        let open = revise(&both.menu(), &with_ben.menu());
+        assert_eq!(open.len(), both.menu().len());
+        let bens = [(None, Some(Choice::Disconnect(8))), (None, Some(Choice::Call(8)))];
+        assert_eq!(choices(&open)[..6], [nothing, nothing, bens[0], bens[1], nothing, nothing]);
 
         // Someone else chooses for this computer, and one of those who are always allowed goes away.
         let before = Status { always_allowed: vec![person(1, "Carl"), person(2, "Dora")], ..free };

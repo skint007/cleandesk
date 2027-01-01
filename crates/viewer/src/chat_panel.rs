@@ -150,11 +150,14 @@ impl ChatPanel {
 
     /// Shows the beginning of a new message over the picture for a moment. Clicks go through it to the other
     /// computer, because it can appear just when the user is about to click there.
-    pub fn paint_preview(&mut self, ui: &Ui, picture: Rect, name: &str) {
-        let Some((since, by, text)) = &self.preview else { return };
+    ///
+    /// Returns the part of the picture that is free for the notes on the left. If there is no room for both next to each
+    /// other, that is what is above the message.
+    pub fn paint_preview(&mut self, ui: &Ui, picture: Rect, name: &str) -> Rect {
+        let Some((since, by, text)) = &self.preview else { return picture };
         let Some(left) = PREVIEW_TIME.checked_sub(since.elapsed()) else {
             self.preview = None;
-            return;
+            return picture;
         };
         ui.ctx().request_repaint_after(left);
         let width = (picture.width() - 48.0).min(320.0);
@@ -172,6 +175,8 @@ impl ChatPanel {
         let below = area.min + vec2(0.0, title.size().y + 4.0);
         painter.galley(area.min, title, Color32::WHITE);
         painter.galley(below, text, Color32::WHITE);
+        const BOTH: f32 = 760.0;
+        if picture.width() < BOTH { picture.with_max_y(area.top()) } else { picture }
     }
 }
 
@@ -240,6 +245,26 @@ mod tests {
             let chat = self.session.chat();
             chat.iter().next_back().is_some_and(|message| message.text.as_str() == text)
         }
+    }
+
+    #[test]
+    fn a_message_leaves_room_for_the_notes() {
+        let ctx = Context::default();
+        crate::theme::apply(&ctx);
+        let mut panel = ChatPanel::default();
+        let mut free = |picture: Rect| {
+            let mut free = picture;
+            let input = RawInput { screen_rect: Some(WINDOW), ..RawInput::default() };
+            ctx.run_ui(input, |ui| free = panel.paint_preview(ui, picture, "den")).textures_delta.clear();
+            panel.preview = Some((Instant::now(), None, "hello".into()));
+            free
+        };
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0));
+        // There is no message at first.
+        assert_eq!(free(narrow), narrow);
+        assert_eq!(free(WINDOW), WINDOW);
+        let above = free(narrow);
+        assert!(above.bottom() < 570.0 && above == narrow.with_max_y(above.bottom()));
     }
 
     #[tokio::test]

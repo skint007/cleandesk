@@ -27,9 +27,7 @@ use super::linux_overlay::{Layers, Overlay};
 use super::marks;
 use super::outline::Outline;
 use super::tray::Tray;
-use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend,
-};
+use super::{Answer, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend};
 use crate::video::frame_channel;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -896,8 +894,8 @@ pub fn show_tray(tray: Tray) {
     tokio::spawn(super::linux_tray::show(tray));
 }
 
-pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let body = with_origin(&caller.question(), caller.origin());
+pub async fn ask(asked: String, origin: Option<String>) -> Result<Answer> {
+    let body = with_origin(&asked, origin);
     let answer = question(&body, &["allow", "Allow", "always", "Always allow", "deny", "Decline"]).await?;
     Ok(match answer.as_deref() {
         Some("allow") => Answer::Once,
@@ -958,10 +956,10 @@ async fn ask_desktop(
     }
 }
 
-pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
+pub async fn announce(text: String) -> Box<dyn Any + Send> {
     let show = async {
         let connection = NOTIFIER.connection(zbus::Connection::session()).await?;
-        NOTIFIER.show(&connection, &escape(&caller.announcement()), &[]).await
+        NOTIFIER.show(&connection, &escape(&text), &[]).await
     };
     match tokio::time::timeout(NOTIFY_TIMEOUT, show).await {
         Ok(Ok(notice)) => return Box::new(notice),

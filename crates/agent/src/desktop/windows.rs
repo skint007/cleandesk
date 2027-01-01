@@ -32,7 +32,7 @@ use super::windows_notice::{self, Shown};
 use super::windows_outline::EdgeWindows;
 use super::windows_overlay::Overlay;
 use super::{
-    Answer, Caller, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend,
+    Answer, Clipboard, Desktop, Frame, InputLock, Question, ScreenId, Screens, ScreensBackend,
     clipboard_helper, marks,
 };
 use crate::video::frame_channel;
@@ -82,8 +82,7 @@ pub fn show_tray(tray: Tray) {
     super::windows_tray::show(tray);
 }
 
-pub async fn ask(caller: &Caller) -> Result<Answer> {
-    let (question, origin) = (caller.question(), caller.origin());
+pub async fn ask(question: String, origin: Option<String>) -> Result<Answer> {
     let (answer_tx, answer) = oneshot::channel();
     // Takes the question away when the viewer gives up and drops us.
     let _shown = Shown::new(move |ready| {
@@ -106,13 +105,15 @@ pub(super) async fn confirm(question: Question) -> Result<bool> {
     Ok(answer.await?.context("could not ask at the computer")? == Answer::Once)
 }
 
-pub async fn announce(caller: &Caller) -> Box<dyn Any + Send> {
-    let text = caller.announcement();
-    Box::new(Shown::new(move |ready| {
+pub async fn announce(text: String) -> Box<dyn Any + Send> {
+    let mut shown = Shown::new(move |ready| {
         if let Err(e) = windows_notice::announce(&text, ready) {
             warn!("could not show who is connected: {e}");
         }
-    }))
+    });
+    // The one before goes after this.
+    shown.wait().await;
+    Box::new(shown)
 }
 
 /// Keeps the calling thread on whichever desktop has the display: the normal one, or the secure one
