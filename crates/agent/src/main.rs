@@ -348,5 +348,5 @@ fn test_backend() -> Backend {
             }
         }
     });
-    Backend::TestPattern { answer: Answer::Once, input, tray, keyboard, phone }
+    Backend::TestPattern { people: 1, answer: Answer::Once, input, tray, keyboard, phone }
 }

@@ -10,11 +10,11 @@ use cleandesk_audio::Incoming;
 use cleandesk_chat::State;
 use cleandesk_proto::net;
 use cleandesk_proto::{
-    Access, AgentToServer, AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, CallRequest, CallState,
-    ChatProblem, ChatText, Cursor, DIRECTORY_VERSION, Device, FileRequest, InputEvent, Login, LoginReply,
-    Mark, MarkColor, Microphone, MouseButton, Purpose, SESSION_VERSION, Secret, ServerSetting,
-    ServerSettings, ServerToAgent, ServerToViewer, Shape, SoundMsg, VIDEO_LIMIT, ViewerToAgent,
-    ViewerToServer, keys, read_msg, write_msg,
+    Access, Added, AgentToServer, AgentToViewer, CLIPBOARD_LIMIT, CONTROL_LIMIT, CallRequest, CallState,
+    ChatProblem, ChatText, ControlWish, Cursor, DIRECTORY_VERSION, Device, FileMsg, FileRequest, InputEvent,
+    Login, LoginReply, Mark, MarkColor, Microphone, MouseButton, NoControl, Purpose, SESSION_VERSION, Secret,
+    ServerSetting, ServerSettings, ServerToAgent, ServerToViewer, Shape, SoundMsg, VIDEO_LIMIT,
+    ViewerToAgent, ViewerToServer, keys, read_msg, write_msg,
 };
 use cleandesk_server::Db;
 use cleandesk_viewer::directory::{Directory, Event, join};
@@ -48,6 +48,11 @@ struct World {
 }
 
 async fn world(access: Access, answer: Answer) -> World {
+    world_for(1, access, answer).await
+}
+
+/// Where this many people can be connected to the computer at once.
+async fn world_for(people: usize, access: Access, answer: Answer) -> World {
     let config_dir = tempfile::tempdir().unwrap();
     let db_path = config_dir.path().join("server.db");
     let db = Db::open(&db_path).unwrap();
@@ -65,6 +70,7 @@ async fn world(access: Access, answer: Answer) -> World {
     let (tray_tx, mut trays) = mpsc::unbounded_channel();
     let (keyboard, phone) = (OwnKeyboard::default(), OwnPhone::default());
     let backend = Backend::TestPattern {
+        people,
         answer,
         input: input_tx,
         tray: tray_tx,
@@ -137,6 +143,11 @@ async fn ends_because(session: &Session, expected: &str) {
     assert!(reason.contains(expected), "{reason}");
 }
 
+async fn take_control(session: &Session) {
+    session.control(ControlWish::Take);
+    until("control", || session.has_control()).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn control_an_unattended_computer() {
     let mut world = world(Access::Unattended, Answer::No).await;
@@ -157,6 +168,11 @@ async fn control_an_unattended_computer() {
         InputEvent::PointerMove { x: 100, y: 200 },
         InputEvent::Key { code: keys::LEFT_CTRL, pressed: true },
     ];
+    // Nothing counts before they have control.
+    session.input().send(InputEvent::Key { code: keys::A, pressed: true }).unwrap();
+    let frames = session.frames();
+    until("more frames", || session.frames() > frames + 5).await;
+    take_control(&session).await;
     for event in sent {
         session.input().send(event).unwrap();
     }
@@ -373,6 +389,7 @@ impl Puppet {
             },
         ));
         let backend = Backend::TestPattern {
+            people: 1,
             answer: Answer::No,
             input: mpsc::unbounded_channel().0,
             tray: mpsc::unbounded_channel().0,
@@ -427,6 +444,7 @@ async fn a_change_to_asking_first_counts_for_who_is_just_connecting() {
                 person: "guest".into(),
                 viewer: "guest".into(),
                 access: Unattended,
+                takes_over: Added(false),
             };
             for event in events {
                 match event {
@@ -496,7 +514,13 @@ async fn nothing_stays_locked() {
     let says_locked = |session: &Session| session.lock().is_some_and(|lock| lock.locked);
     until("the first state", || session.lock().is_some()).await;
     assert!(!says_locked(&session) && !keyboard.is_locked());
+    session.lock_input(true);
+    until("a refusal", || {
+        session.take_lock_reason().is_some_and(|why| why.contains("only whoever controls"))
+    })
+    .await;
 
+    take_control(&session).await;
     session.lock_input(true);
     until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
     session.lock_input(false);
@@ -511,6 +535,7 @@ async fn nothing_stays_locked() {
         let (address, next) = ticket(&mut directory, &device).await;
         let session = Session::open(address, next, String::new(), wake());
         until("a session without a lock", || session.lock().is_some_and(|lock| !lock.locked)).await;
+        take_control(&session).await;
         session.lock_input(true);
         until("the lock", || says_locked(&session) && keyboard.is_locked()).await;
         if is_lost {
@@ -524,6 +549,8 @@ async fn nothing_stays_locked() {
     until("nobody", || world.tray.status.borrow().connected.is_none()).await;
     let (address, next) = ticket(&mut directory, &device).await;
     let session = Session::open(address, next, String::new(), wake());
+
+    take_control(&session).await;
 
     // The viewer can hold Esc, but only the one at the computer counts.
     session.lock_input(true);
@@ -550,6 +577,7 @@ async fn nothing_stays_locked() {
     until("nobody", || world.tray.status.borrow().connected.is_none()).await;
     let (address, next) = ticket(&mut directory, &device).await;
     let session = Session::open(address, next, String::new(), wake());
+    take_control(&session).await;
     session.lock_input(true);
     until("the refusal again", || session.take_lock_reason().is_some()).await;
     assert!(!keyboard.is_locked());
@@ -566,6 +594,9 @@ async fn clipboard_goes_both_ways_only_while_shared() {
 
     // The simulated computer answers by copying the same text with "remote" and a number in front. The
     // number shows that nothing arrived there while sharing was off.
+    session.share_clipboard(true);
+    session.send_clipboard("no control".into());
+    take_control(&session).await;
     session.send_clipboard("too early".into());
     let frames = session.frames();
     until("more frames", || session.frames() > frames + 10).await;
@@ -605,6 +636,7 @@ async fn switching_screens() {
     until("the pointer", || session.pointer().is_some()).await;
     until("its shape", || session.cursor() == Cursor::ResizeHorizontal).await;
 
+    take_control(&session).await;
     let held = InputEvent::Key { code: keys::LEFT_SHIFT, pressed: true };
     session.input().send(held).unwrap();
     assert_eq!(world.input.recv().await, Some(held));
@@ -689,6 +721,12 @@ async fn copying_files() {
     assert_eq!(finished(&files).await, [Status::Done(None)]);
     assert!(std::fs::read(here.path().join("photos/a.jpg")).unwrap() == contents);
 
+    files.clear();
+    files.upload(vec![here.path().join("photos/a.jpg")], there_path.clone());
+    let status = finished(&files).await.remove(0);
+    assert!(matches!(&status, Status::Failed(why) if why.contains("only whoever controls")), "{status:?}");
+    assert!(!there.path().join("a.jpg").exists());
+    take_control(&session).await;
     files.clear();
     files.upload(vec![here.path().join("photos/a.jpg")], there_path.clone());
     assert_eq!(finished(&files).await, [Status::Done(None)]);
@@ -784,6 +822,11 @@ async fn the_microphone_there_needs_a_yes_each_time() {
     let session_key = session.sound().unwrap();
     refused(&session_key).await;
     session.start_call();
+    let needs_control =
+        |state| matches!(state, CallState::Over(why) if why.contains("only whoever controls"));
+    until("the refusal", || needs_control(session.call())).await;
+    take_control(&session).await;
+    session.start_call();
     next_question(phone, 1).await;
     refused(&session_key).await;
     phone.answer(false);
@@ -871,6 +914,7 @@ async fn the_viewer_cannot_answer_for_the_other_side() {
     let (address, first) = ticket(&mut directory, &device).await;
     let session = Session::open(address, first, String::new(), wake());
     until("the lock", || session.lock().is_some()).await;
+    take_control(&session).await;
     session.lock_input(true);
     until("the lock", || world.keyboard.is_locked()).await;
     let enter = |pressed| InputEvent::Key { code: keys::ENTER, pressed };
@@ -942,6 +986,7 @@ async fn the_viewer_cannot_answer_for_the_other_side() {
     let (address, second) = ticket(&mut directory, &device).await;
     let open = ViewerToAgent::Open { ticket: second, name: String::new() };
     let (mut reader, mut writer) = net::open(&address, SESSION_VERSION, &open).await.unwrap();
+    write_msg(&mut writer, &ViewerToAgent::Control(ControlWish::Take)).await.unwrap();
     let reading = tokio::spawn(async move {
         let mut asked = 0;
         while let Ok(msg) = read_msg::<AgentToViewer>(&mut reader, VIDEO_LIMIT).await {
@@ -1001,6 +1046,7 @@ async fn the_microphone_goes_off_with_the_session() {
         let (address, ticket) = ticket(&mut directory, &device).await;
         let session = Session::open(address, ticket, String::new(), wake());
         until("the session", || session.phase() == Phase::Active).await;
+        take_control(&session).await;
         session.start_call();
         next_question(phone, number + 1).await;
         phone.answer(true);
@@ -1119,24 +1165,24 @@ async fn quitting_ends_the_session_but_asks_first() {
         let (address, ticket) = ticket(&mut directory, &device).await;
         let session = Session::open(address, ticket, "Anna".into(), wake());
         until("a frame", || session.frames() > 0).await;
+        take_control(&session).await;
         session.input().send(InputEvent::Key { code: 30, pressed: true }).unwrap();
         until("the key", || matches!(world.input.try_recv(), Ok(InputEvent::Key { pressed: true, .. })))
             .await;
 
         world.tray.choices.send(Choice::Quit).unwrap();
+        // Nothing that they hold may answer the question.
+        until("the release", || matches!(world.input.try_recv(), Ok(InputEvent::Key { pressed: false, .. })))
+            .await;
         if answer == Answer::No {
             // Nothing happens. Afterwards nobody has to be asked any more.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
             assert!(!world.agent.is_finished() && !world.tray.status.borrow().closing);
             drop(session);
             until("nobody", || world.tray.status.borrow().connected.is_none()).await;
             world.tray.choices.send(Choice::Quit).unwrap();
         } else {
             ends_because(&session, "ended at the computer").await;
-            until("the release", || {
-                matches!(world.input.try_recv(), Ok(InputEvent::Key { pressed: false, .. }))
-            })
-            .await;
         }
         until("the end", || world.agent.is_finished()).await;
         assert!(world.tray.status.borrow().closing);
@@ -1201,7 +1247,7 @@ async fn always_allowing_someone() {
             let (tray_tx, mut trays) = mpsc::unbounded_channel();
             let input = mpsc::unbounded_channel().0;
             let (keyboard, phone) = (OwnKeyboard::default(), OwnPhone::default());
-            let backend = Backend::TestPattern { answer, input, tray: tray_tx, keyboard, phone };
+            let backend = Backend::TestPattern { people: 1, answer, input, tray: tray_tx, keyboard, phone };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let agent =
                 tokio::spawn(cleandesk_agent::run(config, path, ready(listener), backend)).abort_handle();
@@ -1488,4 +1534,227 @@ async fn joining_a_newer_server_says_so() {
     tokio::spawn(net::listen(listener, DIRECTORY_VERSION + 1, |_: Login, _, _| async { Ok(()) }));
     let error = join(&server, Secret::generate_code(), "Anna".into()).await.unwrap_err();
     assert!(error.is::<net::VersionMismatch>(), "{error:#}");
+}
+
+/// Three people who are connected to the same computer: an admin, a guest, and Cleo.
+async fn three(world: &World) -> [Session; 3] {
+    let cleo = world.db.add_viewer("cleo", false).unwrap();
+    world.db.share("cleo", "test pc", true).unwrap();
+    let mut sessions = Vec::new();
+    for (token, name) in [(&world.admin, "Admin"), (&world.guest, "Guest"), (&cleo, "Cleo")] {
+        let mut directory = viewer(world, token);
+        let device = device_where(&mut directory, |d| d.online).await;
+        let (address, ticket) = ticket(&mut directory, &device).await;
+        let session = Session::open(address, ticket, name.into(), wake());
+        until("a frame", || session.frames() > 0).await;
+        sessions.push(session);
+    }
+    for session in &sessions {
+        until("everyone", || session.everyone().people.len() == 3).await;
+    }
+    sessions.try_into().ok().unwrap()
+}
+
+/// The names of who controls and of those who wait for it.
+fn who(session: &Session) -> (Option<String>, Vec<String>) {
+    let everyone = session.everyone();
+    let name = |number| everyone.people.iter().find(|p| p.number == number).unwrap().name.clone();
+    (everyone.controls.map(name), everyone.requests.iter().map(|request| name(request.by)).collect())
+}
+
+/// What the person who controls says to the only request.
+async fn answer(session: &Session, hand_over: bool) {
+    until("a request", || session.everyone().requests.len() == 1).await;
+    let request = session.everyone().requests[0].number;
+    session.control(ControlWish::Answer { request, hand_over });
+}
+
+/// The next event that is not only there to wait for the ones before.
+async fn next_input(world: &mut World) -> InputEvent {
+    let next = async {
+        loop {
+            match world.input.recv().await.unwrap() {
+                InputEvent::ReleaseAll => {}
+                event => return event,
+            }
+        }
+    };
+    tokio::time::timeout(LIMIT, next).await.expect("nothing happens there")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_several_controls_and_hands_over() {
+    let mut world = world_for(3, Access::Unattended, Answer::No).await;
+    let [admin, guest, cleo] = three(&world).await;
+    let key = |code, pressed| InputEvent::Key { code, pressed };
+    let sees = async |control: Option<&str>, requests: &[&str]| {
+        for session in [&admin, &guest, &cleo] {
+            until("the same for all", || {
+                let (controls, waiting) = who(session);
+                controls.as_deref() == control && waiting == requests
+            })
+            .await;
+        }
+    };
+    let everyone = admin.everyone();
+    assert_eq!(
+        everyone.people.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["Admin", "Guest", "Cleo"]
+    );
+    assert_eq!((everyone.you, guest.everyone().you), (everyone.people[0].number, everyone.people[1].number));
+    let colors: Vec<_> = everyone.people.iter().map(|person| person.color).collect();
+    assert_eq!(colors, MarkColor::ALL[..3]);
+    sees(None, &[]).await;
+
+    guest.control(ControlWish::Take);
+    sees(Some("Guest"), &[]).await;
+    guest.input().send(key(keys::A, true)).unwrap();
+    assert_eq!(next_input(&mut world).await, key(keys::A, true));
+    // The others do nothing, also if their viewers were to try it.
+    for session in [&admin, &cleo] {
+        session.input().send(key(keys::B, true)).unwrap();
+        session.select_screen(1);
+        session.share_clipboard(true);
+        session.send_clipboard("no".into());
+        session.lock_input(true);
+        until("the refusal", || session.take_lock_reason().is_some()).await;
+    }
+
+    // Not now, and then yes to somebody else.
+    cleo.control(ControlWish::Take);
+    sees(Some("Guest"), &["Cleo"]).await;
+    answer(&guest, false).await;
+    until("the no", || cleo.take_no_control() == Some(NoControl::Declined)).await;
+    cleo.control(ControlWish::Take);
+    until("too soon", || matches!(cleo.take_no_control(), Some(NoControl::TooSoon { .. }))).await;
+    admin.control(ControlWish::Take);
+    sees(Some("Guest"), &["Admin"]).await;
+    answer(&guest, true).await;
+    sees(Some("Admin"), &[]).await;
+    guest.input().send(key(keys::A, true)).unwrap();
+    admin.input().send(key(keys::ENTER, true)).unwrap();
+    assert_eq!(next_input(&mut world).await, key(keys::A, false));
+    assert_eq!(next_input(&mut world).await, key(keys::ENTER, true));
+    assert!(!world.keyboard.is_locked() && admin.screens().selected == 0 && admin.take_copied().is_none());
+
+    // Whoever waits gets it when the one before leaves, and everybody else goes on.
+    guest.control(ControlWish::Take);
+    sees(Some("Admin"), &["Guest"]).await;
+    drop(admin);
+    assert_eq!(next_input(&mut world).await, key(keys::ENTER, false));
+    for session in [&guest, &cleo] {
+        until("the next one", || who(session) == (Some("Guest".into()), vec![])).await;
+        assert_eq!(session.everyone().people.len(), 2);
+        let frames = session.frames();
+        until("more frames", || session.frames() > frames + 5).await;
+    }
+    // Free again, so nobody has to be asked, and it does not matter that she has asked before.
+    guest.control(ControlWish::GiveUp);
+    until("nobody", || cleo.everyone().controls.is_none()).await;
+    take_control(&cleo).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_gets_control_without_an_answer() {
+    let world = world_for(3, Access::Unattended, Answer::No).await;
+    let [admin, guest, cleo] = three(&world).await;
+    take_control(&guest).await;
+    let started = Instant::now();
+    cleo.control(ControlWish::Take);
+    until("a request", || guest.everyone().requests.len() == 1).await;
+    admin.control(ControlWish::Take);
+    until("both", || guest.everyone().requests.len() == 2).await;
+    // What the server has said about them. They cannot say it themselves.
+    let takes_over: Vec<_> = guest.everyone().requests.iter().map(|request| request.takes_over).collect();
+    assert_eq!(takes_over, [false, true]);
+    while started.elapsed() < Duration::from_secs(9) {
+        assert!(guest.has_control());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    until("the admin", || admin.has_control() && !guest.has_control()).await;
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    until("the reason", || guest.take_no_control() == Some(NoControl::TakenOver { by: "Admin".into() }))
+        .await;
+    until("the other reason", || cleo.take_no_control() == Some(NoControl::NoAnswer)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_on_their_way_arrive_after_handing_over() {
+    let world = world_for(2, Access::Unattended, Answer::No).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, first) = ticket(&mut directory, &device).await;
+    // By hand, because sending has to take a while.
+    let open = ViewerToAgent::Open { ticket: first, name: "Guest".into() };
+    let (mut from_agent, mut to_agent) = net::open(&address, SESSION_VERSION, &open).await.unwrap();
+    write_msg(&mut to_agent, &ViewerToAgent::Control(ControlWish::Take)).await.unwrap();
+    let (mut key, mut controls) = (None, false);
+    while key.is_none() || !controls {
+        match read_msg(&mut from_agent, VIDEO_LIMIT).await.unwrap() {
+            AgentToViewer::Started { files } => key = Some(files),
+            AgentToViewer::Everyone(everyone) => controls = everyone.controls == Some(everyone.you),
+            _ => {}
+        }
+    }
+    let there = tempfile::tempdir().unwrap();
+    let request = FileRequest::Upload { folder: there.path().to_str().unwrap().into() };
+    let upload = ViewerToAgent::Files { key: key.unwrap(), request };
+    let (mut reader, mut writer) = net::open_another(&address, SESSION_VERSION, &upload).await.unwrap();
+    let file = FileMsg::File { name: "a".into(), modified: None };
+    for msg in [FileMsg::Total(8), file, FileMsg::Data(vec![1; 4])] {
+        write_msg(&mut writer, &msg).await.unwrap();
+    }
+    until("the start", || std::fs::read_dir(there.path()).unwrap().count() == 1).await;
+
+    let mut directory = viewer(&world, &world.admin);
+    let (address, second) = ticket(&mut directory, &device).await;
+    let admin = Session::open(address, second, "Admin".into(), wake());
+    admin.control(ControlWish::Take);
+    let request = loop {
+        if let AgentToViewer::Everyone(everyone) = read_msg(&mut from_agent, VIDEO_LIMIT).await.unwrap()
+            && let Some(request) = everyone.requests.first()
+        {
+            break request.number;
+        }
+    };
+    let yes = ControlWish::Answer { request, hand_over: true };
+    write_msg(&mut to_agent, &ViewerToAgent::Control(yes)).await.unwrap();
+    until("the admin", || admin.has_control()).await;
+    for msg in [FileMsg::Data(vec![2; 4]), FileMsg::End, FileMsg::Done { note: None }] {
+        write_msg(&mut writer, &msg).await.unwrap();
+    }
+    let answer = tokio::time::timeout(LIMIT, read_msg::<FileMsg>(&mut reader, VIDEO_LIMIT)).await.unwrap();
+    assert!(matches!(answer, Ok(FileMsg::Done { .. })), "{answer:?}");
+    assert_eq!(std::fs::read(there.path().join("a")).unwrap(), [1, 1, 1, 1, 2, 2, 2, 2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_controls_cannot_let_the_next_one_in() {
+    let mut world = world_for(2, Access::Ask, Answer::Once).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, first) = ticket(&mut directory, &device).await;
+    let guest = Session::open(address, first, "Guest".into(), wake());
+    until("a frame", || guest.frames() > 0).await;
+    take_control(&guest).await;
+    guest.lock_input(true);
+    until("the lock", || world.keyboard.is_locked()).await;
+    let enter = |pressed| InputEvent::Key { code: keys::ENTER, pressed };
+    guest.input().send(enter(true)).unwrap();
+    assert_eq!(next_input(&mut world).await, enter(true));
+
+    // Someone is asked about the next one. Nothing is held down any more by then, and they can answer.
+    let mut directory = viewer(&world, &world.admin);
+    let (address, second) = ticket(&mut directory, &device).await;
+    let admin = Session::open(address, second, "Admin".into(), wake());
+    assert_eq!(next_input(&mut world).await, enter(false));
+    until("their keyboard", || !world.keyboard.is_locked()).await;
+    until("the reason", || guest.take_lock_reason().is_some_and(|why| why.contains("asked something"))).await;
+    guest.input().send(enter(true)).unwrap();
+    until("a frame", || admin.frames() > 0).await;
+    let mut others = std::iter::from_fn(|| world.input.try_recv().ok());
+    assert!(guest.has_control() && others.all(|event| event == InputEvent::ReleaseAll));
+    // It goes on once that is answered.
+    guest.input().send(enter(true)).unwrap();
+    assert_eq!(next_input(&mut world).await, enter(true));
 }

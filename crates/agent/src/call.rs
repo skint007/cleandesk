@@ -37,7 +37,7 @@ const ANSWER_TIME: Duration = Duration::from_secs(30);
 const CONNECT_TIME: Duration = Duration::from_secs(15);
 
 /// How long it can take until a click has reached a window. Windows does not say when.
-const SETTLE: Duration = Duration::from_millis(500);
+pub(crate) const SETTLE: Duration = Duration::from_millis(500);
 
 /// The call of one session. Dropping it ends the call.
 pub(crate) struct Call {

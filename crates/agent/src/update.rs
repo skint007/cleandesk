@@ -465,7 +465,7 @@ async fn install(
 /// saved, because then it would be lost.
 fn take_over(agent: &Agent, program: &Program, unit: &Path, new: &Path, version: &Version) -> Result<bool> {
     let active = lock(&agent.active);
-    if active.is_some() || agent.is_expecting() || agent.door.is_closed() || agent.door.settle().is_none() {
+    if !active.is_empty() || agent.is_expecting() || agent.door.is_closed() || agent.door.settle().is_none() {
         return Ok(false);
     }
     let _changing = lock(&CHANGING);
@@ -712,7 +712,7 @@ mod replaced {
             tokio::task::block_in_place(|| {
                 // Held so that nobody can connect in between.
                 let active = lock(&agent.active);
-                if active.is_none()
+                if active.is_empty()
                     && !agent.is_expecting()
                     && !agent.door.is_closed()
                     // Otherwise what was chosen here would be lost.

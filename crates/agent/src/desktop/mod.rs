@@ -74,6 +74,8 @@ pub use clipboard::Clipboard;
 pub(crate) use clipboard::ClipboardBackend;
 pub use input_lock::InputLock;
 pub(crate) use marks::Marks;
+#[cfg(test)]
+pub(crate) use marks::Queue;
 pub(crate) use native_corner::Corner;
 pub use screens::Screens;
 pub(crate) use screens::{ScreenId, ScreensBackend};
@@ -278,6 +280,8 @@ pub enum Backend {
     Native,
     /// A generated picture that ignores the real desktop, for trying things out and for tests.
     TestPattern {
+        /// How many people can be connected at once.
+        people: usize,
         /// To every question.
         answer: Answer,
         input: mpsc::UnboundedSender<InputEvent>,
@@ -297,6 +301,14 @@ impl Backend {
             Self::TestPattern { input, keyboard, phone, .. } => {
                 Ok(test_pattern::open(input.clone(), keyboard.clone(), phone.clone()))
             }
+        }
+    }
+
+    /// How many people can be connected at once. Only tests have more than one so far.
+    pub(crate) fn most_people(&self) -> usize {
+        match self {
+            Self::Native => 1,
+            Self::TestPattern { people, .. } => *people,
         }
     }
 

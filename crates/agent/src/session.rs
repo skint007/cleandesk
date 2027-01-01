@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use cleandesk_proto::net::{Halves, Place, read_live, spawn_writer};
-use cleandesk_proto::{AgentToViewer, CallState, SESSION_LIMIT, ViewerToAgent, write_msg};
+use cleandesk_proto::{AgentToViewer, CallRequest, CallState, SESSION_LIMIT, ViewerToAgent, write_msg};
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
 use crate::call::{self, Call};
 use crate::chat::Chat;
+use crate::control::{CALL, Right};
 use crate::desktop::{Answer, Caller};
 use crate::door::Connected;
 use crate::flow::Flow;
@@ -19,8 +20,6 @@ use crate::{Agent, Offer, lock, sound, video};
 /// Includes the time for someone to answer the operating system's own permission dialog.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const POINTER_INTERVAL: Duration = Duration::from_millis(33);
-/// Why the viewer cannot lock the keyboard and mouse there.
-const CALL: &str = "whoever is there needs their keyboard and mouse to answer a call, or to end it";
 const CLOSED: &str = "someone at the computer has quit CleanDesk";
 const STOPPED: &str = "screen sharing was stopped at the computer";
 
@@ -35,7 +34,7 @@ pub(crate) async fn serve(
     let (ticket, name) = match first {
         ViewerToAgent::Open { ticket, name } => (ticket, name),
         ViewerToAgent::Files { key, request } => {
-            agent.files.serve(&key, request, reader, writer, place).await;
+            agent.files.serve(&key, request, reader, writer, place, &agent.desktop).await;
             return Ok(());
         }
         ViewerToAgent::Sound { key } => return sound::serve(agent, &key, (reader, writer), place).await,
@@ -96,13 +95,13 @@ async fn session(
     let prepare = async {
         if asked {
             tx.send(AgentToViewer::AwaitingApproval).await?;
-            match agent.backend.ask(caller).await? {
+            match agent.desktop.ask(agent.backend.ask(caller)).await? {
                 Answer::No => bail!("the request was declined or nobody answered"),
                 Answer::Once => {}
                 Answer::Always => agent.door.always_allow(&offer.person, &offer.viewer),
             }
         }
-        tokio::time::timeout(OPEN_TIMEOUT, agent.desktop.join(agent.backend.open(), caller))
+        tokio::time::timeout(OPEN_TIMEOUT, agent.desktop.join(agent.backend.open(), active.number, caller))
             .await
             .context("nobody approved screen sharing at the computer")?
     };
@@ -113,18 +112,19 @@ async fn session(
     };
     let mut ended = agent.ended.subscribe();
     let (mut open_chat, mut open_call) = (agent.chat.subscribe(), agent.call.subscribe());
-    let number = active.show(caller.who());
+    let number = active.number;
+    active.show(caller.who());
     let _notice = agent.backend.announce(caller).await;
     // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
     if !asked && asks() {
         bail!("this computer has to ask first now; try again");
     }
-    let (files, allowed) = agent.files.allow();
+    seat.enter(offer.person.clone(), caller.who().to_owned(), offer.takes_over);
+    let (files, allowed) = agent.files.allow(number);
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
     let mut call = Call::new(agent.lines.clone(), agent.backend.clone(), caller.clone());
-    // Whoever is there is asked something that the viewer must not answer, and whether there is a call or one is about
-    // to be.
-    let (mut is_asking, mut is_calling) = (false, false);
+    // While whoever is there is asked about the call, and whether there is one or one is about to be.
+    let (mut asking, mut is_calling) = (None, false);
     tx.send(AgentToViewer::Started { files }).await?;
 
     let mut pointer = seat.pointer();
@@ -138,8 +138,6 @@ async fn session(
         loop {
             tokio::select! {
                 msg = incoming.recv() => match msg {
-                    // Neither can it cover the question.
-                    Some(ViewerToAgent::Input(_) | ViewerToAgent::Mark(_)) if is_asking => {}
                     Some(ViewerToAgent::Input(event)) => {
                         seat.control(Action::Input(event)).await;
                     }
@@ -157,11 +155,14 @@ async fn session(
                             let _ = tx.send(answer).await;
                         }
                     }
-                    Some(ViewerToAgent::LockInput(true)) if is_asking || is_calling => {
-                        seat.control(Action::RefuseLock(CALL)).await;
-                    }
                     Some(ViewerToAgent::LockInput(lock)) => seat.control(Action::LockInput(lock)).await,
-                    Some(ViewerToAgent::Call(request)) => call.request(request),
+                    Some(ViewerToAgent::Call(request)) => match seat.may(Right::Call) {
+                        Err(reason) if request == CallRequest::Start && !is_calling => {
+                            let _ = tx.send(AgentToViewer::Call(CallState::Over(reason.into()))).await;
+                        }
+                        _ => call.request(request),
+                    },
+                    Some(ViewerToAgent::Control(wish)) => seat.wish(wish).await,
                     Some(
                         ViewerToAgent::Ping
                         | ViewerToAgent::Open { .. }
@@ -173,9 +174,12 @@ async fn session(
                 },
                 news = seat.news() => match news {
                     Some(news) => {
-                        if matches!(news, AgentToViewer::Screens { .. }) {
+                        match news {
                             // The viewer forgets where the pointer was, because that was on the screen before.
-                            pointer.mark_changed();
+                            AgentToViewer::Screens { .. } => pointer.mark_changed(),
+                            // Whoever had control can be gone, or wait for a viewer that does not respond.
+                            AgentToViewer::Everyone(_) => seat.clean_up().await,
+                            _ => {}
                         }
                         let _ = tx.send(news).await;
                     }
@@ -192,17 +196,20 @@ async fn session(
                 news = call.news() => match news {
                     call::News::Tell(state) => {
                         is_calling = !matches!(state, CallState::Off | CallState::Over(_));
+                        seat.calls(is_calling);
                         let _ = tx.send(AgentToViewer::Call(state)).await;
                     }
                     call::News::Ask(question) => {
-                        is_asking = true;
-                        if seat.make_way(CALL).await {
+                        let pause = agent.desktop.pause(CALL).await;
+                        let is_free = pause.is_free;
+                        asking = Some(pause);
+                        if is_free {
                             call.ask(question).await;
                         } else {
                             call.cannot_ask(question, "its keyboard and mouse stay locked").await;
                         }
                     }
-                    call::News::Answered => is_asking = false,
+                    call::News::Answered => asking = None,
                 },
                 Ok(()) = open_call.changed() => {
                     if *open_call.borrow_and_update() == number {
@@ -243,6 +250,7 @@ async fn session(
     };
     // Nobody hears or copies anything from here on, also if the rest takes a moment.
     drop(call);
+    drop(asking);
     drop(allowed);
     flow.close();
     // Nobody else can connect before this is done.
@@ -265,6 +273,8 @@ async fn disconnected(incoming: &mut mpsc::Receiver<ViewerToAgent>) {
 /// Marks the computer as in use until dropped.
 struct Active<'a> {
     agent: &'a Agent,
+    /// Of the session.
+    number: u64,
     /// While the tray shows it.
     shown: Option<Connected<'a>>,
 }
@@ -273,21 +283,22 @@ impl<'a> Active<'a> {
     /// Fails with the reason why nobody can connect now.
     fn claim(agent: &'a Agent, viewer: &str) -> Result<Self, String> {
         let mut active = lock(&agent.active);
-        match &*active {
-            Some(other) => Err(format!("{other} is already connected to this computer")),
-            None if agent.door.is_closed() => Err(CLOSED.into()),
-            None => {
-                *active = Some(viewer.to_owned());
-                Ok(Self { agent, shown: None })
-            }
+        if agent.door.is_closed() {
+            return Err(CLOSED.into());
         }
+        if active.len() >= agent.backend.most_people()
+            && let Some((_, other)) = active.first()
+        {
+            return Err(format!("{other} is already connected to this computer"));
+        }
+        let number = agent.next_session();
+        active.push((number, viewer.to_owned()));
+        Ok(Self { agent, number, shown: None })
     }
 
-    /// Shows in the tray who is connected. Returns the number of the session.
-    fn show(&mut self, name: &str) -> u64 {
-        let (number, connected) = self.agent.show_connected(name);
-        self.shown = Some(connected);
-        number
+    /// Shows in the tray who is connected.
+    fn show(&mut self, name: &str) {
+        self.shown = Some(self.agent.door.connected(self.number, name));
     }
 }
 
@@ -296,7 +307,7 @@ impl Drop for Active<'_> {
         let mut active = lock(&self.agent.active);
         // At the same time. Whoever sees in the tray that nobody is connected can connect right away.
         self.shown = None;
-        *active = None;
+        active.retain(|(number, _)| *number != self.number);
     }
 }
 

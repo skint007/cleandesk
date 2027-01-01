@@ -179,7 +179,7 @@ impl Room {
                     return Ok(());
                 }
                 self.history.add(Message { id: 0, own: true, text: text.clone(), state: State::Shown });
-                self.tell(AgentToViewer::Chat(text)).await
+                self.tell(AgentToViewer::Chat { by: None, text }).await
             }
             FromWindow::Failed(reason) => {
                 // It can come from another program too. Quoted, it cannot look like more than one entry.

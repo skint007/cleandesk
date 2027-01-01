@@ -35,6 +35,8 @@ pub(crate) struct Door {
     numbers: AtomicU64,
     /// There is something to save or to say.
     changed: Notify,
+    /// The sessions that are open, and the names of who is connected.
+    connected: Mutex<Vec<(u64, String)>>,
 }
 
 #[derive(Default)]
@@ -67,6 +69,7 @@ impl Door {
             server: Mutex::default(),
             numbers,
             changed: Notify::new(),
+            connected: Mutex::default(),
         }
     }
 
@@ -339,8 +342,15 @@ impl Door {
 
     /// Notes that someone is connected until the result is dropped. `session` is its number.
     pub fn connected(&self, session: u64, name: &str) -> Connected<'_> {
-        self.status.send_modify(|status| status.connected = Some((session, name.to_owned())));
-        Connected(self)
+        self.change_connected(|all| all.push((session, name.to_owned())));
+        Connected(self, session)
+    }
+
+    /// The tray only knows one of them, which is the one who came first.
+    fn change_connected(&self, change: impl FnOnce(&mut Vec<(u64, String)>)) {
+        let mut all = lock(&self.connected);
+        change(&mut all);
+        self.status.send_modify(|status| status.connected = all.first().cloned());
     }
 }
 
@@ -348,11 +358,12 @@ fn allowed(numbers: &AtomicU64, Trusted { id, name }: Trusted) -> Allowed {
     Allowed { number: numbers.fetch_add(1, Ordering::Relaxed), id, name }
 }
 
-pub(crate) struct Connected<'a>(&'a Door);
+/// Also has the number of the session.
+pub(crate) struct Connected<'a>(&'a Door, u64);
 
 impl Drop for Connected<'_> {
     fn drop(&mut self) {
-        self.0.status.send_modify(|status| status.connected = None);
+        self.0.change_connected(|all| all.retain(|(session, _)| *session != self.1));
     }
 }
 
