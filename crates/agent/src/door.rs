@@ -41,6 +41,9 @@ pub(crate) struct Door {
 struct Server {
     /// Set while there is one.
     connection: Option<mpsc::Sender<AgentToServer>>,
+    /// What it has said last on this connection. Another one says nothing about now, because an admin can have changed
+    /// it in between.
+    says: Option<Access>,
     /// What someone here has chosen, until the server was told.
     choice: Option<Access>,
     /// Who is always allowed, as the server was last told on this connection.
@@ -89,12 +92,17 @@ impl Door {
         Ok(tokio::task::spawn_blocking(save).await?)
     }
 
-    /// Whether someone here has to allow it when `person` connects, given what the server says is set. Can change at
-    /// any time, so look again when it matters.
-    pub fn asks(&self, server_says: Access, person: &PersonId) -> bool {
+    /// Whether someone here has to allow it when `person` connects. Can change at any time, so look again when it
+    /// matters.
+    ///
+    /// `offered` is what came with the offer. The server can have said something else before that or since, because
+    /// the two take different ways and can overtake each other. So nobody gets in unless both agree.
+    pub fn asks(&self, offered: Access, person: &PersonId) -> bool {
+        let server = lock(&self.server);
         let status = self.status.borrow();
-        (status.locked || server_says == Access::Ask)
-            && !status.always_allowed.iter().any(|allowed| allowed.id == *person)
+        let is_open =
+            !status.locked && offered == Access::Unattended && server.says == Some(Access::Unattended);
+        !is_open && !status.always_allowed.iter().any(|allowed| allowed.id == *person)
     }
 
     /// Does not ask about this person any more, as someone at the computer has chosen. The name has to be the one
@@ -228,7 +236,7 @@ impl Door {
             }
         }
         let mut server = lock(&self.server);
-        let Server { connection: Some(connection), choice: unsaid, said } = &mut *server else {
+        let Server { connection: Some(connection), choice: unsaid, said, .. } = &mut *server else {
             // The next login says it again.
             return true;
         };
@@ -289,7 +297,8 @@ impl Door {
 
     /// Notes what the server says is set for this computer.
     pub fn server_says(&self, access: Access) {
-        let server = lock(&self.server);
+        let mut server = lock(&self.server);
+        server.says = Some(access);
         self.status.send_modify(|status| {
             // It is no answer if the server has not been asked yet.
             if access == Access::Unattended && status.releasing && server.choice.is_none() {
@@ -306,7 +315,7 @@ impl Door {
     pub fn online(&self, connection: mpsc::Sender<AgentToServer>) -> Online<'_> {
         let mut server = lock(&self.server);
         let choice = self.status.borrow().locked.then_some(Access::Ask);
-        *server = Server { connection: Some(connection), choice, said: None };
+        *server = Server { connection: Some(connection), says: None, choice, said: None };
         self.status.send_modify(|status| status.online = true);
         drop(server);
         self.changed.notify_one();
@@ -438,7 +447,7 @@ mod tests {
             self.door.status.borrow().clone()
         }
 
-        /// What counts for a stranger while the server says that nobody asks.
+        /// What counts for a stranger who was offered to get in without asking.
         fn access(&self) -> Access {
             if self.door.asks(Unattended, &"stranger".into()) { Ask } else { Unattended }
         }
@@ -463,8 +472,8 @@ mod tests {
     #[test]
     fn being_asked_counts_immediately_and_for_good() {
         let home = Home::new(false);
+        home.server_says(Unattended);
         assert_eq!(home.access(), Unattended);
-        // Also without a server.
         home.choose(Ask);
         assert_eq!(home.access(), Ask);
         assert!(home.saved().ask_first);
@@ -476,6 +485,33 @@ mod tests {
         let _online = home.online(tx);
         assert_eq!(told(&mut server), [Ask]);
         assert_eq!(home.status(), Status { online: true, ..Home::new(true).status() });
+    }
+
+    #[test]
+    fn only_what_the_server_says_now_lets_anybody_in() {
+        let home = Home::new(false);
+        home.always_allow(&"friend".into(), "Anna");
+        let friend_gets_in =
+            || !home.door.asks(Unattended, &"friend".into()) && !home.door.asks(Ask, &"friend".into());
+        for _ in 0..2 {
+            let (tx, _server) = mpsc::channel(4);
+            let online = home.online(tx);
+            // An offer can come before the server has said what is set, also after connecting again.
+            assert!(home.access() == Ask && friend_gets_in());
+            home.server_says(Unattended);
+            assert!(home.access() == Unattended && friend_gets_in());
+            // What was offered when it was still different.
+            assert!(home.door.asks(Ask, &"stranger".into()));
+            home.server_says(Ask);
+            assert!(home.access() == Ask && friend_gets_in());
+            home.server_says(Unattended);
+            assert_eq!(home.access(), Unattended);
+            // From here on, an admin can change it without us.
+            drop(online);
+            assert!(home.access() == Ask && friend_gets_in());
+            // That is no choice of someone here.
+            assert!(!home.status().locked && !home.saved().ask_first);
+        }
     }
 
     #[tokio::test]
