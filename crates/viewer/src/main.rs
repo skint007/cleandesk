@@ -65,14 +65,23 @@ fn main() -> Result<()> {
         }
     }
     let options = NativeOptions { viewport, ..Default::default() };
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let grab = Grab::default();
+    let mut event_loop = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(windows)]
+    let typed = cleandesk_chat::alt_numbers::Typed::default();
+    #[cfg(windows)]
+    cleandesk_viewer::keyboard::hear_alt_numbers(&mut event_loop, grab.clone(), typed.clone());
+    let event_loop = event_loop.build()?;
     let app = eframe::create_native(
         "CleanDesk",
         options,
         Box::new({
             let grab = grab.clone();
-            move |cc| Ok(Box::new(App::new(cc, settings, grab, agent, before)))
+            move |cc| {
+                #[cfg(windows)]
+                typed.install(&cc.egui_ctx);
+                Ok(Box::new(App::new(cc, settings, grab, agent, before)))
+            }
         }),
         &event_loop,
     );

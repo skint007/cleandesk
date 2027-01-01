@@ -8,12 +8,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use cleandesk_chat::alt_numbers::{AltNumbers, Typed};
 use cleandesk_proto::{InputEvent, keys};
 use eframe::{EframeWinitApplication, UserEvent};
 use tokio::sync::mpsc::UnboundedSender;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
+#[cfg(windows)]
+use winit::event_loop::EventLoopBuilder;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::WindowId;
 
@@ -70,6 +74,11 @@ impl Grab {
         let _ = self.0.wake.set(wake);
     }
 
+    /// Whether what somebody types now is for us.
+    pub fn is_for_app(&self) -> bool {
+        matches!(*self.target(), Target::App)
+    }
+
     pub fn released(&self) -> bool {
         self.0.released.load(Ordering::Relaxed)
     }
@@ -105,6 +114,22 @@ impl Grab {
             let _ = target.send(event);
         }
     }
+}
+
+/// Shows `typed` what winit does not know, see [`cleandesk_chat::alt_numbers`]. Nothing of it goes to another computer: that
+/// gets Alt and the digits, and makes the character itself.
+#[cfg(windows)]
+pub fn hear_alt_numbers(builder: &mut EventLoopBuilder<UserEvent>, grab: Grab, typed: Typed) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    let mut numbers = AltNumbers::default();
+    builder.with_msg_hook(move |message| {
+        // SAFETY: winit passes the message that it has just got from Windows.
+        let message = unsafe { &*message.cast::<MSG>() };
+        let character = numbers.hear(message.hwnd as isize, message.message, message.wParam);
+        character.map(|character| grab.is_for_app().then(|| typed.add(character))).is_some()
+    });
 }
 
 /// Wraps the eframe application to see its events first.
