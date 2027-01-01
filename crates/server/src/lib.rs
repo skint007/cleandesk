@@ -589,7 +589,8 @@ impl Server {
         let delivered = tokio::time::timeout(OFFER_TIMEOUT, async {
             let ticket = ticket.clone();
             // First, what is set for it, which it may not know yet, because it has just come online or that has just
-            // changed. It would ask although nobody has to, and maybe nobody is there to answer.
+            // changed. It would ask although nobody has to, and maybe nobody is there to answer. Once nothing is left here,
+            // it is in the queue, see `pass_on`.
             news.wait_for(|news| news.answer.is_none() && news.now.is_none()).await.ok()?;
             // It can have come back just now, and not know yet.
             if ask_again {

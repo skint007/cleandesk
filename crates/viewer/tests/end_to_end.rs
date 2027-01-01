@@ -1629,6 +1629,7 @@ async fn four_people_at_one_computer() {
     // Calls themselves like somebody else. At the computer, they can be told apart.
     let (dora, eve) = (add("dora"), add("eve"));
     let fourth = connect(&world, &dora, "Admin").await;
+    until_in(&fourth, "a frame", || fourth.frames() > 0).await;
     until("four", || [&admin, &guest, &cleo, &fourth].iter().all(|s| s.everyone().people.len() == 4)).await;
     assert!(is(&[("Admin", "admin"), ("Guest", "guest"), ("Cleo", "cleo"), ("Admin", "dora")]));
     ends_because(&connect(&world, &eve, "Eve").await, "4 people are connected").await;
