@@ -357,8 +357,8 @@ struct Item {
     points: Vec<Point>,
     /// When it appeared, or was finished.
     since: Option<Instant>,
-    /// Different from what is on the canvas.
-    changed: bool,
+    /// From which point on it is different from what is on the canvas, if it is.
+    changed: Option<usize>,
     /// Where it is on the canvas.
     drawn: Option<Area>,
 }
@@ -387,7 +387,7 @@ impl Scene {
     }
 
     pub fn apply(&mut self, mark: Mark, now: Instant) {
-        let new = |kind, points, since| Item { kind, points, since, changed: true, drawn: None };
+        let new = |kind, points, since| Item { kind, points, since, changed: Some(0), drawn: None };
         match mark {
             Mark::Pointer(None) => {
                 if let Some(pointer) = self.pointer.take() {
@@ -397,7 +397,7 @@ impl Scene {
             Mark::Pointer(Some(at)) => {
                 let pointer = self.pointer.get_or_insert_with(|| new(Kind::Pointer, vec![], None));
                 pointer.points = vec![at];
-                pointer.changed = true;
+                pointer.changed = Some(0);
             }
             Mark::Ping(at) => self.add(new(Kind::Ping, vec![at], Some(now))),
             Mark::Start { shape, fades, at } => {
@@ -406,14 +406,17 @@ impl Scene {
             }
             Mark::Extend(points) => {
                 if let Some(item) = self.unfinished() {
-                    if !matches!(item.kind, Kind::Drawing { shape: Shape::Pen, .. }) {
+                    let from = if !matches!(item.kind, Kind::Drawing { shape: Shape::Pen, .. }) {
                         item.points.truncate(1);
                         item.points.extend(points.last());
+                        0
                     } else {
-                        let room = MAX_POINTS.saturating_sub(item.points.len());
-                        item.points.extend(points.into_iter().take(room));
-                    }
-                    item.changed = true;
+                        let before = item.points.len();
+                        item.points.extend(points.into_iter().take(MAX_POINTS.saturating_sub(before)));
+                        // The line ended at the last one, and now has a curve there, which starts before it.
+                        before.saturating_sub(2)
+                    };
+                    item.changed = Some(item.changed.map_or(from, |other| other.min(from)));
                     self.limit_points();
                 }
             }
@@ -491,7 +494,7 @@ impl Scene {
     fn forget_canvas(&mut self) {
         self.leftover.clear();
         for item in self.items.iter_mut().chain(&mut self.pointer) {
-            item.changed = true;
+            item.changed = Some(0);
             item.drawn = None;
         }
     }
@@ -513,15 +516,25 @@ impl Scene {
         damage.extend(std::mem::take(&mut self.leftover).0);
         for item in self.items.iter_mut().chain(&mut self.pointer) {
             // Those that move by themselves.
-            item.changed |= match item.kind {
+            let is_moving = match item.kind {
                 Kind::Ping => true,
                 Kind::Drawing { .. } => item.opacity(now) < 1.0,
                 Kind::Pointer => false,
             };
-            if std::mem::take(&mut item.changed) {
-                let before = item.drawn;
-                item.drawn = item.area(canvas, scale, self.label_at);
-                damage.extend(before.into_iter().chain(item.drawn));
+            let changed = item.changed.take();
+            match if is_moving { Some(0) } else { changed } {
+                None => {}
+                Some(0) => {
+                    let before = item.drawn;
+                    item.drawn = item.area(0, canvas, scale, self.label_at);
+                    damage.extend(before.into_iter().chain(item.drawn));
+                }
+                // A long line can go across the whole screen, where drawing everything again takes too long.
+                Some(from) => {
+                    let end = item.area(from, canvas, scale, None);
+                    item.drawn = item.drawn.into_iter().chain(end).reduce(Area::union);
+                    damage.extend(end);
+                }
             }
         }
     }
@@ -597,7 +610,7 @@ impl Board {
             if scene.label_at != at {
                 scene.label_at = at;
                 // Also if it only makes room for somebody else.
-                scene.pointer.iter_mut().for_each(|pointer| pointer.changed = true);
+                scene.pointer.iter_mut().for_each(|pointer| pointer.changed = Some(0));
             }
         }
     }
@@ -756,9 +769,9 @@ impl Item {
         }
     }
 
-    /// `label` belongs to a pointer.
-    fn area(&self, canvas: &Pixmap, scale: f32, label: Option<Label>) -> Option<Area> {
-        let points: Vec<_> = self.points.iter().map(place_on(canvas)).collect();
+    /// Where it is from this point on. `label` belongs to a pointer.
+    fn area(&self, from: usize, canvas: &Pixmap, scale: f32, label: Option<Label>) -> Option<Area> {
+        let points: Vec<_> = self.points[from..].iter().map(place_on(canvas)).collect();
         match self.kind {
             Kind::Pointer => {
                 let (x, y) = points[0];
@@ -936,6 +949,8 @@ mod tests {
         board: Board,
         canvas: Pixmap,
         now: Instant,
+        /// How different a pixel may be if only a part is drawn.
+        rounding: u8,
     }
 
     impl Test {
@@ -947,6 +962,7 @@ mod tests {
                 board: Board { scenes, ..Board::default() },
                 canvas: Pixmap::new(400, 300).unwrap(),
                 now: Instant::now(),
+                rounding: 1,
             }
         }
 
@@ -975,9 +991,8 @@ mod tests {
             let mut fresh = Pixmap::new(400, 300).unwrap();
             self.board.forget_canvas();
             self.board.draw(&mut fresh, 1.0, self.now);
-            // Except for the rounding.
             let mut pairs = self.canvas.data().iter().zip(fresh.data());
-            assert!(pairs.all(|(now, fresh)| now.abs_diff(*fresh) <= 1));
+            assert!(pairs.all(|(now, fresh)| now.abs_diff(*fresh) <= self.rounding));
             changed
         }
 
@@ -1126,6 +1141,26 @@ mod tests {
         assert!(changed.iter().map(Area::size).sum::<u64>() < 400 * 300 / 10, "{changed:?}");
         // Nothing has to be drawn for the one who does not move.
         assert_eq!(test.apply(ANNA, Mark::Pointer(Some((2100, 2000)))).draw().len(), 1);
+    }
+
+    #[test]
+    fn a_long_line_only_costs_what_is_new() {
+        let mut test = Test::new(1);
+        // The soft edge of a curve is not quite the same if it goes out of the part that is drawn.
+        test.rounding = 64;
+        // Goes across itself again and again.
+        let point = |step: u16| {
+            let angle = f32::from(step) / 6.0;
+            let at = |part: f32| ((0.5 + 0.4 * part) * f32::from(END)) as u16;
+            (at((angle * 1.9).sin()), at((angle * 2.3).cos()))
+        };
+        test.apply(ANNA, Mark::Start { shape: Shape::Pen, fades: false, at: point(0) }).draw();
+        for step in 1..200 {
+            let changed = test.apply(ANNA, Mark::Extend(vec![point(step)])).draw();
+            assert!(changed.iter().map(Area::size).sum::<u64>() < 400 * 300 / 4, "{changed:?}");
+        }
+        test.apply(ANNA, Mark::Undo).draw();
+        assert!(test.is_blank());
     }
 
     #[test]
