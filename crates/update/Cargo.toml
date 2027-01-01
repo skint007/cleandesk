@@ -2,6 +2,10 @@
 name = "cleandesk-update"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [dependencies]
 anyhow = "1.0.105"
