@@ -286,7 +286,7 @@ impl Room {
                     }
                     Ok(())
                 }
-                answer = answer => self.answered(answer),
+                answer = answer => self.answered(answer).await,
                 Some(msg) = heard => match msg {
                     SoundMsg::Failed(reason) => self.end(&shortened(reason)),
                     msg => {
@@ -354,7 +354,7 @@ impl Room {
         self.question.as_ref().is_some_and(|question| question.number == number)
     }
 
-    fn answered(&mut self, answer: Result<bool>) -> Result<(), Over> {
+    async fn answered(&mut self, answer: Result<bool>) -> Result<(), Over> {
         let Some(question) = self.question.take() else { return Ok(()) };
         self.tell(News::Answered)?;
         match (answer, question.why) {
@@ -365,7 +365,7 @@ impl Room {
             }
             (Ok(true), why) => {
                 info!("someone at the computer has agreed to a call");
-                self.open_window(why == Why::Here)
+                self.open_window(why == Why::Here).await
             }
             (_, Why::Again) => Ok(()),
             (Ok(false), Why::Viewer) => self.end("they have declined, or nobody has answered"),
@@ -374,9 +374,9 @@ impl Room {
         }
     }
 
-    fn open_window(&mut self, offer: bool) -> Result<(), Over> {
+    async fn open_window(&mut self, offer: bool) -> Result<(), Over> {
         self.microphone = Microphone::default();
-        match self.backend.call_window(Start { viewer: self.caller.who().to_owned() }) {
+        match self.backend.call_window(Start { viewer: self.caller.who().to_owned() }).await {
             Ok(window) => {
                 self.window = Some(window);
                 self.stage = Stage::Opening { offer };

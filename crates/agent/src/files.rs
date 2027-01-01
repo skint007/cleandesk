@@ -105,7 +105,9 @@ pub mod helper {
         output: &mut OwnedWriteHalf,
         ended: &mut watch::Receiver<()>,
     ) -> Option<Result<()>> {
-        Some(match start()? {
+        // Windows can take a while for it. If the session ends meanwhile, `relay` notices that.
+        let started = tokio::task::spawn_blocking(start).await;
+        Some(match started.unwrap_or_else(|e| Some(Err(e.into())))? {
             Ok(helper) => relay(helper, request, input, output, ended).await,
             Err(e) => Err(e),
         })

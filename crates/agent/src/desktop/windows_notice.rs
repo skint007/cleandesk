@@ -1,8 +1,10 @@
 //! Small windows for the person at the computer: the question whether to let someone in, and the note that
 //! someone is connected. Windows' own message box is always light, so these are drawn here.
 
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -95,7 +97,7 @@ pub(super) fn ask(
     ready: oneshot::Sender<u32>,
 ) -> io::Result<Answer> {
     let deadline = Some(Instant::now() + ASK_TIME);
-    let mut notice = Notice::new(question, origin.unwrap_or_default(), form, deadline);
+    let notice = Rc::new(Notice::new(question, origin.unwrap_or_default(), form, deadline));
     let (width, padding, gap) = (notice.scale(440), notice.scale(22), notice.scale(8));
     let button_height = notice.scale(34);
     let text = notice.measure(width - 2 * padding);
@@ -138,12 +140,12 @@ pub(super) fn ask(
         MessageBeep(MB_ICONQUESTION);
         run(&window, ready, notice.form.only_here);
     }
-    Ok(notice.answer.unwrap_or(Answer::No))
+    Ok(notice.answer.get().unwrap_or(Answer::No))
 }
 
 /// Shows a line above the taskbar until it is taken away.
 pub(super) fn announce(text: &str, ready: oneshot::Sender<u32>) -> io::Result<()> {
-    let mut notice = Notice::new(text, "", Form::note(), None);
+    let notice = Rc::new(Notice::new(text, "", Form::note(), None));
     let (size, margin) = ((notice.scale(340), notice.scale(34)), notice.scale(12));
     unsafe {
         let extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -184,7 +186,14 @@ struct Window(HWND);
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe { DestroyWindow(self.0) };
+        NOTICE.set(None);
     }
+}
+
+thread_local! {
+    /// What is in the window of this thread, which has only one, see [`Shown::new`]. Not kept in the window, where every
+    /// program can read it, and those with as many rights as we have can change it.
+    static NOTICE: RefCell<Option<Rc<Notice>>> = const { RefCell::new(None) };
 }
 
 struct Colors {
@@ -217,7 +226,8 @@ const DARK: Colors = Colors {
     accent: rgb(96, 205, 255),
 };
 
-/// What is in a window. Outlives it.
+/// What is in a window. Messages can arrive while another one is being handled, so nobody ever has this for themselves
+/// alone.
 struct Notice {
     dark: bool,
     dpi: i32,
@@ -226,7 +236,7 @@ struct Notice {
     form: Form,
     /// `None` if this is not a question.
     deadline: Option<Instant>,
-    answer: Option<Answer>,
+    answer: Cell<Option<Answer>>,
     font: HFONT,
     small_font: HFONT,
 }
@@ -253,7 +263,7 @@ impl Notice {
             origin: origin.to_owned(),
             form,
             deadline,
-            answer: None,
+            answer: Cell::new(None),
             font: font(percent, weight),
             small_font: font(100, 400),
         }
@@ -310,7 +320,7 @@ impl Notice {
     /// Creates a window with room for `size`. `place` says where, given its outer size and the part of the
     /// main screen that is not covered by the taskbar.
     unsafe fn create(
-        &mut self,
+        self: &Rc<Self>,
         style: WINDOW_STYLE,
         extended: WINDOW_EX_STYLE,
         (width, height): (i32, i32),
@@ -354,7 +364,7 @@ impl Notice {
             // For the title bar. Older versions of Windows do not know this, and keep a light one.
             let attribute = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
             DwmSetWindowAttribute(window.0, attribute, (&raw const dark).cast(), size_of::<i32>() as u32);
-            SetWindowLongPtrW(window.0, GWLP_USERDATA, (&raw mut *self) as isize);
+            NOTICE.set(Some(self.clone()));
             Ok(window)
         }
     }
@@ -418,11 +428,11 @@ impl Notice {
         }
     }
 
-    fn settle(&mut self, answer: Answer) {
+    fn settle(&self, answer: Answer) {
         // Only the first one counts. A yes can come too late, if the computer was too busy to take the question
         // away in time.
         let answer = if self.time_left().is_zero() { Answer::No } else { answer };
-        self.answer.get_or_insert(answer);
+        self.answer.set(self.answer.get().or(Some(answer)));
         unsafe { PostQuitMessage(0) };
     }
 }
@@ -453,31 +463,27 @@ unsafe fn fill(dc: HDC, area: &RECT, color: COLORREF) {
 }
 
 unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let notice = NOTICE.with_borrow(Clone::clone);
+    // SAFETY: Windows calls this on the thread of the window, with what belongs to the message.
     unsafe {
-        // SAFETY: set by `create` to a notice that outlives the window and is only used on this thread.
-        // Messages can arrive while another one is being handled, so no reference is kept across a call
-        // that sends any.
-        let notice = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Notice;
-        if notice.is_null() {
-            return DefWindowProcW(window, msg, wparam, lparam);
-        }
+        let Some(notice) = notice else { return DefWindowProcW(window, msg, wparam, lparam) };
         match msg {
-            WM_PAINT => (*notice).paint(window),
+            WM_PAINT => notice.paint(window),
             WM_ERASEBKGND => return 1,
-            WM_DRAWITEM => (*notice).paint_button(&*(lparam as *const DRAWITEMSTRUCT)),
+            WM_DRAWITEM => notice.paint_button(&*(lparam as *const DRAWITEMSTRUCT)),
             // Declining is what happens if someone presses a key without looking.
             WM_SETFOCUS => _ = SetFocus(GetDlgItem(window, IDNO)),
             WM_TIMER => {
-                if (*notice).time_left().is_zero() {
-                    (*notice).settle(Answer::No);
+                if notice.time_left().is_zero() {
+                    notice.settle(Answer::No);
                 }
                 InvalidateRect(window, null(), FALSE);
             }
-            WM_CLOSE => (*notice).settle(Answer::No),
+            WM_CLOSE => notice.settle(Answer::No),
             WM_COMMAND => match (wparam & 0xffff) as i32 {
-                IDYES => (*notice).settle(Answer::Once),
-                IDALWAYS => (*notice).settle(Answer::Always),
-                IDNO | IDCANCEL => (*notice).settle(Answer::No),
+                IDYES => notice.settle(Answer::Once),
+                IDALWAYS => notice.settle(Answer::Always),
+                IDNO | IDCANCEL => notice.settle(Answer::No),
                 // The Enter key, which is for the button that has the focus.
                 IDOK => {
                     let focus = GetFocus();
@@ -488,7 +494,7 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
                     } else {
                         Answer::No
                     };
-                    (*notice).settle(answer);
+                    notice.settle(answer);
                 }
                 _ => {}
             },

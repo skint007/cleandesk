@@ -514,7 +514,7 @@ fn keep_running(
     let program = std::env::current_exe()?;
     let log = config::data_dir()?.join("agent.log");
     let command = format!("\"{}\" run --log-file \"{}\"", program.display(), log.display());
-    let mut agent: Option<(u32, Process)> = None;
+    let mut agent: Option<(u32, Agent)> = None;
     let mut started = Instant::now();
     // Someone at the computer does not want the agent for now.
     let mut quit = false;
@@ -522,13 +522,12 @@ fn keep_running(
     let mut problem = None;
     loop {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
-        let running = agent.as_ref().is_some_and(|(_, process)| !process.has_exited());
+        let running = agent.as_ref().is_some_and(|(_, agent)| !agent.0.has_exited());
         if quit || session == NO_SESSION || running && started.elapsed() > Duration::from_secs(60) {
             update::AGENT_RUNS.store(true, Ordering::Relaxed);
         }
-        if agent.as_ref().is_some_and(|(running_in, process)| *running_in != session || process.has_exited())
-        {
-            let code = agent.as_ref().and_then(|(_, process)| process.exit_code());
+        if agent.as_ref().is_some_and(|(running_in, agent)| *running_in != session || agent.0.has_exited()) {
+            let code = agent.as_ref().and_then(|(_, agent)| agent.0.exit_code());
             // Dropping it ends the process if it is still running.
             agent = None;
             if code == Some(update::REPLACED as u32) && restarts {
@@ -541,7 +540,9 @@ fn keep_running(
         } else if agent.is_none() && !quit && session != NO_SESSION {
             update::repair(&program);
             match Process::start(&command, session) {
-                Ok(process) => (agent, problem, started) = (Some((session, process)), None, Instant::now()),
+                Ok(process) => {
+                    (agent, problem, started) = (Some((session, Agent(process))), None, Instant::now());
+                }
                 Err(e) => {
                     let reason = Some(format!("{e:#}"));
                     if problem != reason {
@@ -558,7 +559,7 @@ fn keep_running(
             Ok(Event::Run) => {
                 quit = false;
                 // It has just ended because someone quit it, but this came after that.
-                agent.take_if(|(_, process)| process.exit_code() == Some(QUIT as u32));
+                agent.take_if(|(_, agent)| agent.0.exit_code() == Some(QUIT as u32));
             }
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 stopping()?;
@@ -687,34 +688,34 @@ pub(crate) fn open_as_user(program: &Path, argument: &str) -> io::Result<()> {
 }
 
 /// Ends every process in it when its handle is closed.
-fn create_job() -> io::Result<HANDLE> {
+fn create_job() -> io::Result<Owned> {
+    // SAFETY: the limits have the type that belongs to this question, and Windows copies them.
     unsafe {
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let job = Owned(job);
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         // What these processes start belongs to the job too, unless it says otherwise, as `open_as_user` does.
         limits.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        let set = check(SetInformationJobObject(
-            job,
+        check(SetInformationJobObject(
+            job.0,
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
             size_of_val(&limits) as u32,
-        ));
-        if let Err(e) = set {
-            CloseHandle(job);
-            return Err(e);
-        }
+        ))?;
         Ok(job)
     }
 }
 
-/// A process that ends when this is dropped, or if the service itself dies.
+/// A process that ends when this is dropped, or if the service itself dies. Dropping it does not wait for the end.
+/// Starting one can take a while, for example because Windows checks the program for viruses.
 pub(crate) struct Process {
-    handle: HANDLE,
-    job: HANDLE,
+    handle: Owned,
+    /// Nobody else has it, so closing it ends the process.
+    job: Owned,
 }
 
 // SAFETY: handles can be used from any thread.
@@ -767,7 +768,7 @@ impl Process {
 
     /// Lets it bring its window to the front, for when the user has just clicked on us.
     pub fn allow_foreground(&self) {
-        unsafe { AllowSetForegroundWindow(GetProcessId(self.handle)) };
+        unsafe { AllowSetForegroundWindow(GetProcessId(self.handle.0)) };
     }
 
     /// Without an `environment`, the program gets ours.
@@ -802,8 +803,6 @@ impl Process {
     ) -> io::Result<Self> {
         unsafe {
             let job = create_job()?;
-            let mut started = Self { handle: null_mut(), job };
-
             let mut command = wide(command);
             let mut desktop = wide("winsta0\\default");
             let mut startup: STARTUPINFOW = std::mem::zeroed();
@@ -827,38 +826,37 @@ impl Process {
                 &startup,
                 &mut info,
             ))?;
-            started.handle = info.hProcess;
+            let (handle, thread) = (Owned(info.hProcess), Owned(info.hThread));
             // In the job before it runs, so it cannot outlive us.
-            let assigned = check(AssignProcessToJobObject(job, info.hProcess));
-            if assigned.is_err() {
-                TerminateProcess(info.hProcess, 1);
+            if let Err(e) = check(AssignProcessToJobObject(job.0, handle.0)) {
+                TerminateProcess(handle.0, 1);
+                return Err(e);
             }
-            ResumeThread(info.hThread);
-            CloseHandle(info.hThread);
-            assigned.map(|()| started)
+            ResumeThread(thread.0);
+            Ok(Self { handle, job })
         }
     }
 
     fn has_exited(&self) -> bool {
-        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.handle.0, 0) == WAIT_OBJECT_0 }
     }
 
     /// `None` while it is running.
     fn exit_code(&self) -> Option<u32> {
         let mut code = 0;
-        (self.has_exited() && unsafe { GetExitCodeProcess(self.handle, &mut code) } != 0).then_some(code)
+        (self.has_exited() && unsafe { GetExitCodeProcess(self.handle.0, &mut code) } != 0).then_some(code)
     }
 }
 
-impl Drop for Process {
+/// The one that the service runs. Dropping it waits until it has ended, because the next one needs its port.
+struct Agent(Process);
+
+impl Drop for Agent {
     fn drop(&mut self) {
+        // SAFETY: both handles are open for as long as the process is ours.
         unsafe {
-            CloseHandle(self.job);
-            if !self.handle.is_null() {
-                // The new process needs the port this one is using.
-                WaitForSingleObject(self.handle, 5000);
-                CloseHandle(self.handle);
-            }
+            TerminateJobObject(self.0.job.0, 1);
+            WaitForSingleObject(self.0.handle.0, 5000);
         }
     }
 }
@@ -905,10 +903,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "has to run as SYSTEM"]
+    fn only_the_end_of_the_agent_is_waited_for() {
+        let start = || {
+            let program = system_directory().unwrap().join("ping.exe");
+            let session = unsafe { WTSGetActiveConsoleSessionId() };
+            let command = format!("\"{}\" -n 60 127.0.0.1", program.display());
+            let process = Process::start(&command, session).unwrap();
+            // SAFETY: the process is there, and nobody else has the new handle.
+            let other = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, FALSE, GetProcessId(process.handle.0)) };
+            assert!(!other.is_null());
+            (process, Owned(other))
+        };
+        let ends_within =
+            |process: &Owned, time| unsafe { WaitForSingleObject(process.0, time) } == WAIT_OBJECT_0;
+
+        let (agent, process) = start();
+        assert!(!ends_within(&process, 200));
+        drop(Agent(agent));
+        assert!(ends_within(&process, 0));
+
+        let (helper, process) = start();
+        assert!(!ends_within(&process, 200));
+        let dropped = Instant::now();
+        drop(helper);
+        assert!(dropped.elapsed() < Duration::from_millis(100), "{:?}", dropped.elapsed());
+        assert!(ends_within(&process, 2000));
+    }
+
+    #[test]
     #[ignore = "has to run as SYSTEM while somebody is signed in"]
     fn the_viewer_belongs_to_the_user() {
         // As the agent does.
-        unsafe { check(AssignProcessToJobObject(create_job().unwrap(), GetCurrentProcess())).unwrap() };
+        let job = create_job().unwrap();
+        unsafe { check(AssignProcessToJobObject(job.0, GetCurrentProcess())).unwrap() };
+        // Closing it would end us.
+        std::mem::forget(job);
         let shared = PathBuf::from(std::env::var_os("PUBLIC").unwrap()).join("cleandesk-test.txt");
         let _ = std::fs::remove_file(&shared);
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
