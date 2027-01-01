@@ -1,4 +1,4 @@
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -73,12 +73,19 @@ enum Command {
         /// Name or ID
         computer: String,
     },
+    /// Print the licences of everything that is built into CleanDesk
+    Licences,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let cli = Cli::parse();
+    if matches!(cli.command, Command::Licences) {
+        // Without a database, because it would create one.
+        std::io::stdout().write_all(include_bytes!("../../../THIRD-PARTY-LICENCES.txt"))?;
+        return Ok(());
+    }
     let path = match cli.db {
         Some(path) => path,
         None => dirs::data_dir().context("no data directory; pass --db")?.join("cleandesk/server.db"),
@@ -86,6 +93,7 @@ async fn main() -> Result<()> {
     let db = Db::open(&path)?;
 
     match cli.command {
+        Command::Licences => unreachable!("handled above"),
         Command::Serve { bind, port, updates } => {
             let address = net::listen_address(bind, port)?;
             if !net::is_private(address.ip()) {
