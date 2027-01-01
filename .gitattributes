@@ -1,0 +1,2 @@
+# packaging/licences/generate.py --check compares every byte, also on Windows.
+/THIRD-PARTY-LICENCES.txt text eol=lf
