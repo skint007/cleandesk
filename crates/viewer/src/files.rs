@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_files::{MAX_ENTRIES, MAX_NAME, Progress, Received, receive, send};
+use cleandesk_files::{MAX_ENTRIES, MAX_NAME, Progress, Received, readable, receive, send};
 use cleandesk_proto::net::{self, Halves};
 use cleandesk_proto::{
     CONTROL_LIMIT, FileMsg, FileRequest, Listing, SESSION_VERSION, Secret, VIDEO_LIMIT, ViewerToAgent,
@@ -126,7 +126,9 @@ impl Files {
     /// Copies a file or folder to the downloads folder here.
     pub fn download(&self, path: String, name: String) {
         let inner = self.0.clone();
-        self.0.transfer(name, false, move |id| async move { inner.download(id, path).await });
+        self.0.transfer(readable(&name).into_owned(), false, move |id| async move {
+            inner.download(id, path).await
+        });
     }
 
     /// Copies files and folders to a folder on the other computer.
@@ -269,7 +271,8 @@ impl Inner {
     }
 
     async fn download(&self, id: u64, path: String) -> Result<Option<String>> {
-        std::fs::create_dir_all(&self.downloads)
+        tokio::fs::create_dir_all(&self.downloads)
+            .await
             .with_context(|| format!("could not create {}", self.downloads.display()))?;
         let (mut input, _output) = self.request(FileRequest::Download { path }).await?;
         let on_progress = |progress| self.set_status(id, Status::Running(progress));
