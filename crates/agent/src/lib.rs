@@ -132,12 +132,7 @@ impl Agent {
         if tokio::time::timeout(Duration::from_secs(5), end).await.is_err() {
             warn!("the session does not end, quitting anyway");
         }
-        // Ending now would undo what someone has just chosen.
-        let door = self.door.clone();
-        let saved = tokio::task::spawn_blocking(move || door.settle().is_some());
-        if !matches!(tokio::time::timeout(Duration::from_secs(5), saved).await, Ok(Ok(true))) {
-            warn!("the last choice could not be saved, quitting anyway");
-        }
+        self.door.finish().await;
         // For the icon.
         tokio::time::sleep(Duration::from_millis(300)).await;
         true
@@ -215,6 +210,9 @@ pub async fn run(
         std::future::pending().await
     };
     tokio::spawn(update::stay_current(agent.clone()));
+    // Goes on after this function, because quitting stops the service, which ends us in the same way.
+    #[cfg(unix)]
+    tokio::spawn(end_when_told(agent.door.clone()));
     let serve = async {
         let listener = listener.await;
         let bound = listener.local_addr()?;
@@ -244,6 +242,19 @@ pub async fn run(
             Ok(())
         }
     }
+}
+
+/// Ends the program when the system says so, for example because `cleandesk-agent setup` starts the service again. What
+/// someone has just chosen is saved first.
+#[cfg(unix)]
+async fn end_when_told(door: Arc<Door>) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // Without this, the signal ends us right away.
+    let Ok(mut told) = signal(SignalKind::terminate()) else { return };
+    told.recv().await;
+    door.finish().await;
+    std::process::exit(0);
 }
 
 async fn stay_connected(agent: &Agent, address: &str) {

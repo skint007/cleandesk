@@ -56,7 +56,7 @@ impl Config {
 
     /// To be held while reading and then changing what is at `path`. The agent and someone who enrols the computer
     /// again are two processes, and one could undo what the other has just saved.
-    pub fn lock(path: &Path) -> Result<File> {
+    pub(crate) fn lock(path: &Path) -> Result<File> {
         // Of its own, because saving replaces the other one.
         let mut name = path.file_name().context("path has no file name")?.to_owned();
         name.push(".lock");

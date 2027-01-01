@@ -224,8 +224,6 @@ async fn run(cli: Cli) -> Result<()> {
                     added?;
                 }
             }
-            // The agent can be just saving what someone has chosen, and starting it again would end that.
-            drop(Config::lock(&path)?);
             setup::start()?;
             println!("The CleanDesk agent is running and will start with your desktop.");
         }
@@ -270,7 +268,10 @@ async fn leave() -> Result<std::convert::Infallible> {
     std::process::exit(cleandesk_agent::service::QUIT);
     #[cfg(not(windows))]
     {
-        if cleandesk_service::stop().context("could not stop the service, so the agent comes back")? {
+        // The signal to end comes meanwhile, and has to be noticed.
+        if tokio::task::block_in_place(cleandesk_service::stop)
+            .context("could not stop the service, so the agent comes back")?
+        {
             // The end comes from there.
             tokio::time::sleep(Duration::from_secs(20)).await;
         }

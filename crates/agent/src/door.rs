@@ -162,6 +162,16 @@ impl Door {
         self.save(&mut saved, &self.chosen()).then_some(saved)
     }
 
+    /// Saves what is not saved yet, before the agent ends. Takes as long as the disk does, because otherwise a choice
+    /// would be undone.
+    pub async fn finish(self: &Arc<Self>) {
+        let door = self.clone();
+        let saved = tokio::task::spawn_blocking(move || door.settle().is_some()).await;
+        if !matches!(saved, Ok(true)) {
+            warn!("the last choice could not be saved, ending anyway");
+        }
+    }
+
     /// What should be there at the next start.
     fn chosen(&self) -> Config {
         let status = self.status.borrow();
@@ -538,6 +548,19 @@ mod tests {
             result = tokio::time::timeout(3 * TRY_AGAIN, test) => result.unwrap(),
             never = door.keep() => match never {},
         }
+        assert!(Config::load(&path).unwrap().ask_first);
+    }
+
+    #[tokio::test]
+    async fn ending_waits_until_the_last_choice_is_saved() {
+        let home = Home::new(false);
+        let door = Arc::new(home.door);
+        let path = home.folder.path().join("agent.json");
+        let disk = Config::lock(&path).unwrap();
+        door.choose(Ask);
+        assert!(tokio::time::timeout(Duration::from_millis(200), door.finish()).await.is_err());
+        drop(disk);
+        door.finish().await;
         assert!(Config::load(&path).unwrap().ask_first);
     }
 
