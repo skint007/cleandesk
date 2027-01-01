@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 CARGO_ABOUT = "0.9.3"
@@ -21,6 +22,10 @@ WIDTH = 80
 # The same text for everyone, without a copyright line to fill in.
 SAME_FOR_ALL = {"Apache-2.0", "BSL-1.0", "MPL-2.0", "Unlicense"}
 LICENCE_FILE = re.compile(r"(.*[-_.])?(licen[cs]es?|copying|copyright|notices?|patents|ofl|ufl)([-_.].*)?", re.I)
+# What can have code in C, C++ or assembly.
+SOURCE = {".asm", ".c", ".cc", ".cpp", ".h", ".hpp", ".inc", ".s"}
+# What can be between a copyright line and the conditions there, without being about the owners.
+AUTHOR = r"All rights reserved\.$|(Written|Modified|Lots of modifications) by |(brief|file|File:) "
 NATIVE = {".a", ".asm", ".c", ".cc", ".cpp", ".lib", ".m", ".otf", ".s", ".ttf", ".woff", ".woff2"}
 
 here = Path(__file__).resolve().parent
@@ -42,16 +47,16 @@ def run(*command):
 def shipped(targets):
     """The libraries in the programs, without those that only run while building."""
     packages = [word for program in PROGRAMS for word in ("-p", program)]
+    workspace = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))["packages"]
+    ours = {(package["name"], package["version"]) for package in workspace}
     found = set()
     for target in targets:
         tree = run("cargo", "tree", "--locked", "--target", target, "--edges", "normal,no-proc-macro",
                    "--prefix", "none", "--format", "{p}", *packages)
         for line in filter(None, tree.splitlines()):
-            name, version, *rest = line.replace(" (*)", "").split(" ")
-            # The others have the path of their folder there.
-            if not rest:
-                found.add((name, version.removeprefix("v")))
-    return found
+            name, version = line.split(" ")[:2]
+            found.add((name, version.removeprefix("v")))
+    return found - ours
 
 
 def squeeze(text):
@@ -85,12 +90,69 @@ def section(title, about, text):
     return "\n".join(["=" * WIDTH, *head, "-" * WIDTH, "", tidy(text), "", ""])
 
 
+def in_order(folder, pattern="*"):
+    """The same order on every system."""
+    return sorted((path for path in folder.rglob(pattern) if path.is_file()), key=Path.as_posix)
+
+
+def read_notice(text, ignored):
+    """The owners and the conditions at the top of a file in C, `None` if there are none, or `False` if that is not in the
+    usual form: copyright lines, perhaps who wrote it, and then the conditions of a BSD licence."""
+    # Without the marks of comments.
+    text = "\n".join(squeeze(line.lstrip("/*;@! \t").rstrip("*/ \t")) for line in text.splitlines())
+    conditions = re.findall(r"(?s)Redistribution and use.*?SUCH\s+DAMAGE\.", text)
+    names, above = [], False
+    for line in re.sub(r"(?s)Redistribution and use.*?SUCH\s+DAMAGE\.", "CONDITIONS", text).splitlines():
+        if line == "CONDITIONS":
+            above = False
+        elif re.match(r"(\(c\) )?copyright\b.*\d{4}", line, re.I):
+            names.append(line)
+            above = True
+        elif above and re.match(r"\d{4}(-\d{4})?,? [A-Z]", line):
+            # One more, who shares the word with the line before.
+            names.append(f"Copyright (c) {line}")
+        elif above and line and not re.match(AUTHOR, line) and line not in ignored:
+            return False
+        elif re.search(r"copyright|©|\(c\) ?\d{4}|licen[cs]e|permission is|public domain", line, re.I) and line not in ignored:
+            return False
+    if above or "\ufffd" in "".join(names) or bool(names) != (len(set(map(squeeze, conditions))) == 1):
+        return False
+    return (names, conditions[0]) if names else None
+
+
+def owners(notice, folders, problems):
+    """The owners that the sources of a library name, each with the conditions in the same files. Its own licence file
+    does not always have everyone."""
+    texts = {}
+    for version, folder in folders(notice["crate"]):
+        unused = {pattern: False for pattern in notice["unused"]}
+        for path in in_order(folder / notice["sources"]):
+            if path.suffix.lower() not in SOURCE:
+                continue
+            inside = path.relative_to(folder / notice["sources"]).as_posix()
+            skipped = [pattern for pattern in unused if fnmatchcase(inside, pattern)]
+            unused.update(dict.fromkeys(skipped, True))
+            if skipped:
+                continue
+            found = read_notice(path.read_text("utf-8", errors="replace"), notice["ignored"])
+            if found is False:
+                problems.append(f"{notice['crate']} {version}: the notice in {inside} is not in the usual form. Read it, "
+                                "and add it to notices.toml")
+            elif found:
+                names, conditions = found
+                words = " ".join(re.findall(r"\w+", conditions.lower()))
+                texts.setdefault(words, (conditions, set()))[1].update(names)
+        problems += [f"{notice['crate']} {version}: nothing is called {pattern} any more. Look at what is new, and change "
+                     "notices.toml" for pattern, found in unused.items() if not found]
+    return ["\n".join(sorted(names)) + "\n\n" + text for _, (text, names) in sorted(texts.items())]
+
+
 def protocols(entries, folders, problems):
     """The Wayland protocols, whose descriptions have their copyright lines inside. Most have the same text after that."""
     texts = {}
     for entry in entries:
         for version, folder in folders(entry["crate"]):
-            for path in sorted(folder.rglob("*.xml")):
+            for path in in_order(folder, "*.xml"):
                 if path.name in entry.get("unused", []) or "tests" in path.relative_to(folder).parts:
                     continue
                 found = re.search(r"<copyright>(.*?)</copyright>", path.read_text("utf-8"), re.S)
@@ -160,6 +222,8 @@ def generate():
                         text.append((folder / name).read_text("utf-8"))
                     else:
                         problems.append(f"{notice['crate']} {version} has no {name} any more")
+            if "sources" in notice:
+                text += owners(notice, folders, problems)
         sections.append(section(notice["title"], notice.get("about", ""), "\n\n\n".join(text)))
     sections.append(section("Wayland protocols", "Linux only.", protocols(notices["protocols"], folders, problems)))
 
@@ -181,7 +245,7 @@ def generate():
     known = notices["known"]
     for (name, version), folder in sorted(where.items()):
         native = False
-        for path in sorted(path for path in folder.rglob("*") if path.is_file()):
+        for path in in_order(folder):
             inside = path.relative_to(folder)
             if inside.parts[0] in ("benches", "examples", "tests"):
                 continue

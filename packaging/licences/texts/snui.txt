@@ -1,0 +1,6 @@
+The function rounded_headerbar_shape in sctk-adwaita is modelled on code from
+snui, https://gitlab.com/snakedye/snui, which is subject to the terms of the
+Mozilla Public License, v. 2.0. Its text is further down, with option-ext.
+
+The source code of that function is in src/lib.rs of sctk-adwaita 0.10.1, at
+https://crates.io/crates/sctk-adwaita/0.10.1

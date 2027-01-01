@@ -2,6 +2,8 @@
 #
 # title, about   What it says above the text.
 # crate, files   Files in a library itself, in whatever version the programs use.
+# sources        A folder in it with code in C. The script reads the copyright lines there, except in the files that
+#                `unused` names. Lines that mean nothing for that are in `ignored`.
 # texts          Files in the folder `texts`, from elsewhere.
 # checked        The versions of libraries that someone has compared `texts` with. With another version, generate.py
 #                fails, so that someone looks again.
@@ -13,12 +15,57 @@ title = "libopus"
 about = "The codec for sound, written in C."
 crate = "opusic-sys"
 files = ["opus/COPYING"]
+sources = "opus"
+ignored = [
+    "This is the (tiny) OS abstraction layer. Aside from math.h, this is the",
+    "only place where system headers are allowed.",
+]
+# What none of our builds compiles, as the compiler says with -M.
+unused = [
+    # Programs for trying it out, and tests.
+    "*_compare.c",
+    "*_demo.c",
+    "*/tests/*",
+    "tests/*",
+    "cmake/*",
+    "doc/*",
+    # Parts that are off: with neural networks, and for computers without floating point.
+    "dnn/*",
+    "*/fixed/*",
+    "celt/*fixed*.h",
+    "celt/arm/fixed_*.h",
+    "silk/arm/SigProc_FIX_*",
+    "celt/mini_kfft.c",
+    # Other processors, and a library for ARM that we do not have.
+    "*/mips/*",
+    "*_armv4.h",
+    "*_armv5e.h",
+    "*_arm-gnu.S",
+    "*_arm.s",
+    "*_ne10.*",
+    "celt/arm/fft_arm.h",
+    "celt/arm/mdct_arm.h",
+    # Empty without Visual C++.
+    "celt/x86/x86_arch_macros.h",
+]
 
 [[notice]]
 title = "OpenH264"
 about = "The video codec, written in C++."
 crate = "openh264-sys2"
 files = ["upstream/LICENSE"]
+sources = "upstream"
+ignored = ["\\copy", "page License"]
+unused = [
+    "codec/console/*",
+    "*/arm/*",
+    "*/loongarch/*",
+    "*/loongson_intrinsics.h",
+    "*/mips/*",
+    "*/msa_macros.h",
+    # Only has macros for MIPS, although the others include it.
+    "*/asmdefs_mmi.h",
+]
 
 # The repository has no text. Its README says: "Wrapper code is BSD-2, Ralf Biedert". So this is the standard text of it.
 [[notice]]
@@ -102,12 +149,19 @@ about = "Linux only. In x11rb-protocol."
 texts = ["xcb-proto.txt"]
 checked = ["x11rb-protocol 0.13.2"]
 
-# COPYING of PipeWire 1.6.12. Small functions from its headers end up in the programs.
+# COPYING of PipeWire 1.6.12, with the owners that the headers name. Small functions from there end up in the programs.
 [[notice]]
 title = "PipeWire"
 about = "Linux only. Parts of its headers, which are written in C."
 texts = ["pipewire.txt"]
 checked = ["libspa-sys 0.10.1", "pipewire-sys 0.10.1"]
+
+# sctk-adwaita says so in a comment. option-ext is here because the text of the licence comes with it.
+[[notice]]
+title = "snui"
+about = "Linux only. A part of sctk-adwaita."
+texts = ["snui.txt"]
+checked = ["option-ext 0.2.0", "sctk-adwaita 0.10.1"]
 
 # The copyright lines of these two are inside the fonts.
 [[notice]]

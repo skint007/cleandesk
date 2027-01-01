@@ -70,11 +70,12 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
     if !start.front {
         viewport = viewport.with_always_on_top();
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        event_loop_builder: Some(window::prepare(start.front)),
-        ..Default::default()
-    };
+    let prepare = window::prepare(start.front);
+    #[cfg(windows)]
+    let typed = cleandesk_chat::alt_numbers::Typed::default();
+    #[cfg(windows)]
+    let prepare = window::with_alt_numbers(prepare, typed.clone());
+    let options = eframe::NativeOptions { viewport, event_loop_builder: Some(prepare), ..Default::default() };
     let result = eframe::run_native(
         "CleanDesk",
         options,
@@ -87,6 +88,8 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
                 }
                 #[cfg(target_os = "macos")]
                 window::show_everywhere(cc);
+                #[cfg(windows)]
+                typed.install(&cc.egui_ctx);
                 window::style(&cc.egui_ctx);
                 let _ = context.set(cc.egui_ctx.clone());
                 let _ = said.send(FromWindow::Ready);
