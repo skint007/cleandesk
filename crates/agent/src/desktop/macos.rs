@@ -413,20 +413,10 @@ fn stream(
         stream
     };
 
-    let (started_tx, started) = channel();
-    let on_result = RcBlock::new(move |error: *mut NSError| {
-        // SAFETY: macOS passes a valid error or null.
-        let _ = started_tx.send(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()));
-    });
-    // SAFETY: macOS keeps a copy of the block until it has called it, from another thread. What the block has can go there,
-    // and its argument is the one that macOS passes.
-    unsafe { stream.startCaptureWithCompletionHandler(Some(&on_result)) };
-    if let Some(error) = started.recv_timeout(Duration::from_secs(10)).context("capture did not start")? {
-        bail!(error);
-    }
+    let _running = start(&stream)?;
     let mut on_start = Some(on_start);
     let started = Instant::now();
-    let end = loop {
+    loop {
         report_screens(screens);
         report_pointer(screens, wanted);
         outline.show(CGDisplayBounds(wanted));
@@ -447,10 +437,43 @@ fn stream(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break Err(anyhow!("the stream ended")),
         }
-    };
-    // SAFETY: the stream is ours and still there. Without a handler, there is nothing else to look after.
-    unsafe { stream.stopCaptureWithCompletionHandler(None) };
-    end
+    }
+}
+
+/// Starts a stream, which then runs until the result is dropped.
+pub(super) fn start(stream: &Retained<SCStream>) -> Result<Running> {
+    // Before `started`, so that it is dropped after that. Then a start is either noticed there, or comes before this one
+    // stops the stream.
+    let running = Running(stream.clone());
+    let (started_tx, started) = channel();
+    let late = stream.clone();
+    let on_result = RcBlock::new(move |error: *mut NSError| {
+        // SAFETY: macOS passes a valid error or null.
+        let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+        if started_tx.send(error).is_err() {
+            // We have given up already, and the stream may not have listened to `Running` before it had started.
+            // SAFETY: `late` keeps the stream. Apple does not say which threads may stop it, but gives no thread that it
+            // would have to be either, and calls us on one of its own choice. To stop it twice only gives an error.
+            unsafe { late.stopCaptureWithCompletionHandler(None) };
+        }
+    });
+    // SAFETY: macOS keeps a copy of the block until it has called it, from another thread. What the block has can go there,
+    // except that Apple does not say so for the stream, see above. Its argument is the one that macOS passes.
+    unsafe { stream.startCaptureWithCompletionHandler(Some(&on_result)) };
+    match started.recv_timeout(Duration::from_secs(10)).context("the capture did not start")? {
+        Some(error) => bail!(error),
+        None => Ok(running),
+    }
+}
+
+/// Stops the stream when dropped. That does nothing if it has stopped already.
+pub(super) struct Running(Retained<SCStream>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // SAFETY: the stream is there for as long as we have it. Without a handler, there is nothing else to look after.
+        unsafe { self.0.stopCaptureWithCompletionHandler(None) };
+    }
 }
 
 /// The displays in use, from left to right.

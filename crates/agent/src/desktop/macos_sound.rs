@@ -8,7 +8,6 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use block2::RcBlock;
 use cleandesk_audio::{Patience, RATE, Sample};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -23,7 +22,7 @@ use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::*;
 use tracing::warn;
 
-use super::native::shareable_content;
+use super::native::{shareable_content, start};
 use super::sound::Samples;
 
 pub fn capture(samples: &Samples) -> Result<()> {
@@ -99,27 +98,7 @@ fn stream(samples: &Samples, patience: &mut Patience) -> Result<End> {
         stream
     };
 
-    let (started_tx, started) = channel();
-    let late = stream.clone();
-    let on_result = RcBlock::new(move |error: *mut NSError| {
-        // SAFETY: macOS passes a valid error or null.
-        let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
-        if started_tx.send(error).is_err() {
-            // We have given up already, and it may not have listened to `stop` before it had started.
-            // SAFETY: `late` keeps the stream. Apple does not say which threads may stop it, but gives no thread that it
-            // would have to be either, and calls us on one of its own choice. To stop it twice only gives an error.
-            unsafe { late.stopCaptureWithCompletionHandler(None) };
-        }
-    });
-    let _stop = Stop(&stream);
-    // SAFETY: macOS keeps a copy of the block until it has called it, from another thread. What the block has can go there,
-    // except that Apple does not say so for the stream, see above. Its argument is the one that macOS passes.
-    unsafe { stream.startCaptureWithCompletionHandler(Some(&on_result)) };
-    if let Some(error) =
-        started.recv_timeout(Duration::from_secs(10)).context("capturing sound did not start")?
-    {
-        bail!(error);
-    }
+    let _running = start(&stream)?;
     while samples.wanted() {
         patience.runs();
         match stopped.recv_timeout(Duration::from_millis(50)) {
@@ -130,16 +109,6 @@ fn stream(samples: &Samples, patience: &mut Patience) -> Result<End> {
         }
     }
     Ok(End::Unwanted)
-}
-
-/// Stops the stream when dropped. That does nothing if it has stopped already.
-struct Stop<'a>(&'a SCStream);
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        // SAFETY: the stream is there for as long as we borrow it. Without a handler, there is nothing else to look after.
-        unsafe { self.0.stopCaptureWithCompletionHandler(None) };
-    }
 }
 
 struct Stopped {
