@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use cleandesk_chat::{Panel, State, author};
+use cleandesk_chat::{Panel, State, author, origin};
 use eframe::egui::{
     self, Align, Color32, Event, FontId, Layout, Pos2, Rect, RichText, Ui, UserAttentionType,
     ViewportCommand, vec2,
@@ -78,6 +78,10 @@ impl ChatPanel {
                 text.replace_range(end.., "…");
             }
             let by = message.by.as_ref().map(|_| author(message, ""));
+            // In a line of its own, which the text cannot have here.
+            if let Some(origin) = message.by.as_ref().and_then(origin) {
+                text = format!("{origin}\n{text}");
+            }
             self.preview = Some((Instant::now(), by, text));
         }
     }

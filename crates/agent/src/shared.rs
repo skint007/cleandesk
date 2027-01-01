@@ -174,6 +174,7 @@ pub(crate) struct Seat {
     shared: Arc<SharedDesktop>,
     open: Arc<Open>,
     number: u64,
+    caller: Caller,
     clipboard: Clipboard,
     screens: Screens,
     lock: InputLock,
@@ -198,12 +199,13 @@ impl Seat {
             shared,
             open,
             number,
+            caller: caller.clone(),
         }
     }
 
     /// The session starts. From now on, the others see who it is. `takes_over` is what the server says about them.
-    pub fn enter(&mut self, person: PersonId, name: String, takes_over: bool) {
-        self.shared.change(|control| control.join(self.number, person, name, takes_over));
+    pub fn enter(&mut self, person: PersonId, takes_over: bool) {
+        self.shared.change(|control| control.join(self.number, person, &self.caller, takes_over));
         self.changes.mark_changed();
     }
 
@@ -536,7 +538,7 @@ mod tests {
         let name = ["Anna", "Ben", "Cleo"][number as usize - 1];
         let mut seat = shared.join(open, number, &caller(name)).await?;
         // Cleo is an admin.
-        seat.enter(name.into(), name.into(), number == CLEO);
+        seat.enter(name.into(), number == CLEO);
         Ok(seat)
     }
 
@@ -914,7 +916,7 @@ mod tests {
             };
             let mut seat = shared.join(open, number, &caller("Anna")).await.unwrap();
             // Somebody else each time, because nobody may ask again so soon.
-            seat.enter(number.to_string(), "Anna".into(), false);
+            seat.enter(number.to_string(), false);
             seat
         };
         let mut last = come(0).await;

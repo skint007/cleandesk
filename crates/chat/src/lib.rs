@@ -36,10 +36,15 @@ pub enum State {
     Missed(u32),
 }
 
-/// What to call someone who is connected. They can choose any name, also that of somebody else. But it is always shown
-/// together with their color, which nobody else has, and which the person at the computer does not have at all.
+/// What someone who is connected calls themselves. That can be any name, also that of somebody else. So [`origin`] and
+/// their color have to be next to it.
 pub fn name_of(person: &Participant) -> String {
     person.name.clone()
+}
+
+/// The name that can be trusted, if it is another one. Never in the same line, because a name can look like both of them.
+pub fn origin(person: &Participant) -> Option<String> {
+    person.viewer.as_ref().map(|viewer| format!("Connecting from {viewer}"))
 }
 
 /// Who has written a message of somebody else. `computer` is for the person at the computer.

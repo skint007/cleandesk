@@ -402,7 +402,7 @@ mod tests {
     }
 
     fn person(number: u64, name: &str) -> Participant {
-        Participant { number, name: name.into(), color: MarkColor::ALL[number as usize] }
+        Participant { number, name: name.into(), viewer: None, color: MarkColor::ALL[number as usize] }
     }
 
     /// A room with a window that only does what a test wants.

@@ -442,6 +442,7 @@ async fn run(
                 AgentToViewer::Chat { mut by, text } => {
                     if let Some(person) = &mut by {
                         person.name = shortened(std::mem::take(&mut person.name));
+                        person.viewer = person.viewer.take().map(shortened);
                     }
                     if !text.is_empty() && paces.take(by.as_ref().map(|person| person.number), Instant::now())
                     {
@@ -484,6 +485,7 @@ async fn run(
                     }
                     for person in &mut everyone.people {
                         person.name = shortened(std::mem::take(&mut person.name));
+                        person.viewer = person.viewer.take().map(shortened);
                     }
                     lock(shared).everyone = everyone;
                     wake();

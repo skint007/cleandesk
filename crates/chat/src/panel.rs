@@ -1,12 +1,12 @@
 use std::time::Instant;
 
-use cleandesk_proto::{ChatProblem, ChatText};
+use cleandesk_proto::{ChatProblem, ChatText, Participant};
 use egui::{
-    Align, Color32, Event, Frame, Id, Key, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit, Ui,
-    vec2,
+    Align, Color32, Event, Frame, Id, Key, Label, Layout, Margin, Painter, Rect, RichText, ScrollArea, Sense,
+    Stroke, TextEdit, Ui, pos2, vec2,
 };
 
-use crate::{History, Message, Pace, State, author};
+use crate::{History, Message, Pace, State, author, origin};
 
 /// Of what is written here.
 const OWN: Color32 = Color32::from_rgb(29, 98, 184);
@@ -142,14 +142,15 @@ fn show_message(ui: &mut Ui, message: &Message, computer: &str, first: bool) {
             };
             ui.allocate_ui_with_layout(row, layout, |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                // Only those who are connected have one. They can choose any name, but not this.
-                if let Some(person) = message.by.as_ref().filter(|_| !message.own) {
-                    let (place, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
-                    let [r, g, b] = person.color.rgb();
-                    ui.painter().circle_filled(place.center(), 4.5, Color32::from_rgb(r, g, b));
+                if !message.own {
+                    let (place, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    paint_sign(ui.painter(), place, message.by.as_ref(), ui.visuals().weak_text_color());
                 }
                 ui.add(Label::new(RichText::new(name).small().weak()).truncate().selectable(false));
             });
+            if let Some(origin) = message.by.as_ref().filter(|_| !message.own).and_then(origin) {
+                ui.add(Label::new(RichText::new(origin).small().weak()).truncate().selectable(false));
+            }
         }
         let (fill, color) = if message.own {
             (OWN, Color32::WHITE)
@@ -172,6 +173,18 @@ fn show_message(ui: &mut Ui, message: &Message, computer: &str, first: bool) {
             }
         }
     });
+}
+
+/// Whoever is connected has a dot in their color. The computer has a screen, which no name can change.
+fn paint_sign(painter: &Painter, place: Rect, by: Option<&Participant>, weak: Color32) {
+    if let Some(person) = by {
+        let [r, g, b] = person.color.rgb();
+        painter.circle_filled(place.center(), 4.5, Color32::from_rgb(r, g, b));
+    } else {
+        let screen = Rect::from_min_max(place.min, pos2(place.right(), place.bottom() - 3.0));
+        painter.rect_filled(screen, 1.5, weak);
+        painter.hline(screen.shrink(2.0).x_range(), place.bottom() - 1.0, Stroke::new(1.5, weak));
+    }
 }
 
 fn reason(problem: ChatProblem) -> &'static str {

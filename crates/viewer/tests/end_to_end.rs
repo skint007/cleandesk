@@ -1781,6 +1781,8 @@ async fn everybody_reads_what_the_others_write() {
     // Everybody has the color that the others see.
     let by = admin.chat().iter().next().unwrap().by.clone().unwrap();
     assert!(admin.everyone().people.contains(&by) && by.number == guest.everyone().you);
+    // What they call themselves, and what the server calls them.
+    assert_eq!((by.name.as_str(), by.viewer.as_deref()), ("Guest", Some("guest")));
 
     // Whoever comes now has missed all of it, also if they were there before.
     drop(cleo);

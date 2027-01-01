@@ -457,6 +457,8 @@ pub struct Participant {
     pub number: u64,
     /// What they call themselves, or the name of their viewer. Nothing may depend on it being true.
     pub name: String,
+    /// The name of their viewer, which the server vouches for, if it is another one.
+    pub viewer: Option<String>,
     /// Nobody else who is connected has the same, unless there are more people than colors.
     pub color: MarkColor,
 }

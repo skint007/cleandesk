@@ -113,6 +113,11 @@ impl Caller {
         self.name.as_deref().unwrap_or(&self.viewer)
     }
 
+    /// The name of their viewer, if they call themselves something else.
+    pub fn viewer(&self) -> Option<&str> {
+        (self.who() != self.viewer).then_some(&self.viewer)
+    }
+
     pub fn question(&self) -> String {
         format!("{} wants to view and control this computer, including its files and sound.", self.who())
     }
@@ -397,9 +402,10 @@ mod tests {
         let named = Caller::new("  Anna\n Lee ", "laptop");
         assert!(named.question().starts_with("Anna Lee wants to view and control"));
         assert_eq!(named.origin().unwrap(), "Connecting from laptop");
+        assert_eq!((named.viewer(), Caller::new("laptop", "laptop").viewer()), (Some("laptop"), None));
         let unnamed = Caller::new(" \u{202e}<\n>", "laptop");
         assert_eq!(unnamed.announcement(), "laptop is connected to this computer");
-        assert_eq!(unnamed.origin(), None);
+        assert_eq!((unnamed.origin(), unnamed.viewer()), (None, None));
         assert_eq!(Caller::new(&"x".repeat(100), "").who().len(), 40);
     }
 
