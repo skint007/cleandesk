@@ -76,6 +76,23 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
+    fn new(door: Arc<Door>, backend: Backend) -> Self {
+        Self {
+            door,
+            sessions: AtomicU64::new(0),
+            ended: watch::Sender::new(0),
+            chat: watch::Sender::new(0),
+            call: watch::Sender::new(0),
+            lines: Arc::default(),
+            backend,
+            offers: Mutex::default(),
+            active: Mutex::default(),
+            files: files::Files::default(),
+            sound: sound::Turns::default(),
+            quitting: tokio::sync::Mutex::default(),
+        }
+    }
+
     fn add_offer(&self, offer: Offer) {
         let mut offers = lock(&self.offers);
         offers.retain(|offer| offer.expires > Instant::now());
@@ -177,20 +194,7 @@ pub async fn run(
     let door = Arc::new(Door::new(config, path, backend.has_viewer()));
     let (choices_tx, mut choices) = mpsc::unbounded_channel();
     backend.show_tray(Tray { status: door.status(), choices: choices_tx });
-    let agent = Arc::new(Agent {
-        door,
-        sessions: AtomicU64::new(0),
-        ended: watch::Sender::new(0),
-        chat: watch::Sender::new(0),
-        call: watch::Sender::new(0),
-        lines: Arc::default(),
-        backend,
-        offers: Mutex::default(),
-        active: Mutex::default(),
-        files: files::Files::default(),
-        sound: sound::Turns::default(),
-        quitting: tokio::sync::Mutex::default(),
-    });
+    let agent = Arc::new(Agent::new(door, backend));
     let quit = Arc::new(Notify::new());
     let choose = async {
         while let Some(choice) = choices.recv().await {
