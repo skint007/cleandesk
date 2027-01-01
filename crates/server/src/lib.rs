@@ -599,9 +599,10 @@ impl Server {
         let (to, whose) = (device.clone(), token.clone());
         let check = move |server: &Self| {
             let _order = lock(&server.order);
-            let (viewer, _) = server.may_connect(&whose, &to)?;
-            // The computer has heard of it for sure only if that was before the offer.
-            let changed = !ask_again && server.db.must_ask_again(&to, &viewer.id)?;
+            let (viewer, access_now) = server.may_connect(&whose, &to)?;
+            // The computer has heard of it for sure only if that was before the offer. What it was offered with can be
+            // out of date too. Without the ticket, nobody can use that.
+            let changed = access_now != access || !ask_again && server.db.must_ask_again(&to, &viewer.id)?;
             anyhow::ensure!(!changed, "whom this computer asks about has just changed; try again");
             Ok(())
         };
@@ -821,6 +822,28 @@ mod tests {
         // Refused, but it is told again what counts.
         world.admin_sets(Unattended).await;
         assert_eq!(world.hears().await, [Ask, Ask]);
+    }
+
+    #[tokio::test]
+    async fn nobody_gets_a_ticket_if_the_access_changes_meanwhile() {
+        let mut world = world(Db::in_memory().unwrap());
+        for (before, after) in [(Unattended, Ask), (Ask, Unattended), (Unattended, Unattended)] {
+            world.admin_sets(before).await;
+            world.hears().await;
+            let (server, device, admin) = (world.server.clone(), world.device.clone(), world.admin.clone());
+            let introducing = tokio::spawn(async move { server.introduce(&device, &admin).await });
+            let Some(ServerToAgent::Offer { offer, access, .. }) = world.queue.recv().await else { panic!() };
+            assert_eq!(access, before);
+            world.admin_sets(after).await;
+            // The computer confirms it.
+            lock(&world.server.offers).remove(&offer).unwrap().1.send(()).unwrap();
+            let result = introducing.await.unwrap();
+            assert_eq!(result.is_ok(), before == after);
+            if let Err(e) = result {
+                assert!(e.to_string().contains("just changed"), "{e}");
+            }
+            world.hears().await;
+        }
     }
 
     #[tokio::test]
