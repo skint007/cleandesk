@@ -173,7 +173,7 @@ impl Space {
         // Takes longer, so not as often. But there can be more room again, so nothing fails without it.
         if spare(self).is_none_or(|spare| spare < LATE && written >= self.next_exact) {
             self.look(written, true).await?;
-            self.next_exact = written + (spare(self).unwrap_or(0) / 8).max(16 * MB);
+            self.next_exact = written + (spare(self).unwrap_or(0) / 8).clamp(16 * MB, 64 * MB);
         }
         if spare(self).is_none() && written > 0 {
             // Another transfer can have noticed it at the same time. If not both of them wait equally long, one gives up
@@ -207,8 +207,11 @@ impl Space {
 /// seconds if this has to be `exact`, which makes it save everything first.
 fn available(folder: &Path, exact: bool) -> Option<u64> {
     #[cfg(target_os = "linux")]
-    if exact && rustix::fs::statfs(folder).is_ok_and(|system| system.f_type as u32 == 0x9123_683E) {
+    const BTRFS: rustix::fs::FsWord = 0x9123_683E;
+    #[cfg(target_os = "linux")]
+    if exact && rustix::fs::statfs(folder).is_ok_and(|system| system.f_type == BTRFS) {
         use rustix::fs::{Mode, OFlags};
+        // Not possible if we may only write there.
         if let Ok(folder) = rustix::fs::open(folder, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) {
             let _ = rustix::fs::syncfs(folder);
         }

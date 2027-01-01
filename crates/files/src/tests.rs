@@ -400,11 +400,14 @@ async fn what_fits_exactly_is_not_refused() {
 
 #[tokio::test]
 async fn it_does_not_look_more_often_than_it_has_to() {
-    let disk = Disk::new(1 << 40);
-    let mut sending = disk.receive("a", 200 * MB, true).await;
-    assert!(sending.send(200 * MB).await);
-    sending.finish().await.unwrap();
-    assert_eq!((disk.looks.load(Relaxed), disk.exact.load(Relaxed)), (4, 0));
+    // At the start, and every 64 MB. Exactly only if there is less than there can be without the disk saying so.
+    for (size, expected) in [(1 << 40, (3, 0)), (8 << 30, (6, 3))] {
+        let disk = Disk::new(size);
+        let mut sending = disk.receive("a", 130 * MB, true).await;
+        assert!(sending.send(130 * MB).await);
+        sending.finish().await.unwrap();
+        assert_eq!((disk.looks.load(Relaxed), disk.exact.load(Relaxed)), expected);
+    }
 }
 
 #[tokio::test]
