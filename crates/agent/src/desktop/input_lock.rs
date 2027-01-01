@@ -55,6 +55,8 @@ impl Over {
 
 /// Tells the viewer how things are.
 pub(crate) struct Report<'a> {
+    /// Who locks them, for the screen there.
+    pub who: &'a str,
     unlocked: &'a Mutex<Option<Instant>>,
     state: watch::Sender<Option<State>>,
     can: Lockable,
@@ -98,17 +100,38 @@ impl Drop for Report<'_> {
     }
 }
 
-/// The viewer's side. Unlocks when dropped.
+/// The viewer's side. Several sessions can each have one. All of them hear how things are, but each can only unlock what
+/// it has locked itself, which it also does when dropped.
 pub struct InputLock {
     locker: Arc<dyn Locker>,
+    /// Who the screen there says it was.
+    who: String,
+    number: u64,
+    newest: Arc<Mutex<Newest>>,
     state: watch::Sender<Option<State>>,
     changes: watch::Receiver<Option<State>>,
+    /// How things were at the start, if that was known already.
+    first: Option<State>,
+}
+
+/// The newest lock, and what is left of it.
+struct Newest {
+    /// The number of the [`InputLock`] that it belongs to.
+    by: u64,
+    /// Counts them.
+    locks: u64,
     /// Dropping it ends the lock.
     wanted: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
     /// The lock of the newest thread has ended, as the viewer knows. The thread can still have something to do, such as
     /// waiting until Esc is up again.
     is_over: Arc<AtomicBool>,
+}
+
+impl Newest {
+    fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+    }
 }
 
 impl InputLock {
@@ -120,35 +143,58 @@ impl InputLock {
             // On a thread, because a session does not wait for this.
             move || _ = state.send_replace(Some(State { can: locker.can(), locked: false, reason: None }))
         });
-        Self { locker, state, changes, wanted: None, thread: Some(thread), is_over: Arc::default() }
+        let newest = Newest { by: 0, locks: 0, wanted: None, thread: Some(thread), is_over: Arc::default() };
+        let newest = Arc::new(Mutex::new(newest));
+        Self { locker, who: String::new(), number: 0, newest, state, changes, first: None }
+    }
+
+    /// For another session, with the name of who is connected.
+    pub(crate) fn another(&self, who: &str) -> Self {
+        let number = {
+            let mut newest = lock(&self.newest);
+            newest.locks += 1;
+            newest.locks
+        };
+        let mut changes = self.state.subscribe();
+        // The reason was meant for those who were there.
+        let first = changes.borrow_and_update().clone().map(|state| State { reason: None, ..state });
+        let (locker, newest, state) = (self.locker.clone(), self.newest.clone(), self.state.clone());
+        Self { locker, who: who.to_owned(), number, newest, state, changes, first }
     }
 
     /// Does what the viewer wants, if possible. Does not wait for it.
-    pub fn set(&mut self, wanted: bool) {
+    pub fn set(&self, wanted: bool) {
+        let mut newest = lock(&self.newest);
         if !wanted {
-            self.wanted = None;
+            if newest.by == self.number {
+                newest.wanted = None;
+            }
             return;
         }
-        let is_running = self.thread.as_ref().is_some_and(|thread| !thread.is_finished());
-        if self.wanted.is_some() && is_running && !self.is_over.load(Ordering::Relaxed) {
+        if newest.wanted.is_some() && newest.is_running() && !newest.is_over.load(Ordering::Relaxed) {
             return;
         }
         let (sender, over) = channel();
-        self.wanted = Some(sender);
-        let before = self.thread.take();
-        self.is_over = Arc::default();
-        let (locker, state, is_over) = (self.locker.clone(), self.state.clone(), self.is_over.clone());
-        self.thread = Some(std::thread::spawn(move || {
+        newest.by = self.number;
+        newest.wanted = Some(sender);
+        let before = newest.thread.take();
+        newest.is_over = Arc::default();
+        let (locker, state, is_over) = (self.locker.clone(), self.state.clone(), newest.is_over.clone());
+        let who = self.who.clone();
+        newest.thread = Some(std::thread::spawn(move || {
             // It may not be done yet.
             if let Some(before) = before {
                 let _ = before.join();
             }
-            run(&*locker, state, is_over, &Over(over));
+            run(&*locker, &who, state, is_over, &Over(over));
         }));
     }
 
-    /// Waits for the next change.
+    /// Waits for the next change. The first time, it returns as soon as it is known how things are.
     pub async fn changed(&mut self) -> State {
+        if let Some(first) = self.first.take() {
+            return first;
+        }
         loop {
             if self.changes.changed().await.is_err() {
                 // Cannot happen, because we have the sender.
@@ -162,11 +208,12 @@ impl InputLock {
 
     /// Whether they are locked, or about to be.
     pub fn is_wanted(&self) -> bool {
-        self.wanted.is_some() && self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+        let newest = lock(&self.newest);
+        newest.wanted.is_some() && newest.is_running()
     }
 
     /// The same as [`Self::end`], and tells the viewer why they cannot be locked now.
-    pub async fn refuse(&mut self, reason: &str) -> bool {
+    pub async fn refuse(&self, reason: &str) -> bool {
         let is_free = self.end().await;
         self.state.send_modify(|state| {
             if let Some(state) = state {
@@ -176,13 +223,20 @@ impl InputLock {
         is_free
     }
 
-    /// Unlocks, also if that has begun already, and waits until it is done. Returns `false` if it takes too long. Then
-    /// they can still be locked.
-    pub async fn end(&mut self) -> bool {
-        self.wanted = None;
+    /// The same as [`Self::end`], unless another session has locked them.
+    pub async fn let_go(&self) {
+        if lock(&self.newest).by == self.number {
+            self.end().await;
+        }
+    }
+
+    /// Unlocks, whoever has locked them, also if that has begun already, and waits until it is done. Returns `false` if
+    /// it takes too long. Then they can still be locked.
+    pub async fn end(&self) -> bool {
+        lock(&self.newest).wanted = None;
         let released = async {
             // Each one waits for the one before.
-            while self.thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            while lock(&self.newest).is_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
@@ -194,12 +248,24 @@ impl InputLock {
     }
 }
 
-fn run(locker: &dyn Locker, state: watch::Sender<Option<State>>, is_over: Arc<AtomicBool>, over: &Over) {
+impl Drop for InputLock {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+fn run(
+    locker: &dyn Locker,
+    who: &str,
+    state: watch::Sender<Option<State>>,
+    is_over: Arc<AtomicBool>,
+    over: &Over,
+) {
     if over.is_over() {
         return;
     }
     let was_locked = AtomicBool::new(false);
-    let report = Report { unlocked: locker.unlocked(), state, can: locker.can(), was_locked, is_over };
+    let report = Report { who, unlocked: locker.unlocked(), state, can: locker.can(), was_locked, is_over };
     if let Lockable::Nothing(reason) = &report.can {
         return report.say(false, Some(format!("the keyboard and mouse there cannot be locked: {reason}")));
     }
@@ -427,6 +493,70 @@ mod tests {
         fn unlocked(&self) -> &Mutex<Option<Instant>> {
             &self.unlocked
         }
+    }
+
+    /// Keeps them locked until the lock is over, and remembers who it was.
+    #[derive(Default)]
+    struct Simple {
+        by: Arc<Mutex<Option<String>>>,
+        unlocked: Mutex<Option<Instant>>,
+    }
+
+    impl Locker for Simple {
+        fn can(&self) -> Lockable {
+            Lockable::KeyboardAndMouse
+        }
+
+        fn hold(&self, report: &Report, over: &Over) -> Result<()> {
+            *lock(&self.by) = Some(report.who.to_owned());
+            report.locked();
+            while !over.is_over() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            *lock(&self.by) = None;
+            Ok(())
+        }
+
+        fn unlocked(&self) -> &Mutex<Option<Instant>> {
+            &self.unlocked
+        }
+    }
+
+    #[tokio::test]
+    async fn each_session_only_unlocks_what_it_has_locked() {
+        let keyboard = Simple::default();
+        let by = keyboard.by.clone();
+        let computer = InputLock::new(keyboard);
+        let (mut anna, mut ben) = (computer.another("Anna"), computer.another("Ben"));
+        let hears = async |lock: &mut InputLock, locked| {
+            let said = async { while lock.changed().await.locked != locked {} };
+            tokio::time::timeout(Duration::from_secs(20), said).await.unwrap();
+        };
+        anna.set(true);
+        hears(&mut anna, true).await;
+        hears(&mut ben, true).await;
+        assert_eq!(lock(&by).as_deref(), Some("Anna"));
+        ben.set(false);
+        ben.let_go().await;
+        drop(ben);
+        assert!(computer.is_wanted() && lock(&by).is_some());
+        // Whoever comes later hears of it too.
+        let mut cleo = computer.another("Cleo");
+        hears(&mut cleo, true).await;
+        anna.let_go().await;
+        assert!(!computer.is_wanted() && lock(&by).is_none());
+        hears(&mut cleo, false).await;
+
+        // The reason is only for those who were there.
+        cleo.refuse("not now").await;
+        assert_eq!(cleo.changed().await.reason.as_deref(), Some("not now"));
+        assert_eq!(computer.another("Dora").changed().await.reason, None);
+
+        // Without a word, for example because the session has crashed.
+        cleo.set(true);
+        hears(&mut cleo, true).await;
+        drop(cleo);
+        hears(&mut anna, false).await;
     }
 
     #[tokio::test]

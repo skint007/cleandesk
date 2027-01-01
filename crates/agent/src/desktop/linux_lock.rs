@@ -39,10 +39,7 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const LOOK: Duration = Duration::from_millis(250);
 const MISSING: Duration = Duration::from_secs(2);
 
-pub(super) struct LinuxLocker {
-    /// Who the note says it was.
-    pub who: String,
-}
+pub(super) struct LinuxLocker;
 
 impl Locker for LinuxLocker {
     fn can(&self) -> Lockable {
@@ -55,7 +52,7 @@ impl Locker for LinuxLocker {
     }
 
     fn hold(&self, report: &Report, over: &Over) -> Result<()> {
-        let note = Note::show(self.who.clone());
+        let note = Note::show(report.who.to_owned());
         let started = Instant::now();
         while !note.is_visible() {
             if over.is_over() {

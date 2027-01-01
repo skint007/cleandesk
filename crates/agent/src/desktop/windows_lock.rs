@@ -49,10 +49,7 @@ const LET_GO: Duration = Duration::from_secs(2);
 const ELSEWHERE: &str = "Windows shows something of its own there, such as the login screen, the question for an \
                          administrator or what Ctrl+Alt+Del opens";
 
-pub(super) struct WindowsLocker {
-    /// Who the note says it was.
-    pub who: String,
-}
+pub(super) struct WindowsLocker;
 
 impl Locker for WindowsLocker {
     fn can(&self) -> Lockable {
@@ -64,7 +61,7 @@ impl Locker for WindowsLocker {
         let mut desktop = InputDesktop::default();
         desktop.follow();
         ensure!(desktop.is_normal() && desktop.is_in_front(), ELSEWHERE);
-        let mut notes = Notes::new(&self.who);
+        let mut notes = Notes::new(report.who);
         ensure!(notes.update() && !is_hidden(), "the screen there cannot show how to unlock them");
         if over.is_over() {
             return Ok(());

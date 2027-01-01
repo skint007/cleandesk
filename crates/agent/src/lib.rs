@@ -15,6 +15,7 @@ pub mod service;
 mod session;
 #[cfg(target_os = "linux")]
 pub mod setup;
+mod shared;
 mod sound;
 pub mod update;
 mod video;
@@ -39,6 +40,7 @@ pub use config::{Config, Trusted, data_dir};
 use desktop::Backend;
 use desktop::tray::{Choice, Tray};
 use door::{Connected, Door};
+use shared::SharedDesktop;
 
 /// How long a viewer has to use a ticket.
 const TICKET_LIFETIME: Duration = Duration::from_secs(30);
@@ -55,6 +57,8 @@ pub(crate) struct Offer {
 
 pub(crate) struct Agent {
     pub backend: Backend,
+    /// What the sessions have of it. Only open while there is one.
+    pub desktop: SharedDesktop,
     offers: Mutex<Vec<Offer>>,
     /// Name of the connected viewer. Only one can connect at a time.
     pub active: Mutex<Option<String>>,
@@ -85,6 +89,7 @@ impl Agent {
             call: watch::Sender::new(0),
             lines: Arc::default(),
             backend,
+            desktop: SharedDesktop::default(),
             offers: Mutex::default(),
             active: Mutex::default(),
             files: files::Files::default(),

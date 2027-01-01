@@ -1,6 +1,8 @@
 //! Shows marks on a Mac, in a window that covers the screen and that clicks pass through.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dispatch2::DispatchQueue;
@@ -14,12 +16,17 @@ use tiny_skia::Pixmap;
 use super::marks::{Area, Place, Surface};
 use crate::lock;
 
+/// The window itself, and what shows the picture in it.
+type Window = (Retained<NSPanel>, Retained<NSImageView>);
+
 thread_local! {
-    /// Only used on the main thread.
-    static WINDOW: RefCell<Option<(Retained<NSPanel>, Retained<NSImageView>)>> = const { RefCell::new(None) };
+    /// By the number of the overlay. Only used on the main thread.
+    static WINDOWS: RefCell<HashMap<u64, Window>> = RefCell::default();
 }
 
 pub(super) struct Overlay<F> {
+    /// Another one for each.
+    number: u64,
     /// Where the selected screen is, with the main one at the origin and going down.
     selected: F,
     /// That, and the height of the main screen, on which positions depend.
@@ -39,7 +46,9 @@ struct Picture {
 
 impl<F: FnMut() -> Option<CGRect>> Overlay<F> {
     pub fn new(selected: F) -> Self {
-        Self { selected, shown: None, windows: 0, next: Arc::default() }
+        static OVERLAYS: AtomicU64 = AtomicU64::new(0);
+        let number = OVERLAYS.fetch_add(1, Ordering::Relaxed);
+        Self { number, selected, shown: None, windows: 0, next: Arc::default() }
     }
 }
 
@@ -55,10 +64,12 @@ impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
             self.windows += 1;
             // What is still on its way was meant for the window before.
             self.next = Arc::default();
+            let number = self.number;
             DispatchQueue::main().exec_async(move || {
                 let main = MainThreadMarker::new().expect("the main queue runs on the main thread");
-                close();
-                WINDOW.set(Some(open(main, area, main_height)));
+                close(number);
+                let window = open(main, area, main_height);
+                WINDOWS.with_borrow_mut(|windows| windows.insert(number, window));
             });
         }
         Some(Place {
@@ -80,12 +91,12 @@ impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
         };
         // If the last one was not shown yet, this one takes its place.
         if lock(&self.next).replace(picture).is_none() {
-            let next = self.next.clone();
+            let (next, number) = (self.next.clone(), self.number);
             DispatchQueue::main().exec_async(move || {
                 let picture = lock(&next).take();
                 if let Some(image) = picture.and_then(|p| to_image(&p.data, p.width, p.height)) {
-                    WINDOW.with_borrow(|window| {
-                        if let Some((_, view)) = window {
+                    WINDOWS.with_borrow(|windows| {
+                        if let Some((_, view)) = windows.get(&number) {
                             view.setImage(Some(&image));
                         }
                     });
@@ -99,21 +110,18 @@ impl<F: FnMut() -> Option<CGRect>> Surface for Overlay<F> {
     fn hide(&mut self) {
         self.shown = None;
         lock(&self.next).take();
-        DispatchQueue::main().exec_async(close);
+        let number = self.number;
+        DispatchQueue::main().exec_async(move || close(number));
     }
 }
 
-fn close() {
-    if let Some((panel, _)) = WINDOW.take() {
+fn close(number: u64) {
+    if let Some((panel, _)) = WINDOWS.with_borrow_mut(|windows| windows.remove(&number)) {
         panel.close();
     }
 }
 
-fn open(
-    main: MainThreadMarker,
-    area: CGRect,
-    main_height: f64,
-) -> (Retained<NSPanel>, Retained<NSImageView>) {
+fn open(main: MainThreadMarker, area: CGRect, main_height: f64) -> Window {
     let panel = cover(main, frame(area, main_height));
     let view = NSImageView::new(main);
     view.setFrame(CGRect::new(CGPoint::ZERO, area.size));

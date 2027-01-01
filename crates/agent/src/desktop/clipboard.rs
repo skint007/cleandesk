@@ -6,9 +6,23 @@ use cleandesk_clipboard::{Filter, usable};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-/// The session's side of the computer's clipboard. Works until dropped, and does nothing if the platform
-/// refused access.
-pub struct Clipboard(Arc<watch::Sender<State>>);
+/// The session's side of the computer's clipboard. Does nothing if the platform refused access.
+///
+/// Several sessions can each have one, but only the one that shared it last gets and sets what is copied. The platform
+/// goes on until all of them are dropped.
+pub struct Clipboard {
+    open: Arc<Open>,
+    number: u64,
+}
+
+/// Dropped with the last [`Clipboard`].
+struct Open(Arc<watch::Sender<State>>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.send_modify(|state| state.over = true);
+    }
+}
 
 /// The platform's side of [`Clipboard`].
 pub(crate) struct ClipboardBackend(Arc<watch::Sender<State>>);
@@ -20,7 +34,10 @@ pub(crate) struct Period(u64);
 /// Only the newest text matters in each direction, so nothing queues up.
 #[derive(Default)]
 struct State {
-    sharing: bool,
+    /// The number of the [`Clipboard`] that is shared.
+    shared: Option<u64>,
+    /// Counts them.
+    clipboards: u64,
     /// Counts how often it was turned off.
     period: u64,
     filter: Filter,
@@ -33,33 +50,50 @@ struct State {
 
 impl State {
     fn period(&self) -> Option<Period> {
-        self.sharing.then_some(Period(self.period))
+        self.shared.map(|_| Period(self.period))
     }
 }
 
 impl Clipboard {
     pub(crate) fn new() -> (Self, ClipboardBackend) {
         let state = Arc::new(watch::Sender::new(State::default()));
-        (Self(state.clone()), ClipboardBackend(state))
+        (Self { open: Arc::new(Open(state.clone())), number: 0 }, ClipboardBackend(state))
     }
 
-    /// Off at first. Turning it off also drops the text that is still waiting on either side.
+    /// For another session.
+    pub(crate) fn another(&self) -> Self {
+        let mut number = 0;
+        self.open.0.send_if_modified(|state| {
+            state.clipboards += 1;
+            number = state.clipboards;
+            false
+        });
+        Self { open: self.open.clone(), number }
+    }
+
+    /// Off at first. Turning it off also drops the text that is still waiting on either side. Nobody can turn it off for
+    /// another session, but sharing it takes it away from that.
     pub fn share(&self, sharing: bool) {
-        self.0.send_modify(|state| {
-            state.sharing = sharing;
-            if !sharing {
+        self.open.0.send_if_modified(|state| {
+            let is_ours = state.shared == Some(self.number);
+            if sharing == is_ours {
+                return false;
+            }
+            if state.shared.is_some() {
                 state.period += 1;
                 (state.received, state.copied) = (None, None);
                 // Something may not have arrived, here or further on. It is still new if it is copied again.
                 state.filter.forget();
             }
+            state.shared = sharing.then_some(self.number);
+            true
         });
     }
 
     /// Puts text on the clipboard, if it is shared.
     pub fn set(&self, text: String) {
-        self.0.send_if_modified(|state| {
-            let text = if state.sharing { usable(text) } else { None };
+        self.open.0.send_if_modified(|state| {
+            let text = if state.shared == Some(self.number) { usable(text) } else { None };
             let new = text.is_some();
             state.received = text.or(state.received.take());
             new
@@ -68,7 +102,8 @@ impl Clipboard {
 
     /// Waits for text that somebody copies on the computer while it is shared.
     pub async fn copied(&self) -> String {
-        match take(&self.0, |state| state.copied.take()).await {
+        let is_ours = |state: &State| state.shared == Some(self.number);
+        match take(&self.open.0, |state| if is_ours(state) { state.copied.take() } else { None }).await {
             Some(text) => text,
             None => unreachable!("over only once we are dropped"),
         }
@@ -77,7 +112,7 @@ impl Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
-        self.0.send_modify(|state| state.over = true);
+        self.share(false);
     }
 }
 
@@ -186,6 +221,29 @@ mod tests {
         assert_eq!(now(backend.received()), None);
         assert_eq!(now(session.copied()), Some("out".into()));
         assert_eq!(now(session.copied()), None);
+    }
+
+    #[test]
+    fn only_the_session_that_shares_it_gets_what_is_copied() {
+        let (first, backend) = Clipboard::new();
+        let second = first.another();
+        first.share(true);
+        second.set("not shared".into());
+        copy(&backend, "one");
+        assert_eq!((now(second.copied()), now(backend.received())), (None, None));
+        // It is not the one to turn it off.
+        second.share(false);
+        assert_eq!(now(first.copied()), Some("one".into()));
+
+        copy(&backend, "two");
+        second.share(true);
+        assert_eq!((now(first.copied()), now(second.copied())), (None, None));
+        // The same when it leaves, and the platform goes on.
+        drop(first);
+        copy(&backend, "three");
+        assert_eq!((now(second.copied()), now(backend.over())), (Some("three".into()), None));
+        drop(second);
+        assert_eq!(now(backend.received()), Some(None));
     }
 
     #[test]

@@ -39,7 +39,7 @@ use crate::video::frame_channel;
 
 const FRAME_TIME: Duration = Duration::from_millis(33);
 
-pub async fn open(caller: &Caller) -> Result<Desktop> {
+pub async fn open() -> Result<Desktop> {
     windows_notice::dpi_aware();
 
     let (frame_tx, frames) = frame_channel();
@@ -49,9 +49,13 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     let (screens, backend) = Screens::new(main);
     report_screens(&backend, &areas);
     let screen_for_input = backend.clone();
-    let marks = marks::start(caller.who().to_owned(), {
+    let marks = Box::new({
         let screens = backend.clone();
-        move || Ok(Overlay::new(move || screens.pick(&screen_areas()).map(|(_, area)| area)))
+        move |who: &str| {
+            let screens = screens.clone();
+            let area = move || screens.pick(&screen_areas()).map(|(_, area)| area);
+            marks::start(who.to_owned(), move || Ok(Overlay::new(area)))
+        }
     });
     let outline = Outline::start({
         let screens = backend.clone();
@@ -74,7 +78,7 @@ pub async fn open(caller: &Caller) -> Result<Desktop> {
     })?;
     let (clipboard, backend) = Clipboard::new();
     clipboard_helper::start(backend);
-    let lock = InputLock::new(WindowsLocker { who: caller.who().to_owned() });
+    let lock = InputLock::new(WindowsLocker);
     Ok(Desktop { frames, input, clipboard, screens, marks, lock })
 }
 

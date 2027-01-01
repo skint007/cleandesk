@@ -8,7 +8,7 @@ use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use cleandesk_agent::Config;
-use cleandesk_agent::desktop::{Answer, Backend, Caller, OwnPhone};
+use cleandesk_agent::desktop::{Answer, Backend, OwnPhone};
 use cleandesk_proto::{AGENT_PORT, Access, Secret, net};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -245,7 +245,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Authorize => {
-            Backend::Native.open(&Caller::new("", "CleanDesk")).await?;
+            Backend::Native.open().await?;
             println!("Screen sharing is approved.");
         }
         Command::Run { bind, port, test_pattern, .. } => {

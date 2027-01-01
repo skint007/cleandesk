@@ -12,18 +12,19 @@ use tracing::info;
 
 use crate::lock;
 
-/// The key of the open session, if there is one.
+/// The keys of the open sessions.
 #[derive(Default)]
-pub(crate) struct Files(Mutex<Option<Access>>);
+pub(crate) struct Files(Mutex<Vec<Access>>);
 
 struct Access {
     key: Secret,
     ended: watch::Receiver<()>,
 }
 
-/// Allows access until dropped, which also stops what is still being sent.
+/// Allows access with this key until dropped, which also stops what is still being sent.
 pub(crate) struct Allowed<'a> {
     files: &'a Files,
+    key: Secret,
     _ended: watch::Sender<()>,
 }
 
@@ -31,13 +32,13 @@ impl Files {
     pub fn allow(&self) -> (Secret, Allowed<'_>) {
         let key = Secret::generate();
         let (ended_tx, ended) = watch::channel(());
-        *lock(&self.0) = Some(Access { key: key.clone(), ended });
-        (key, Allowed { files: self, _ended: ended_tx })
+        lock(&self.0).push(Access { key: key.clone(), ended });
+        (key.clone(), Allowed { files: self, key, _ended: ended_tx })
     }
 
-    /// Changes when the session ends that this key belongs to. `None` if that is not the open one.
+    /// Changes when the session ends that this key belongs to. `None` if there is none.
     pub fn session(&self, key: &Secret) -> Option<watch::Receiver<()>> {
-        lock(&self.0).as_ref().filter(|access| access.key == *key).map(|access| access.ended.clone())
+        lock(&self.0).iter().find(|access| access.key == *key).map(|access| access.ended.clone())
     }
 
     pub async fn serve(
@@ -74,7 +75,7 @@ impl Files {
 
 impl Drop for Allowed<'_> {
     fn drop(&mut self) {
-        *lock(&self.files.0) = None;
+        lock(&self.files.0).retain(|access| access.key != self.key);
     }
 }
 
@@ -182,5 +183,21 @@ pub mod helper {
         cleandesk_files::serve(request, &mut input, &mut output).await;
         // Reading standard input cannot be interrupted, and would keep the process alive.
         std::process::exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_only_takes_its_own_key_with_it() {
+        let files = Files::default();
+        let (anna, allowed) = files.allow();
+        let (ben, _allowed) = files.allow();
+        let (annas, bens) = (files.session(&anna).unwrap(), files.session(&ben).unwrap());
+        drop(allowed);
+        assert!(files.session(&anna).is_none() && annas.has_changed().is_err());
+        assert!(files.session(&ben).is_some() && bens.has_changed().is_ok());
     }
 }

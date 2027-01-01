@@ -68,6 +68,14 @@ impl Screens {
         )
     }
 
+    /// For another session, which has not seen anything yet.
+    pub(crate) fn another(&self) -> Self {
+        let mut changes = self.state.subscribe();
+        changes.mark_changed();
+        let (pointer, cursor) = (self.pointer.clone(), self.cursor.clone());
+        Self { state: self.state.clone(), changes, seen: Vec::new(), pointer, cursor }
+    }
+
     /// Shows another screen: a position in the last result of [`Self::changed`], even if the screens are others
     /// by now. The first one counts if there is no such position.
     pub fn select(&self, position: usize) {
@@ -230,6 +238,21 @@ mod tests {
         backend.report(screens(&[20, 30]));
         session.select(1);
         assert_eq!((backend.shown(), seen(&mut session).await), (Some(20), (vec![20, 30], 0)));
+    }
+
+    #[tokio::test]
+    async fn all_sessions_see_the_same_screen() {
+        let (mut first, backend) = Screens::new(None);
+        backend.report(screens(&[10, 20]));
+        seen(&mut first).await;
+        first.select(1);
+        let mut second = first.another();
+        assert_eq!(seen(&mut second).await, (vec![10, 20], 1));
+        // Each means the screens that it has seen.
+        backend.report(screens(&[5, 10, 20]));
+        seen(&mut first).await;
+        second.select(0);
+        assert_eq!((backend.shown(), seen(&mut first).await.1, seen(&mut second).await.1), (Some(10), 1, 1));
     }
 
     #[tokio::test]

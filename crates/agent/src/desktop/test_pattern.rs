@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,9 +12,9 @@ use tiny_skia::Pixmap;
 use tokio::sync::{mpsc, oneshot};
 
 use super::input_lock::{EscHold, Locker, Over, Report};
-use super::marks::{Marks, Scene};
+use super::marks::{self, Area, Place, Surface};
 use super::sound::Samples;
-use super::{Caller, Clipboard, Desktop, Frame, InputLock, Question, Screens};
+use super::{Clipboard, Desktop, Frame, InputLock, Question, Screens, ScreensBackend};
 use crate::chat::window::{FromWindow, START_LIMIT, Start, ToWindow, Window};
 use crate::video::frame_channel;
 use crate::{call, lock};
@@ -25,38 +25,33 @@ const CURSORS: [Cursor; 2] = [Cursor::ResizeHorizontal, Cursor::Text];
 /// Two screens that show colour bars with a moving white square, and a pointer that follows it and has
 /// another shape on each. Input goes to `observer`. Marks become part of the picture. Setting the clipboard makes it look as if someone there
 /// then copied the same text with "remote" and a number in front.
-pub fn open(
-    observer: mpsc::UnboundedSender<InputEvent>,
-    keyboard: OwnKeyboard,
-    phone: OwnPhone,
-    caller: &Caller,
-) -> Desktop {
+pub fn open(observer: mpsc::UnboundedSender<InputEvent>, keyboard: OwnKeyboard, phone: OwnPhone) -> Desktop {
     let (frame_tx, frames) = frame_channel();
     let (input, mut input_rx) = mpsc::channel(64);
     let (screens_side, screens) = Screens::new(None);
     let screen = |(width, height)| Screen { width: width as u32, height: height as u32 };
     screens.report((0..).zip(SIZES.map(screen)).collect());
-    let (marks, marks_rx) = Marks::new();
-    let mut scene = Scene::new(caller.who().to_owned());
+    let layers = Layers::default();
+    let marks = Box::new({
+        let (screens, layers, number) = (screens.clone(), layers.clone(), AtomicU64::new(0));
+        move |who: &str| {
+            let (screens, layers) = (screens.clone(), layers.clone());
+            let number = number.fetch_add(1, Ordering::Relaxed);
+            marks::start(who.to_owned(), move || Ok(Layer { number, screens, layers }))
+        }
+    });
     // On its own thread, like on a real desktop. Drawing can take longer than the time between two pictures, and
     // sessions would have to wait for that.
     std::thread::spawn(move || {
-        let mut canvas: Option<Pixmap> = None;
         let mut step = 0;
         while !frame_tx.is_closed() {
             let screen = screens.shown().unwrap_or(0);
             let (width, height) = SIZES[screen as usize];
             let mut frame = draw(width, height, step);
-            let now = Instant::now();
-            marks_rx.apply(&mut scene, now);
-            let size = (width as u32, height as u32);
-            if canvas.as_ref().is_none_or(|canvas| (canvas.width(), canvas.height()) != size) {
-                canvas = Pixmap::new(size.0, size.1);
-                scene.forget_canvas();
-            }
-            if let Some(canvas) = &mut canvas {
-                scene.draw(canvas, 1.0, now);
-                blend(&mut frame, canvas);
+            // Those of another screen are about to go.
+            let fits = |layer: &&Pixmap| (layer.width(), layer.height()) == (width as u32, height as u32);
+            for layer in lock(&layers).values().filter(fits) {
+                blend(&mut frame, layer);
             }
             screens.publish(&frame_tx, screen, frame);
             let pointer = (square(width, step) as f64, 300.0);
@@ -83,6 +78,40 @@ pub fn open(
         }
     });
     Desktop { frames, input, clipboard, screens: screens_side, marks, lock: InputLock::new(keyboard) }
+}
+
+/// What is on top of the screen, by the number of the layer.
+type Layers = Arc<Mutex<BTreeMap<u64, Pixmap>>>;
+
+/// Stands for a window with marks.
+struct Layer {
+    number: u64,
+    screens: ScreensBackend,
+    layers: Layers,
+}
+
+impl Surface for Layer {
+    fn prepare(&mut self) -> Option<Place> {
+        let screen = self.screens.shown()?;
+        let (width, height) = SIZES[screen as usize];
+        Some(Place {
+            screen: (screen as i32, 0),
+            window: 0,
+            width: width as u32,
+            height: height as u32,
+            scale: 1.0,
+        })
+    }
+
+    fn present(&mut self, canvas: &Pixmap, _: Area) {
+        lock(&self.layers).insert(self.number, canvas.clone());
+    }
+
+    fn poll(&mut self, _: &Pixmap) {}
+
+    fn hide(&mut self) {
+        lock(&self.layers).remove(&self.number);
+    }
 }
 
 /// Pretends to be the computer's own keyboard, which can be locked.
