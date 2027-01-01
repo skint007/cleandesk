@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use cleandesk_audio::Volume;
-use cleandesk_chat::{History, Message, Pace, State};
+use cleandesk_chat::{History, Message, Paces, State};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, ControlWish, Cursor, Everyone,
@@ -218,7 +218,7 @@ impl Session {
     pub fn send_chat(&self, text: ChatText) {
         let id = self.written.get();
         self.written.set(id.wrapping_add(1));
-        self.chat().add(Message { id, own: true, text: text.clone(), state: State::Sent });
+        self.chat().add(Message { id, own: true, by: None, text: text.clone(), state: State::Sent });
         let _ = self.messages.send(ViewerToAgent::Chat { id, text });
     }
 
@@ -400,7 +400,7 @@ async fn run(
         }
     });
 
-    let mut pace = Pace::receiving();
+    let mut paces = Paces::default();
     let read_loop = async {
         loop {
             let phase = match read_live(&mut reader, VIDEO_LIMIT).await? {
@@ -439,9 +439,22 @@ async fn run(
                     wake();
                     continue;
                 }
-                AgentToViewer::Chat { text, .. } => {
-                    if !text.is_empty() && pace.take(Instant::now()) {
-                        lock(chat).add(Message { id: 0, own: false, text, state: State::Shown });
+                AgentToViewer::Chat { mut by, text } => {
+                    if let Some(person) = &mut by {
+                        person.name = shortened(std::mem::take(&mut person.name));
+                    }
+                    if !text.is_empty() && paces.take(by.as_ref().map(|person| person.number), Instant::now())
+                    {
+                        lock(chat).add(Message { id: 0, own: false, by, text, state: State::Shown });
+                        wake();
+                    }
+                    continue;
+                }
+                AgentToViewer::ChatMissed(count) => {
+                    // As one of the person at the computer, who nobody can pretend to be.
+                    if paces.take(None, Instant::now()) {
+                        let (text, state) = (ChatText::from(String::new()), State::Missed(count));
+                        lock(chat).add(Message { id: 0, own: false, by: None, text, state });
                         wake();
                     }
                     continue;

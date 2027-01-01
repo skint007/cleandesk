@@ -777,7 +777,8 @@ impl Remote {
             (self.sound, self.wants_sound) = (None, false);
             self.sound_problem = Some((problem, Instant::now()));
         }
-        if self.has_call() || self.session.is_hanging_up() {
+        // Somebody else's call turns it off for everybody.
+        if self.has_call() || self.session.is_hanging_up() || self.session.everyone().call.is_some() {
             if self.sound.take().is_some() {
                 self.sound_problem = Some((NO_SOUND_IN_CALL.into(), Instant::now()));
             }

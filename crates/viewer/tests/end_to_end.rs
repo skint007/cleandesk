@@ -1758,3 +1758,125 @@ async fn whoever_controls_cannot_let_the_next_one_in() {
     guest.input().send(enter(true)).unwrap();
     assert_eq!(next_input(&mut world).await, enter(true));
 }
+
+/// What others have written, as one sees it: the name of who it was, or nothing for the person at the computer.
+fn read(session: &Session) -> Vec<(Option<String>, String)> {
+    let chat = session.chat();
+    let others = chat.iter().filter(|message| !message.own);
+    others.map(|m| (m.by.as_ref().map(|by| by.name.clone()), m.text.as_str().to_owned())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn everybody_reads_what_the_others_write() {
+    let world = world_for(4, Access::Unattended, Answer::No).await;
+    let [admin, guest, cleo] = three(&world).await;
+    let write = |session: &Session, text: &str| session.send_chat(ChatText::from(text.to_owned()));
+    let shown = |session: &Session| session.chat().iter().filter(|m| m.own).all(|m| m.state == State::Shown);
+    write(&guest, "hello");
+    until("the message and the answer", || read(&admin).len() == 2 && read(&cleo).len() == 2).await;
+    let both = [(Some("Guest".into()), "hello".into()), (None, "remote Guest hello".into())];
+    assert!(read(&admin) == both && read(&cleo) == both);
+    until("the answer", || read(&guest).len() == 1 && shown(&guest)).await;
+    assert_eq!(read(&guest), [(None, "remote Guest hello".into())]);
+    // Everybody has the color that the others see.
+    let by = admin.chat().iter().next().unwrap().by.clone().unwrap();
+    assert!(admin.everyone().people.contains(&by) && by.number == guest.everyone().you);
+
+    // Whoever comes now has missed all of it, also if they were there before.
+    drop(cleo);
+    until("two", || admin.everyone().people.len() == 2).await;
+    let mut directory = viewer(&world, &world.guest);
+    let device = device_where(&mut directory, |d| d.online).await;
+    let (address, ticket) = ticket(&mut directory, &device).await;
+    let back = Session::open(address, ticket, "Cleo".into(), wake());
+    until("three", || admin.everyone().people.len() == 3 && back.everyone().people.len() == 3).await;
+    write(&admin, "quiet");
+    until("the next one", || !read(&back).is_empty() && shown(&admin)).await;
+    assert_eq!(read(&back), [(Some("Admin".into()), "quiet".into())]);
+
+    // Somebody who writes far too much does not keep the others from it.
+    for _ in 0..100 {
+        write(&guest, "quiet");
+    }
+    write(&back, "quiet");
+    until("the answer", || shown(&back)).await;
+    let from_guest = || read(&admin).iter().filter(|(by, _)| by.as_deref() == Some("Guest")).count();
+    until("some of them", || from_guest() > 20).await;
+    assert!(from_guest() < 50);
+}
+
+/// Receives sound for as long as the result is there.
+fn listen(session: &Session) -> (tokio::task::JoinHandle<String>, Arc<Mutex<Incoming>>) {
+    let incoming = Arc::new(Mutex::new(Incoming::new().unwrap()));
+    let (source, to) = (session.sound().unwrap(), incoming.clone());
+    (tokio::spawn(async move { source.receive(&to).await.unwrap_err().to_string() }), incoming)
+}
+
+fn hears(incoming: &Mutex<Incoming>) -> bool {
+    let mut block = [[0.0; 2]; 480];
+    incoming.lock().unwrap().read(&mut block, cleandesk_audio::RATE);
+    block.iter().any(|sample| sample[0] > 0.4)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_can_listen_but_only_one_has_a_call() {
+    let world = world_for(3, Access::Unattended, Answer::No).await;
+    let phone = &world.phone;
+    let [admin, guest, cleo] = three(&world).await;
+    let (admins, guests) = (listen(&admin), listen(&guest));
+    until("sound for both", || hears(&admins.1)).await;
+    until("sound for both", || hears(&guests.1)).await;
+    // One stops listening, and for the other it goes on.
+    admins.0.abort();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        until("more sound", || hears(&guests.1)).await;
+    }
+
+    take_control(&guest).await;
+    guest.start_call();
+    next_question(phone, 1).await;
+    let numbers: Vec<_> = admin.everyone().people.iter().map(|person| person.number).collect();
+    until("the call for all", || cleo.everyone().call == Some(numbers[1])).await;
+    phone.answer(true);
+    until("the call", || guest.voice().is_some()).await;
+    let _line = Line::open(&guest.voice().unwrap()).await.unwrap();
+    until("the microphone", || phone.is_recording()).await;
+    // Off for everybody, because the guest's voice would be in it.
+    let why = tokio::time::timeout(LIMIT, guests.0).await.unwrap().unwrap();
+    assert!(why.contains("during a call"), "{why}");
+    let why = tokio::time::timeout(LIMIT, listen(&cleo).0).await.unwrap().unwrap();
+    assert!(why.contains("during a call"), "{why}");
+
+    // It goes on without control. Nobody else gets another one, also not from the menu there, or can end this one.
+    admin.control(ControlWish::Take);
+    answer(&guest, true).await;
+    until("the admin", || admin.has_control()).await;
+    admin.start_call();
+    let is_refused = |state| matches!(state, CallState::Over(why) if why.contains("already"));
+    until("the refusal", || is_refused(admin.call())).await;
+    for number in [numbers[0], numbers[2]] {
+        world.tray.choices.send(Choice::Call(number)).unwrap();
+    }
+    admin.end_call();
+    cleo.end_call();
+    assert!(admin.voice().is_none() && cleo.voice().is_none());
+    // Whoever leaves does not change it either.
+    drop(cleo);
+    until("two", || admin.everyone().people.len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(phone.questions().1 == 1 && phone.is_recording() && guest.voice().is_some());
+    let why = tokio::time::timeout(LIMIT, listen(&admin).0).await.unwrap().unwrap();
+    assert!(why.contains("during a call"), "{why}");
+
+    guest.end_call();
+    until("the end", || !phone.is_recording() && admin.everyone().call.is_none()).await;
+    let admins = listen(&admin);
+    until("sound again", || hears(&admins.1)).await;
+    // And now somebody else can have one, also if the person there starts it.
+    world.tray.choices.send(Choice::Call(numbers[1])).unwrap();
+    next_question(phone, 2).await;
+    phone.answer(true);
+    until("the offer", || guest.call() == CallState::Offered).await;
+    assert!(is_over(&admin));
+}

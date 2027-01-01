@@ -20,6 +20,9 @@ pub(crate) const CALL: &str =
 pub(crate) const ASKED: &str =
     "whoever is there is asked something, and needs their keyboard and mouse for that";
 
+/// Why there cannot be another call.
+pub(crate) const ANOTHER_CALL: &str = "there is a call already";
+
 /// What someone wants to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Right {
@@ -170,13 +173,31 @@ impl Control {
         self.questions -= 1;
     }
 
-    /// Whether they have a call, or are about to. It stays theirs if they lose control.
-    pub fn set_call(&mut self, number: u64, is_on: bool) {
+    /// Whether they have a call, or are about to. It stays theirs if they lose control. Returns `false` if they want one
+    /// and somebody else has it.
+    pub fn set_call(&mut self, number: u64, is_on: bool) -> bool {
         match self.call {
             None if is_on => self.call = Some(number),
             Some(by) if by == number && !is_on => self.call = None,
             _ => {}
         }
+        !is_on || self.call == Some(number)
+    }
+
+    /// Whether somebody else has a call, or is about to have one.
+    pub fn others_call(&self, number: u64) -> bool {
+        self.call.is_some_and(|by| by != number)
+    }
+
+    /// Whether something is asked at the computer.
+    pub fn is_asking(&self) -> bool {
+        self.questions > 0
+    }
+
+    /// What the others see of someone.
+    pub fn participant(&self, number: u64) -> Option<Participant> {
+        let Member { number, name, color, .. } = self.member(number)?;
+        Some(Participant { number: *number, name: name.clone(), color: *color })
     }
 
     /// Another one each time that somebody gets control, also if it is the same person again. `None` while it is free.
@@ -204,19 +225,14 @@ impl Control {
             }
             Right::Lock if self.call.is_some() => Err(CALL),
             Right::Lock if self.questions > 0 => Err(ASKED),
-            Right::Call if self.call.is_some_and(|by| by != number) => Err("there is a call already"),
+            Right::Call if self.others_call(number) => Err(ANOTHER_CALL),
             _ => Ok(()),
         }
     }
 
     /// What the one with this number has to know.
     pub fn everyone(&self, you: u64, now: Instant) -> Everyone {
-        let people = self.people.iter();
-        let people = people.map(|Member { number, name, color, .. }| Participant {
-            number: *number,
-            name: name.clone(),
-            color: *color,
-        });
+        let people = self.people.iter().filter_map(|member| self.participant(member.number));
         let requests = self.requests.iter().map(|request| ControlRequest {
             number: request.number,
             by: request.by,
@@ -516,11 +532,10 @@ mod tests {
         assert_eq!(may(&test, BEN), ALL);
 
         // A call goes on if they hand over control. There is one at a time.
-        test.control.set_call(BEN, true);
+        assert!(test.control.set_call(BEN, true) && test.control.set_call(BEN, true));
         assert_eq!(may(&test, BEN), [Input, Mark, Clipboard, Screen, SendFiles, Call]);
         test.take(ANNA).answer(BEN, ANNA, true);
-        test.control.set_call(ANNA, true);
-        test.control.set_call(ANNA, false);
+        assert!(!test.control.set_call(ANNA, true) && test.control.set_call(ANNA, false));
         assert_eq!(may(&test, ANNA), [Input, Mark, Clipboard, Screen, SendFiles]);
         assert_eq!(test.control.everyone(ANNA, test.now).call, Some(BEN));
         test.control.leave(BEN, test.now);

@@ -3,10 +3,10 @@
 pub mod alt_numbers;
 mod panel;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use cleandesk_proto::{ChatProblem, ChatText};
+use cleandesk_proto::{ChatProblem, ChatText, Participant};
 use serde::{Deserialize, Serialize};
 
 pub use panel::Panel;
@@ -16,10 +16,12 @@ const KEPT: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
-    /// Set by whoever is at the viewer, for the answer to it.
+    /// For the answer to it.
     pub id: u32,
     /// Written on this side.
     pub own: bool,
+    /// Who it is from, if it is not our own. `None` for the person at the computer.
+    pub by: Option<Participant>,
     pub text: ChatText,
     pub state: State,
 }
@@ -30,6 +32,19 @@ pub enum State {
     Sent,
     Shown,
     Failed(ChatProblem),
+    /// There is no text. This many messages did not get here.
+    Missed(u32),
+}
+
+/// What to call someone who is connected. They can choose any name, also that of somebody else. But it is always shown
+/// together with their color, which nobody else has, and which the person at the computer does not have at all.
+pub fn name_of(person: &Participant) -> String {
+    person.name.clone()
+}
+
+/// Who has written a message of somebody else. `computer` is for the person at the computer.
+pub fn author(message: &Message, computer: &str) -> String {
+    message.by.as_ref().map_or_else(|| computer.to_owned(), name_of)
 }
 
 /// What was written in this session. It is only ever in memory.
@@ -64,6 +79,11 @@ impl History {
         if let Some(message) = self.messages.iter_mut().rev().find(waiting) {
             message.state = problem.map_or(State::Shown, State::Failed);
         }
+    }
+
+    /// Forgets all but those from others that have one of these numbers.
+    pub fn keep(&mut self, ids: &[u32]) {
+        self.messages.retain(|message| !message.own && ids.contains(&message.id));
     }
 
     /// Forgets one from the other side that nobody has seen.
@@ -118,9 +138,42 @@ impl Pace {
     }
 }
 
+/// A [`Pace::receiving`] for each of those who write, by the number of who it is.
+#[derive(Default)]
+pub struct Paces(HashMap<Option<u64>, Pace>);
+
+impl Paces {
+    /// More than that cannot write at the same time.
+    const MOST: usize = 64;
+
+    /// Counts one that comes now. Returns `false` if it may not.
+    pub fn take(&mut self, by: Option<u64>, now: Instant) -> bool {
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&by) {
+            // Forgotten, those who have not written lately are as they were at first.
+            self.0.retain(|_, pace| pace.left_at(now) < pace.most);
+            if self.0.len() >= Self::MOST {
+                return false;
+            }
+        }
+        self.0.entry(by).or_insert_with(Pace::receiving).take(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nobody_uses_up_the_pace_of_others() {
+        let (mut paces, now) = (Paces::default(), Instant::now());
+        let taken = (0..1000).filter(|_| paces.take(Some(1), now)).count();
+        assert_eq!(taken, 30);
+        assert!(paces.take(Some(2), now) && paces.take(None, now));
+        // Made-up people do not use up the memory.
+        let taken = (100..10_000).filter(|number| paces.take(Some(*number), now)).count();
+        assert!(taken < Paces::MOST && paces.0.len() == Paces::MOST);
+        assert!(paces.take(Some(5), now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn a_flood_is_bounded() {
@@ -133,7 +186,7 @@ mod tests {
             if pace.take(start + Duration::from_millis(number.into())) {
                 taken += 1;
                 let text = ChatText::from(number.to_string());
-                history.add(Message { id: number, own: false, text, state: State::Shown });
+                history.add(Message { id: number, own: false, by: None, text, state: State::Shown });
             }
         }
         assert!((1000..=1031).contains(&taken), "{taken}");

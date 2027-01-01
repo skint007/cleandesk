@@ -9,8 +9,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::info;
 
 use crate::call::{self, Call};
-use crate::chat::Chat;
-use crate::control::{CALL, Right};
+use crate::control::{ANOTHER_CALL, CALL, Right};
 use crate::desktop::{Answer, Caller};
 use crate::door::Connected;
 use crate::flow::Flow;
@@ -111,7 +110,7 @@ async fn session(
         () = agent.door.closed() => return Ok(CLOSED),
     };
     let mut ended = agent.ended.subscribe();
-    let (mut open_chat, mut open_call) = (agent.chat.subscribe(), agent.call.subscribe());
+    let mut open_call = agent.call.subscribe();
     let number = active.number;
     active.show(caller.who());
     let _notice = agent.backend.announce(caller).await;
@@ -121,7 +120,8 @@ async fn session(
     }
     seat.enter(offer.person.clone(), caller.who().to_owned(), offer.takes_over);
     let (files, allowed) = agent.files.allow(number);
-    let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
+    let participant = seat.participant().context("the session is over")?;
+    let mut chat = agent.chat.join(&agent.backend, agent.desktop.follow(), participant);
     let mut call = Call::new(agent.lines.clone(), agent.backend.clone(), caller.clone());
     // While whoever is there is asked about the call, and whether there is one or one is about to be.
     let (mut asking, mut is_calling) = (None, false);
@@ -188,16 +188,17 @@ async fn session(
                 news = chat.news() => {
                     let _ = tx.send(news).await;
                 }
-                Ok(()) = open_chat.changed() => {
-                    if *open_chat.borrow_and_update() == number {
-                        chat.open();
-                    }
-                }
                 news = call.news() => match news {
                     call::News::Tell(state) => {
                         is_calling = !matches!(state, CallState::Off | CallState::Over(_));
-                        seat.calls(is_calling);
+                        if !is_calling {
+                            seat.calls(false);
+                        }
                         let _ = tx.send(AgentToViewer::Call(state)).await;
+                    }
+                    // No call gets further without this, wherever it was started. So there is only one.
+                    call::News::Ask(question) if !seat.calls(true) => {
+                        call.cannot_ask(question, ANOTHER_CALL).await;
                     }
                     call::News::Ask(question) => {
                         let pause = agent.desktop.pause(CALL).await;
@@ -212,7 +213,8 @@ async fn session(
                     call::News::Answered => asking = None,
                 },
                 Ok(()) = open_call.changed() => {
-                    if *open_call.borrow_and_update() == number {
+                    // If somebody else has one, there is nothing to tell this viewer, who has not asked for it.
+                    if *open_call.borrow_and_update() == number && !seat.others_call() {
                         call.open();
                     }
                 }
@@ -249,6 +251,7 @@ async fn session(
         reason = work => reason,
     };
     // Nobody hears or copies anything from here on, also if the rest takes a moment.
+    drop(chat);
     drop(call);
     drop(asking);
     drop(allowed);

@@ -71,14 +71,14 @@ pub(crate) struct Agent {
     sessions: AtomicU64,
     /// The session that someone at the computer wants to end.
     pub ended: watch::Sender<u64>,
-    /// The session whose chat someone at the computer wants to see. Also sent if it is the same again.
-    pub chat: watch::Sender<u64>,
-    /// The same for talking to the viewer.
+    /// One for everybody.
+    pub chat: chat::Chat,
+    /// The session whose viewer someone at the computer wants to talk to. Also sent if it is the same again.
     pub call: watch::Sender<u64>,
     /// Takes the viewer's connection for that.
     pub lines: Arc<call::Lines>,
     pub files: files::Files,
-    pub sound: sound::Turns,
+    pub sounds: sound::Sounds,
     /// Held while someone is asked whether to quit.
     quitting: tokio::sync::Mutex<()>,
 }
@@ -89,7 +89,7 @@ impl Agent {
             door,
             sessions: AtomicU64::new(0),
             ended: watch::Sender::new(0),
-            chat: watch::Sender::new(0),
+            chat: chat::Chat::default(),
             call: watch::Sender::new(0),
             lines: Arc::default(),
             backend,
@@ -97,7 +97,7 @@ impl Agent {
             offers: Mutex::default(),
             active: Mutex::default(),
             files: files::Files::default(),
-            sound: sound::Turns::default(),
+            sounds: sound::Sounds::default(),
             quitting: tokio::sync::Mutex::default(),
         }
     }
@@ -117,7 +117,7 @@ impl Agent {
     fn choose(&self, choice: Choice) {
         match choice {
             Choice::Disconnect(session) => _ = self.ended.send_replace(session),
-            Choice::Chat(session) => _ = self.chat.send_replace(session),
+            Choice::Chat(session) => self.chat.open(session),
             Choice::Call(session) => _ = self.call.send_replace(session),
             Choice::Access(access) => self.door.choose(access),
             Choice::AskAgain(number) => self.door.ask_again(|person| person.number == number),

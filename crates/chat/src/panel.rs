@@ -2,10 +2,11 @@ use std::time::Instant;
 
 use cleandesk_proto::{ChatProblem, ChatText};
 use egui::{
-    Align, Color32, Event, Frame, Id, Key, Label, Layout, Margin, RichText, ScrollArea, TextEdit, Ui, vec2,
+    Align, Color32, Event, Frame, Id, Key, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit, Ui,
+    vec2,
 };
 
-use crate::{History, Message, Pace, State};
+use crate::{History, Message, Pace, State, author};
 
 /// Of what is written here.
 const OWN: Color32 = Color32::from_rgb(29, 98, 184);
@@ -26,20 +27,29 @@ impl Default for Panel {
 }
 
 impl Panel {
-    /// `other` is the name of the other side. `typing` says whether the keyboard belongs to the field. Then it stays
-    /// there, whatever keys someone presses. Returns what the user wants to send.
-    pub fn show(&mut self, ui: &mut Ui, other: &str, history: &History, typing: bool) -> Option<ChatText> {
+    /// `hint` comes before the messages, and `computer` is what to call the person at the computer. `typing` says whether
+    /// the keyboard belongs to the field. Then it stays there, whatever keys someone presses. Returns what the user wants
+    /// to send.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        hint: Option<&str>,
+        computer: &str,
+        history: &History,
+        typing: bool,
+    ) -> Option<ChatText> {
         let field =
             egui::Panel::bottom("chat field").resizable(false).show_separator_line(false).frame(Frame::new());
         let sent = field.show(ui, |ui| self.show_field(ui, typing)).inner;
         let area = ScrollArea::vertical().id_salt("chat messages").auto_shrink(false).stick_to_bottom(true);
         area.show(ui, |ui| {
-            if history.iter().next().is_none() {
-                ui.weak(format!("Write to {other}. The chat is gone when the session ends."));
+            if let Some(hint) = hint {
+                ui.weak(hint);
             }
             let mut before = None;
             for message in history.iter() {
-                show_message(ui, message, other, before.replace(message.own) != Some(message.own));
+                let by = (message.own, message.by.as_ref().map(|person| person.number));
+                show_message(ui, message, computer, before.replace(by) != Some(by));
             }
         });
         sent
@@ -108,15 +118,38 @@ fn take_enter(events: &mut Vec<Event>) -> bool {
     events.len() < before
 }
 
-/// `first` says whether the message before it is from the other side.
-fn show_message(ui: &mut Ui, message: &Message, other: &str, first: bool) {
+/// `first` says whether the message before it is from somebody else.
+fn show_message(ui: &mut Ui, message: &Message, computer: &str, first: bool) {
+    if let State::Missed(count) = message.state {
+        let text = match count {
+            1 => "A message did not get here. The connection is too slow.".to_owned(),
+            _ => format!("{count} messages did not get here. The connection is too slow."),
+        };
+        ui.add(Label::new(RichText::new(text).small().color(ui.visuals().warn_fg_color)).wrap());
+        return;
+    }
     let side = if message.own { Align::Max } else { Align::Min };
     ui.with_layout(Layout::top_down(side), |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         if first {
             ui.add_space(6.0);
-            let name = if message.own { "You" } else { other };
-            ui.add(Label::new(RichText::new(name).small().weak()).truncate().selectable(false));
+            let name = if message.own { "You".to_owned() } else { author(message, computer) };
+            let row = vec2(ui.available_width(), ui.text_style_height(&egui::TextStyle::Small));
+            let layout = if message.own {
+                Layout::right_to_left(Align::Center)
+            } else {
+                Layout::left_to_right(Align::Center)
+            };
+            ui.allocate_ui_with_layout(row, layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                // Only those who are connected have one. They can choose any name, but not this.
+                if let Some(person) = message.by.as_ref().filter(|_| !message.own) {
+                    let (place, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
+                    let [r, g, b] = person.color.rgb();
+                    ui.painter().circle_filled(place.center(), 4.5, Color32::from_rgb(r, g, b));
+                }
+                ui.add(Label::new(RichText::new(name).small().weak()).truncate().selectable(false));
+            });
         }
         let (fill, color) = if message.own {
             (OWN, Color32::WHITE)
@@ -131,7 +164,7 @@ fn show_message(ui: &mut Ui, message: &Message, other: &str, first: bool) {
         // Only text. Links can be selected and copied, but a click does not open them.
         bubble.show(ui, |ui| ui.add(Label::new(text).selectable(true)));
         match message.state {
-            State::Shown => {}
+            State::Shown | State::Missed(_) => {}
             State::Sent => _ = ui.weak(RichText::new("Sending").small()),
             State::Failed(problem) => {
                 let text = RichText::new(reason(problem)).small().color(ui.visuals().warn_fg_color);
