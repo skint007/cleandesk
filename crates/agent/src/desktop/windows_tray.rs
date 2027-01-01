@@ -291,7 +291,7 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam:
 
 /// Null if Windows does not take it.
 fn to_icon(picture: &Pixmap) -> HICON {
-    let size = picture.width() as i32;
+    let (width, height) = (picture.width() as i32, picture.height() as i32);
     // Blue, green, red and alpha, without the colors multiplied by alpha.
     let color = picture.pixels().iter().map(|pixel| pixel.demultiply());
     let pixels: Vec<u8> = color.flat_map(|c| [c.blue(), c.green(), c.red(), c.alpha()]).collect();
@@ -299,9 +299,9 @@ fn to_icon(picture: &Pixmap) -> HICON {
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
+            biWidth: width,
             // From top to bottom.
-            biHeight: -size,
+            biHeight: -height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -315,7 +315,7 @@ fn to_icon(picture: &Pixmap) -> HICON {
         // SAFETY: the bitmap has this size.
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
         // Not used, because the picture has alpha, but it has to be there.
-        let mask = CreateBitmap(size, size, 1, 1, null());
+        let mask = CreateBitmap(width, height, 1, 1, null());
         let parts = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
         let icon = CreateIconIndirect(&parts);
         DeleteObject(color);
