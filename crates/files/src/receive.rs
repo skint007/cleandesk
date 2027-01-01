@@ -1,6 +1,8 @@
 use std::fs::File;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -12,9 +14,10 @@ use crate::{MAX_DEPTH, MAX_NAME, Progress, TRANSFER_LIMIT, blocking};
 
 const MAX_ITEMS: usize = 1_000_000;
 /// Left free, because systems do not work well with a full disk.
-const RESERVE: u64 = 100 * 1024 * 1024;
+const RESERVE: u64 = 100 * MB;
 /// What a file or folder takes up at least, on most systems.
 const ITEM_SIZE: u64 = 4096;
+const MB: u64 = 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Received {
@@ -30,8 +33,18 @@ pub async fn receive(
     input: &mut (impl AsyncRead + Unpin),
     on_progress: impl FnMut(Progress),
 ) -> Result<Received> {
+    receive_with(Arc::new(available), folder, input, on_progress).await
+}
+
+/// `look` is [`available`], except in tests.
+pub(crate) async fn receive_with(
+    look: Look,
+    folder: PathBuf,
+    input: &mut (impl AsyncRead + Unpin),
+    on_progress: impl FnMut(Progress),
+) -> Result<Received> {
     let mut file = None;
-    let result = receive_into(folder, input, on_progress, &mut file).await;
+    let result = receive_into(look, folder, input, on_progress, &mut file).await;
     // Waits until it is deleted, because the process may end right after this.
     if let Some(file) = file {
         let _ = file.discard().await;
@@ -41,21 +54,23 @@ pub async fn receive(
 
 /// `file` is the one that is not complete yet.
 async fn receive_into(
+    look: Look,
     folder: PathBuf,
     input: &mut (impl AsyncRead + Unpin),
     mut on_progress: impl FnMut(Progress),
     file: &mut Option<Held>,
 ) -> Result<Received> {
-    let space = blocking({
+    let check = blocking({
         let folder = folder.clone();
         move || {
             if !folder.is_absolute() || !folder.is_dir() {
                 bail!("there is no folder {}", folder.display());
             }
-            Ok(available(&folder).unwrap_or(u64::MAX).saturating_sub(RESERVE))
+            Ok(())
         }
     });
-    let space = space.await?;
+    check.await?;
+    let mut space = Space::new(look, folder.clone());
     let mut saved = Vec::new();
     let mut progress = Progress::default();
     // The folders that we are in, from the outside in.
@@ -88,10 +103,12 @@ async fn receive_into(
                 *file = Some(Held::create(current(), name, modified).await?);
             }
             FileMsg::Data(data) => {
+                let written = progress.done + size(items);
                 progress.done += data.len() as u64;
                 if progress.done > limit {
                     bail!("the other side sent much more than it had announced");
                 }
+                space.check(written, progress.done.max(progress.total).saturating_add(size(items))).await?;
                 let open = file.take().context("contents without a file")?;
                 *file = Some(open.write(data).await?);
             }
@@ -110,16 +127,94 @@ async fn receive_into(
             FileMsg::Failed(reason) => bail!(shortened(reason)),
             _ => bail!("the other side sent files in the wrong order"),
         }
-        let needed = progress.done.max(progress.total).saturating_add(items as u64 * ITEM_SIZE);
-        if needed > space {
-            bail!("there is not enough space in {}", folder.display());
-        }
+        let needed = progress.done.max(progress.total).saturating_add(size(items));
+        space.check(progress.done + size(items), needed).await?;
         on_progress(progress);
     }
 }
 
-/// How much can still be written there. `None` if the system does not say.
-fn available(folder: &Path) -> Option<u64> {
+/// What these take up, apart from their contents.
+fn size(items: usize) -> u64 {
+    items as u64 * ITEM_SIZE
+}
+
+/// Says how much can still be written in a folder, see [`available`].
+pub(crate) type Look = Arc<dyn Fn(&Path, bool) -> Option<u64> + Send + Sync>;
+
+/// Whether there is room for a transfer. Other transfers and programs write too, and nobody tells us, so it looks again
+/// and again. More often if there is not much to spare.
+struct Space {
+    look: Look,
+    folder: PathBuf,
+    /// How much the transfer may take up in all, which is what it has written and what is free. As it was at the last look,
+    /// and at the last one that was exact.
+    last: u64,
+    exact: u64,
+    /// How much has to be written before the next look, and before the next exact one.
+    next: u64,
+    next_exact: u64,
+}
+
+impl Space {
+    fn new(look: Look, folder: PathBuf) -> Self {
+        Self { look, folder, last: u64::MAX, exact: u64::MAX, next: 0, next_exact: 0 }
+    }
+
+    /// `written` is how much of this transfer is there, and `needed` how much there will be at the end, as far as we know.
+    /// Fails if that does not fit any more.
+    async fn check(&mut self, written: u64, needed: u64) -> Result<()> {
+        /// More than that is hardly there without [`available`] knowing of it.
+        const LATE: u64 = 16 * 1024 * MB;
+        let spare = |space: &Self| space.last.min(space.exact).checked_sub(needed);
+        if written < self.next && spare(self).is_some() {
+            return Ok(());
+        }
+        self.look(written, false).await?;
+        // Takes longer, so not as often. But there can be more room again, so nothing fails without it.
+        if spare(self).is_none_or(|spare| spare < LATE && written >= self.next_exact) {
+            self.look(written, true).await?;
+            self.next_exact = written + (spare(self).unwrap_or(0) / 8).max(16 * MB);
+        }
+        if spare(self).is_none() && written > 0 {
+            // Another transfer can have noticed it at the same time. If not both of them wait equally long, one gives up
+            // first, and the other one has room again.
+            tokio::time::sleep(Duration::from_millis(RandomState::new().build_hasher().finish() % 1000))
+                .await;
+            self.look(written, true).await?;
+        }
+        let Some(spare) = spare(self) else {
+            bail!("there is not enough space in {}", self.folder.display());
+        };
+        // So several transfers together do not use up what is left before one of them notices.
+        self.next = written + (spare / 8).clamp(4 * MB, 64 * MB);
+        Ok(())
+    }
+
+    async fn look(&mut self, written: u64, exact: bool) -> Result<()> {
+        let (look, folder) = (self.look.clone(), self.folder.clone());
+        // If a network folder does not say it this time, what it said before still counts.
+        if let Some(free) = blocking(move || Ok(look(&folder, exact))).await? {
+            self.last = written.saturating_add(free.saturating_sub(RESERVE));
+            if exact || self.exact == u64::MAX {
+                self.exact = self.last;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How much can still be written there. `None` if the system does not say. Btrfs only counts what was written in the last 30
+/// seconds if this has to be `exact`, which makes it save everything first.
+fn available(folder: &Path, exact: bool) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if exact && rustix::fs::statfs(folder).is_ok_and(|system| system.f_type as u32 == 0x9123_683E) {
+        use rustix::fs::{Mode, OFlags};
+        if let Ok(folder) = rustix::fs::open(folder, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) {
+            let _ = rustix::fs::syncfs(folder);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = exact;
     #[cfg(unix)]
     {
         let space = rustix::fs::statvfs(folder).ok()?;
