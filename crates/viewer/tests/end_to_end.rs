@@ -132,6 +132,20 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     tokio::time::timeout(LIMIT, wait).await.unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
+/// Like [`until`], for something that needs the session to go on. Says what has become of it if that does not come.
+async fn until_in(session: &Session, what: &str, mut done: impl FnMut() -> bool) {
+    let wait = async {
+        while !done() {
+            let phase = session.phase();
+            assert!(!matches!(phase, Phase::Ended(_)), "waiting for {what}: {phase:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    if tokio::time::timeout(LIMIT, wait).await.is_err() {
+        panic!("timed out: {what}, {:?} with {} frames", session.phase(), session.frames());
+    }
+}
+
 async fn ended(session: &Session) -> String {
     until("session end", || matches!(session.phase(), Phase::Ended(_))).await;
     let Phase::Ended(reason) = session.phase() else { unreachable!() };
@@ -145,7 +159,7 @@ async fn ends_because(session: &Session, expected: &str) {
 
 async fn take_control(session: &Session) {
     session.control(ControlWish::Take);
-    until("control", || session.has_control()).await;
+    until_in(session, "control", || session.has_control()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -157,7 +171,7 @@ async fn control_an_unattended_computer() {
     let session = Session::open(address, ticket, String::new(), wake());
 
     // More than the in-flight limit, so acknowledgements must be working.
-    until("20 frames", || session.frames() >= 20).await;
+    until_in(&session, "20 frames", || session.frames() >= 20).await;
     let picture = session.take_picture().unwrap();
     assert_eq!(picture.image.resolution(), [1280, 720]);
     // The middle of the first bar is mostly red, allowing for compression.
@@ -171,7 +185,7 @@ async fn control_an_unattended_computer() {
     // Nothing counts before they have control.
     session.input().send(InputEvent::Key { code: keys::A, pressed: true }).unwrap();
     let frames = session.frames();
-    until("more frames", || session.frames() > frames + 5).await;
+    until_in(&session, "more frames", || session.frames() > frames + 5).await;
     take_control(&session).await;
     for event in sent {
         session.input().send(event).unwrap();
@@ -194,7 +208,7 @@ async fn asking_first() {
         let (address, ticket) = ticket(&mut directory, &device).await;
         let session = Session::open(address, ticket, String::new(), wake());
         if answer == Answer::Once {
-            until("a frame", || session.frames() > 0).await;
+            until_in(&session, "a frame", || session.frames() > 0).await;
         } else {
             ends_because(&session, "declined").await;
             assert_eq!(session.frames(), 0);
@@ -209,7 +223,7 @@ async fn tickets_and_sessions_are_exclusive() {
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, used) = ticket(&mut directory, &device).await;
     let first = Session::open(address.clone(), used.clone(), String::new(), wake());
-    until("a frame", || first.frames() > 0).await;
+    until_in(&first, "a frame", || first.frames() > 0).await;
 
     let reused = Session::open(address.clone(), used, String::new(), wake());
     ends_because(&reused, "not valid").await;
@@ -224,7 +238,7 @@ async fn tickets_and_sessions_are_exclusive() {
     // The place is their own. They can have lost the connection, and the computer does not know it yet.
     let (address, fresh) = ticket(&mut directory, &device).await;
     let again = Session::open(address, fresh, String::new(), wake());
-    until("a frame", || again.frames() > 0).await;
+    until_in(&again, "a frame", || again.frames() > 0).await;
     ends_because(&first, "connected again").await;
 }
 
@@ -597,7 +611,7 @@ async fn clipboard_goes_both_ways_only_while_shared() {
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
     let session = Session::open(address, ticket, String::new(), wake());
-    until("a frame", || session.frames() > 0).await;
+    until_in(&session, "a frame", || session.frames() > 0).await;
 
     // The simulated computer answers by copying the same text with "remote" and a number in front. The
     // number shows that nothing arrived there while sharing was off.
@@ -606,7 +620,7 @@ async fn clipboard_goes_both_ways_only_while_shared() {
     take_control(&session).await;
     session.send_clipboard("too early".into());
     let frames = session.frames();
-    until("more frames", || session.frames() > frames + 10).await;
+    until_in(&session, "more frames", || session.frames() > frames + 10).await;
     assert_eq!(session.take_copied(), None);
     session.share_clipboard(true);
     let long = "ä".repeat(CLIPBOARD_LIMIT / 2 - 10);
@@ -622,7 +636,7 @@ async fn clipboard_goes_both_ways_only_while_shared() {
     session.share_clipboard(false);
     session.send_clipboard("private".into());
     let frames = session.frames();
-    until("more frames", || session.frames() > frames + 10).await;
+    until_in(&session, "more frames", || session.frames() > frames + 10).await;
     assert_eq!(session.take_copied(), None);
     // Text over the limit is ignored rather than ending the session.
     session.share_clipboard(true);
@@ -695,7 +709,7 @@ async fn chat_messages_arrive_or_are_refused() {
     let refused = states().iter().filter(|s| **s == State::Failed(ChatProblem::TooFast)).count();
     assert!((60..100).contains(&refused), "{refused}");
     let frames = session.frames();
-    until("more frames", || session.frames() > frames + 5).await;
+    until_in(&session, "more frames", || session.frames() > frames + 5).await;
 }
 
 /// Waits until every transfer is over and returns how they ended.
@@ -1111,7 +1125,7 @@ async fn the_person_at_the_computer_decides() {
     // They see who is connected and can end it.
     let (address, first) = ticket(&mut directory, &device).await;
     let session = Session::open(address, first, "Anna".into(), wake());
-    until("a frame", || session.frames() > 0).await;
+    until_in(&session, "a frame", || session.frames() > 0).await;
     let person = status().connected.remove(0);
     assert_eq!((person.name.as_str(), person.viewer.as_str()), ("Anna", "admin"));
     let number = person.session;
@@ -1172,7 +1186,7 @@ async fn quitting_ends_the_session_but_asks_first() {
         let device = device_where(&mut directory, |d| d.online).await;
         let (address, ticket) = ticket(&mut directory, &device).await;
         let session = Session::open(address, ticket, "Anna".into(), wake());
-        until("a frame", || session.frames() > 0).await;
+        until_in(&session, "a frame", || session.frames() > 0).await;
         take_control(&session).await;
         session.input().send(InputEvent::Key { code: 30, pressed: true }).unwrap();
         until("the key", || matches!(world.input.try_recv(), Ok(InputEvent::Key { pressed: true, .. })))
@@ -1208,7 +1222,7 @@ async fn whoever_is_connected_cannot_be_let_in_for_good() {
     device_where(&mut directory, |d| d.locked).await;
     let (address, ticket) = ticket(&mut directory, &device).await;
     let session = Session::open(address, ticket, String::new(), wake());
-    until("a frame", || session.frames() > 0).await;
+    until_in(&session, "a frame", || session.frames() > 0).await;
 
     // As from a menu that was opened before. Ending the session comes after it, so it was handled by then.
     choose(Choice::Access(Access::Unattended));
@@ -1235,7 +1249,7 @@ async fn always_allowing_someone() {
         let (address, ticket) = ticket(directory, device).await;
         // A name that they chose themselves, which must not end up in the list.
         let session = Session::open(address, ticket, "The boss".into(), wake());
-        until("a frame", || session.frames() > 0).await;
+        until_in(&session, "a frame", || session.frames() > 0).await;
         drop(session);
         until("nobody", || world.tray.status.borrow().connected.is_empty()).await;
     }
@@ -1303,7 +1317,7 @@ async fn asking_again_is_chosen_in_the_tray() {
     let device = device_where(&mut guest, |d| d.online).await;
     let (address, first) = ticket(&mut guest, &device).await;
     let session = Session::open(address, first, String::new(), wake());
-    until("a frame", || session.frames() > 0).await;
+    until_in(&session, "a frame", || session.frames() > 0).await;
     device_where(&mut guest, |d| d.always_allowed).await;
     // Takes effect the next time, also if they had a ticket already.
     let (address, second) = ticket(&mut guest, &device).await;
@@ -1313,7 +1327,7 @@ async fn asking_again_is_chosen_in_the_tray() {
     drop(session);
     until("nobody", || status().connected.is_empty()).await;
     let session = Session::open(address, second, String::new(), wake());
-    until("a frame", || session.frames() > 0).await;
+    until_in(&session, "a frame", || session.frames() > 0).await;
     // It was asked, because the answer was "always" again.
     until("the answer", || status().always_allowed.len() == 1).await;
 
@@ -1559,11 +1573,11 @@ async fn three(world: &World) -> [Session; 3] {
     let mut sessions = Vec::new();
     for (token, name) in [(&world.admin, "Admin"), (&world.guest, "Guest"), (&cleo, "Cleo")] {
         let session = connect(world, token, name).await;
-        until("a frame", || session.frames() > 0).await;
+        until_in(&session, &format!("a frame for {name}"), || session.frames() > 0).await;
         sessions.push(session);
     }
     for session in &sessions {
-        until("everyone", || session.everyone().people.len() == 3).await;
+        until_in(session, "everyone", || session.everyone().people.len() == 3).await;
     }
     sessions.try_into().ok().unwrap()
 }
@@ -1638,7 +1652,7 @@ async fn four_people_at_one_computer() {
     // Somebody who is back before the computer knows that they were gone. Nobody else has to go for that, and what was
     // theirs does not wait for the old session.
     let back = connect(&world, &dora, "Dora").await;
-    until("a frame", || back.frames() > 0).await;
+    until_in(&back, "a frame", || back.frames() > 0).await;
     ends_because(&fourth, "connected again").await;
     assert!(is(&[("Admin", "admin"), ("Guest", "guest"), ("Cleo", "cleo"), ("Dora", "dora")]));
     until("free", || back.everyone().controls.is_none()).await;
@@ -1655,7 +1669,7 @@ async fn four_people_at_one_computer() {
     until("two", || is(&[("Guest", "guest"), ("Dora", "dora")])).await;
     assert!(back.has_control());
     let fifth = connect(&world, &eve, "Eve").await;
-    until("a frame", || fifth.frames() > 0).await;
+    until_in(&fifth, "a frame", || fifth.frames() > 0).await;
 
     choose(Choice::DisconnectAll);
     for session in [&guest, &back, &fifth] {
@@ -1739,7 +1753,7 @@ async fn one_of_several_controls_and_hands_over() {
         until("the next one", || who(session) == (Some("Guest".into()), vec![])).await;
         assert_eq!(session.everyone().people.len(), 2);
         let frames = session.frames();
-        until("more frames", || session.frames() > frames + 5).await;
+        until_in(session, "more frames", || session.frames() > frames + 5).await;
     }
     // Free again, so nobody has to be asked, and it does not matter that she has asked before.
     guest.control(ControlWish::GiveUp);
@@ -1859,7 +1873,7 @@ async fn whoever_controls_cannot_let_the_next_one_in() {
     let device = device_where(&mut directory, |d| d.online).await;
     let (address, first) = ticket(&mut directory, &device).await;
     let guest = Session::open(address, first, "Guest".into(), wake());
-    until("a frame", || guest.frames() > 0).await;
+    until_in(&guest, "a frame", || guest.frames() > 0).await;
     take_control(&guest).await;
     guest.lock_input(true);
     until("the lock", || world.keyboard.is_locked()).await;
@@ -1875,7 +1889,7 @@ async fn whoever_controls_cannot_let_the_next_one_in() {
     until("their keyboard", || !world.keyboard.is_locked()).await;
     until("the reason", || guest.take_lock_reason().is_some_and(|why| why.contains("asked something"))).await;
     guest.input().send(enter(true)).unwrap();
-    until("a frame", || admin.frames() > 0).await;
+    until_in(&admin, "a frame", || admin.frames() > 0).await;
     let mut others = std::iter::from_fn(|| world.input.try_recv().ok());
     assert!(guest.has_control() && others.all(|event| event == InputEvent::ReleaseAll));
     // It goes on once that is answered.
@@ -1887,7 +1901,7 @@ async fn whoever_controls_cannot_let_the_next_one_in() {
 async fn nobody_gets_in_with_the_yes_to_a_call() {
     let world = world_for(2, Access::Ask, Answer::Once).await;
     let guest = connect(&world, &world.guest, "Guest").await;
-    until("a frame", || guest.frames() > 0).await;
+    until_in(&guest, "a frame", || guest.frames() > 0).await;
     take_control(&guest).await;
     guest.start_call();
     next_question(&world.phone, 1).await;
@@ -1897,7 +1911,7 @@ async fn nobody_gets_in_with_the_yes_to_a_call() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(admin.phase() == Phase::AwaitingApproval && world.tray.status.borrow().connected.len() == 1);
     world.phone.answer(false);
-    until("a frame", || admin.frames() > 0).await;
+    until_in(&admin, "a frame", || admin.frames() > 0).await;
 }
 
 /// What others have written, as one sees it: the name of who it was, or nothing for the person at the computer.
