@@ -1,14 +1,15 @@
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, anyhow, bail};
 use cleandesk_proto::{FileMsg, write_msg};
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWrite};
 
-use crate::{CHUNK, MAX_DEPTH, Progress};
+use crate::{CHUNK, MAX_DEPTH, Progress, blocking};
+
+const NOT_NORMAL: &str = "it is not a normal file";
 
 /// Sends files and folders with everything in them. What cannot be read is left out and mentioned in the
 /// note at the end, unless there is nothing else.
@@ -19,11 +20,11 @@ pub async fn send(
 ) -> Result<()> {
     // Going through a large folder takes a while. Stops when nobody is waiting for it any more.
     let waiting = Arc::new(());
-    let plan = tokio::task::spawn_blocking({
+    let plan = blocking({
         let waiting = Arc::downgrade(&waiting);
         move || Plan::new(&items, waiting)
     });
-    let Plan { steps, total, mut skipped, .. } = plan.await??;
+    let Plan { steps, total, mut skipped, .. } = plan.await?;
     drop(waiting);
 
     let mut progress = Progress { done: 0, total };
@@ -41,13 +42,17 @@ pub async fn send(
             }
             Step::File(path) => path,
         };
-        let mut file = match open(&path).await {
+        let opened = blocking({
+            let path = path.clone();
+            move || open(&path)
+        });
+        let mut file = match opened.await {
             Ok((file, details)) => {
                 let modified = details.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
                 let modified = modified.map(|since| since.as_secs() as i64);
                 write_msg(output, &FileMsg::File { name: name_of(&path), modified }).await?;
                 // A log that keeps growing would never end otherwise.
-                file.take(details.len())
+                tokio::fs::File::from_std(file).take(details.len())
             }
             Err(e) => {
                 skipped.add(&path, &e);
@@ -74,9 +79,36 @@ pub async fn send(
     write_msg(output, &FileMsg::Done { note: skipped.note() }).await
 }
 
-async fn open(path: &Path) -> Result<(File, Metadata)> {
-    let file = File::open(path).await?;
-    let details = file.metadata().await?;
+/// Opens a normal file, and nothing else. Looks at what it has opened, because the path can lead to something else
+/// from one moment to the next.
+fn open(path: &Path) -> Result<(File, Metadata)> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Otherwise opening a pipe waits for someone to write to it, and a terminal could become ours.
+        options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+        // Opening a pipe does not wait here, but reading from one does. To the rest, it can look like a file.
+        // SAFETY: the handle is open as long as the file.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            bail!(NOT_NORMAL);
+        }
+    }
+    let details = file.metadata()?;
+    if !details.is_file() {
+        bail!(NOT_NORMAL);
+    }
+    // Only meant for opening. Some file systems would also take it for reading.
+    #[cfg(unix)]
+    rustix::fs::fcntl_setfl(&file, rustix::fs::OFlags::empty())?;
     Ok((file, details))
 }
 
@@ -128,7 +160,7 @@ impl Plan {
         if details.is_file() {
             // Now rather than later, so that a single file that cannot be read is an error.
             if chosen {
-                std::fs::File::open(path)?;
+                open(path)?;
             }
             self.total += details.len();
             self.steps.push(Step::File(path.to_owned()));
@@ -160,8 +192,7 @@ impl Plan {
             }
             self.steps.push(Step::Leave);
         } else {
-            // Opening a pipe would wait for someone to write to it.
-            bail!("it is not a normal file");
+            bail!(NOT_NORMAL);
         }
         Ok(())
     }
@@ -186,5 +217,38 @@ impl Skipped {
             1 => format!("could not send {first}"),
             count => format!("could not send {count} items, for example {first}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without waiting for somebody at the other end.
+    #[cfg(unix)]
+    #[test]
+    fn only_normal_files_are_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pipe, file) = (dir.path().join("pipe"), dir.path().join("file"));
+        rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, rustix::fs::Mode::RWXU).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        for path in [&*pipe, dir.path(), Path::new("/dev/null")] {
+            assert_eq!(open(path).unwrap_err().to_string(), NOT_NORMAL);
+        }
+        let (file, details) = open(&file).unwrap();
+        assert_eq!(details.len(), 1);
+        assert!(!rustix::fs::fcntl_getfl(&file).unwrap().contains(rustix::fs::OFlags::NONBLOCK));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn only_normal_files_are_opened() {
+        let name = format!(r"\\.\pipe\cleandesk-test-{}", std::process::id());
+        let _pipe = tokio::net::windows::named_pipe::ServerOptions::new().create(&name).unwrap();
+        assert_eq!(open(Path::new(&name)).unwrap_err().to_string(), NOT_NORMAL);
+        assert_eq!(open(Path::new("NUL")).unwrap_err().to_string(), NOT_NORMAL);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        assert_eq!(open(&dir.path().join("file")).unwrap().1.len(), 1);
     }
 }
