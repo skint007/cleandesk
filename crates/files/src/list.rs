@@ -1,15 +1,18 @@
-use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path};
 
 use anyhow::{Context, Result};
 use cleandesk_proto::{Entry, Listing};
 
+use crate::names;
+
 pub const MAX_ENTRIES: usize = 10_000;
 
-/// Lists a folder, or the user's own one. An empty path means the list of drives on Windows.
+/// Lists a folder, or the user's own one. An empty path means the list of drives on Windows. Paths and names are
+/// written as in [`names`].
 pub fn list(folder: Option<&str>) -> Result<Listing> {
     let folder = match folder {
         Some("") if cfg!(windows) => return Ok(drives()),
-        Some(folder) => PathBuf::from(folder),
+        Some(folder) => names::parse(folder)?,
         None => dirs::home_dir().context("this user has no folder of their own")?,
     };
     let mut entries = Vec::new();
@@ -26,7 +29,7 @@ pub fn list(folder: Option<&str>) -> Result<Listing> {
         }
         // Follows links. What cannot be read is still worth showing.
         let details = std::fs::metadata(entry.path()).or_else(|_| entry.metadata()).ok();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = names::write(&entry.file_name());
         let hidden = is_hidden(&name, &entry);
         entries.push((
             hidden,
@@ -41,7 +44,7 @@ pub fn list(folder: Option<&str>) -> Result<Listing> {
     entries.sort_by_cached_key(|(hidden, entry)| (*hidden, !entry.folder, entry.name.to_lowercase()));
     Ok(Listing {
         parent: parent(&folder),
-        path: folder.to_string_lossy().into_owned(),
+        path: names::write(folder.as_os_str()),
         separator: MAIN_SEPARATOR_STR.into(),
         entries: entries.into_iter().map(|(_, entry)| entry).collect(),
         incomplete,
@@ -50,7 +53,7 @@ pub fn list(folder: Option<&str>) -> Result<Listing> {
 
 fn parent(folder: &Path) -> Option<String> {
     match folder.parent() {
-        Some(parent) => Some(parent.to_string_lossy().into_owned()),
+        Some(parent) => Some(names::write(parent.as_os_str())),
         None => cfg!(windows).then(String::new),
     }
 }

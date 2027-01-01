@@ -244,9 +244,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Run { bind, port, test_pattern, .. } => {
             info!("this is CleanDesk {}", env!("CARGO_PKG_VERSION"));
             let config = Config::load(&path)?;
-            let listener = listen(bind, port).await;
             let backend = if test_pattern { test_backend() } else { Backend::Native };
-            cleandesk_agent::run(config, path, listener, backend).await?;
+            cleandesk_agent::run(config, path, listen(bind, port), backend).await?;
             leave().await?;
         }
         #[cfg(windows)]
@@ -269,7 +268,10 @@ async fn leave() -> Result<std::convert::Infallible> {
     std::process::exit(cleandesk_agent::service::QUIT);
     #[cfg(not(windows))]
     {
-        if cleandesk_service::stop().context("could not stop the service, so the agent comes back")? {
+        // The signal to end comes meanwhile, and has to be noticed.
+        if tokio::task::block_in_place(cleandesk_service::stop)
+            .context("could not stop the service, so the agent comes back")?
+        {
             // The end comes from there.
             tokio::time::sleep(Duration::from_secs(20)).await;
         }
@@ -296,14 +298,8 @@ async fn enroll(
     if path == Config::default_path()? {
         cleandesk_agent::service::prepare_data_dir()?;
     }
-    let mut config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
-    // What someone here has chosen stays.
-    config.ask_first = match Config::load(path) {
-        Ok(before) => before.ask_first,
-        // It is there but damaged, so nobody knows. Being asked too often does no harm.
-        Err(_) => path.exists(),
-    };
-    config.save(path)?;
+    let config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
+    config.enrol(path)?;
     println!("Added to the directory.");
     Ok(())
 }
