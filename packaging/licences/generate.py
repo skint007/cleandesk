@@ -24,6 +24,8 @@ SAME_FOR_ALL = {"Apache-2.0", "BSL-1.0", "MPL-2.0", "Unlicense"}
 LICENCE_FILE = re.compile(r"(.*[-_.])?(licen[cs]es?|copying|copyright|notices?|patents|ofl|ufl)([-_.].*)?", re.I)
 # What can have code in C, C++ or assembly.
 SOURCE = {".asm", ".c", ".cc", ".cpp", ".h", ".hpp", ".inc", ".s"}
+# What can be between a copyright line and the conditions there, without being about the owners.
+AUTHOR = r"All rights reserved\.$|(Written|Modified|Lots of modifications) by |(brief|file|File:) "
 NATIVE = {".a", ".asm", ".c", ".cc", ".cpp", ".lib", ".m", ".otf", ".s", ".ttf", ".woff", ".woff2"}
 
 here = Path(__file__).resolve().parent
@@ -93,9 +95,34 @@ def in_order(folder, pattern="*"):
     return sorted((path for path in folder.rglob(pattern) if path.is_file()), key=Path.as_posix)
 
 
+def read_notice(text, ignored):
+    """The owners and the conditions at the top of a file in C, `None` if there are none, or `False` if that is not in the
+    usual form: copyright lines, perhaps who wrote it, and then the conditions of a BSD licence."""
+    # Without the marks of comments.
+    text = "\n".join(squeeze(line.lstrip("/*;@! \t").rstrip("*/ \t")) for line in text.splitlines())
+    conditions = re.findall(r"(?s)Redistribution and use.*?SUCH\s+DAMAGE\.", text)
+    names, above = [], False
+    for line in re.sub(r"(?s)Redistribution and use.*?SUCH\s+DAMAGE\.", "CONDITIONS", text).splitlines():
+        if line == "CONDITIONS":
+            above = False
+        elif re.match(r"(\(c\) )?copyright\b.*\d{4}", line, re.I):
+            names.append(line)
+            above = True
+        elif above and re.match(r"\d{4}(-\d{4})?,? [A-Z]", line):
+            # One more, who shares the word with the line before.
+            names.append(f"Copyright (c) {line}")
+        elif above and line and not re.match(AUTHOR, line) and line not in ignored:
+            return False
+        elif re.search(r"copyright|©|^\(c\) ?\d{4}|licen[cs]e|permission is|public domain", line, re.I) and line not in ignored:
+            return False
+    if above or "\ufffd" in "".join(names) or bool(names) != (len(set(map(squeeze, conditions))) == 1):
+        return False
+    return (names, conditions[0]) if names else None
+
+
 def owners(notice, folders, problems):
-    """The copyright lines in the sources of a library, each with the conditions that follow in the same files. Its own
-    licence file does not always name everyone. This only knows the form that is usual there, and anything else fails."""
+    """The owners that the sources of a library name, each with the conditions in the same files. Its own licence file
+    does not always have everyone."""
     texts = {}
     for version, folder in folders(notice["crate"]):
         unused = {pattern: False for pattern in notice["unused"]}
@@ -107,20 +134,14 @@ def owners(notice, folders, problems):
             unused.update(dict.fromkeys(skipped, True))
             if skipped:
                 continue
-            # Without the marks of comments.
-            lines = path.read_text("utf-8", errors="replace").splitlines()
-            text = "\n".join(line.lstrip("/*;@! \t").rstrip("*/ \t") for line in lines)
-            conditions = re.findall(r"(?s)Redistribution and use.*?SUCH\s+DAMAGE\.", text)
-            rest = re.sub(r"(?s)Redistribution and use.*?SUCH\s+DAMAGE\.", "", text).splitlines()
-            names = [squeeze(line) for line in rest if re.match(r"(\(c\) )?copyright\b.*\d{4}", line, re.I)]
-            others = [line for line in rest if re.search("copyright|licen[cs]e|permission is|public domain", line, re.I)
-                      and squeeze(line) not in names and line != "page License"]
-            if others or "\ufffd" in "".join(names) or bool(names) != (len(set(map(squeeze, conditions))) == 1):
+            found = read_notice(path.read_text("utf-8", errors="replace"), notice["ignored"])
+            if found is False:
                 problems.append(f"{notice['crate']} {version}: the notice in {inside} is not in the usual form. Read it, "
                                 "and add it to notices.toml")
-            elif names:
-                words = " ".join(re.findall(r"\w+", conditions[0].lower()))
-                texts.setdefault(words, (conditions[0], set()))[1].update(names)
+            elif found:
+                names, conditions = found
+                words = " ".join(re.findall(r"\w+", conditions.lower()))
+                texts.setdefault(words, (conditions, set()))[1].update(names)
         problems += [f"{notice['crate']} {version}: nothing is called {pattern} any more. Look at what is new, and change "
                      "notices.toml" for pattern, found in unused.items() if not found]
     return ["\n".join(sorted(names)) + "\n\n" + text for _, (text, names) in sorted(texts.items())]

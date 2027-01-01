@@ -3,7 +3,7 @@
 # title, about   What it says above the text.
 # crate, files   Files in a library itself, in whatever version the programs use.
 # sources        A folder in it with code in C. The script reads the copyright lines there, except in the files that
-#                `unused` names.
+#                `unused` names. Lines that mean nothing for that are in `ignored`.
 # texts          Files in the folder `texts`, from elsewhere.
 # checked        The versions of libraries that someone has compared `texts` with. With another version, generate.py
 #                fails, so that someone looks again.
@@ -16,6 +16,10 @@ about = "The codec for sound, written in C."
 crate = "opusic-sys"
 files = ["opus/COPYING"]
 sources = "opus"
+ignored = [
+    "This is the (tiny) OS abstraction layer. Aside from math.h, this is the",
+    "only place where system headers are allowed.",
+]
 # What none of our builds compiles, as the compiler says with -M.
 unused = [
     # Programs for trying it out, and tests.
@@ -51,6 +55,7 @@ about = "The video codec, written in C++."
 crate = "openh264-sys2"
 files = ["upstream/LICENSE"]
 sources = "upstream"
+ignored = ["\\copy", "page License"]
 unused = [
     "codec/console/*",
     "*/arm/*",
