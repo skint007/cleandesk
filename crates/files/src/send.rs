@@ -12,7 +12,8 @@ use crate::{CHUNK, MAX_DEPTH, Progress, blocking};
 const NOT_NORMAL: &str = "it is not a normal file";
 
 /// Sends files and folders with everything in them. What cannot be read is left out and mentioned in the
-/// note at the end, unless there is nothing else.
+/// note at the end, unless there is nothing else. So is a file that gets shorter meanwhile. The other side keeps the
+/// beginning of that one, because there is no message to take back a single file.
 pub async fn send(
     items: Vec<PathBuf>,
     output: &mut (impl AsyncWrite + Unpin),
@@ -27,6 +28,7 @@ pub async fn send(
     let Plan { steps, total, mut skipped, .. } = plan.await?;
     drop(waiting);
 
+    let mut shorter = Vec::new();
     let mut progress = Progress { done: 0, total };
     write_msg(output, &FileMsg::Total(total)).await?;
     on_progress(progress);
@@ -75,8 +77,32 @@ pub async fn send(
             on_progress(progress);
         }
         write_msg(output, &FileMsg::End).await?;
+        if file.limit() > 0 {
+            shorter.push(path);
+        }
     }
-    write_msg(output, &FileMsg::Done { note: skipped.note() }).await
+    let notes: Vec<_> = incomplete(&shorter).into_iter().chain(skipped.note()).collect();
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
+    write_msg(output, &FileMsg::Done { note }).await
+}
+
+/// What to say about files that got shorter. The path comes last, because the other side cuts out the middle of a long
+/// note.
+fn incomplete(shorter: &[PathBuf]) -> Option<String> {
+    Some(match shorter {
+        [] => return None,
+        [path] => {
+            format!(
+                "a copy is incomplete, because the file got shorter while it was sent: {}",
+                path.display()
+            )
+        }
+        [first, ..] => format!(
+            "{} copies are incomplete, because the files got shorter while they were sent, for example {}",
+            shorter.len(),
+            first.display()
+        ),
+    })
 }
 
 /// Opens a normal file, and nothing else. Looks at what it has opened, because the path can lead to something else

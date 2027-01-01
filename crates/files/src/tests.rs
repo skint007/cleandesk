@@ -35,6 +35,47 @@ fn names(folder: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn files_that_get_shorter_are_mentioned() {
+    for both in [false, true] {
+        let (from, to) = (dir(), dir());
+        let path = |name: &str| from.path().join(name);
+        // So large that sending it is far from done when it gets shorter.
+        for name in ["log", "other log"] {
+            fs::write(path(name), vec![1; CHUNK * 8]).unwrap();
+        }
+        fs::write(path("last"), "hello").unwrap();
+        let (mut here, mut there) = duplex(1000);
+        let items = ["log", "other log", "missing", "last"].map(path).to_vec();
+        let sending = tokio::spawn(async move { send(items, &mut here, |_| ()).await });
+        let shorten = |name| fs::File::options().write(true).open(path(name)).unwrap().set_len(10).unwrap();
+        let on_progress = |progress: Progress| {
+            if progress.done == CHUNK as u64 {
+                shorten("log");
+            }
+            // No more than three parts of the first one were sent by then, so this is the other one.
+            if both && progress.done >= 4 * CHUNK as u64 {
+                shorten("other log");
+            }
+        };
+        let received = receive(to.path().to_owned(), &mut there, on_progress).await.unwrap();
+        sending.await.unwrap().unwrap();
+        // The others arrive.
+        assert_eq!(names(to.path()), ["last", "log", "other log"]);
+        let size = |name| fs::metadata(to.path().join(name)).unwrap().len();
+        assert!(size("log") < CHUNK as u64 * 8);
+        assert_eq!(size("last"), 5);
+        let note = received.note.unwrap();
+        assert!(note.contains("missing"), "{note}");
+        if both {
+            assert!(note.contains("2 copies are incomplete"), "{note}");
+        } else {
+            assert_eq!(size("other log"), CHUNK as u64 * 8);
+            assert!(note.contains("a copy is incomplete") && note.contains("log;"), "{note}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn files_and_folders_arrive_complete() {
     let (from, to) = (dir(), dir());
     let large: Vec<u8> = (0..CHUNK * 2 + 77).map(|i| (i % 251) as u8).collect();

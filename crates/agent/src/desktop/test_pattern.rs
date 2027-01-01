@@ -38,43 +38,38 @@ pub fn open(
     screens.report((0..).zip(SIZES.map(screen)).collect());
     let (marks, marks_rx) = Marks::new();
     let mut scene = Scene::new(caller.who().to_owned());
-    tokio::spawn(async move {
+    // On its own thread, like on a real desktop. Drawing can take longer than the time between two pictures, and
+    // sessions would have to wait for that.
+    std::thread::spawn(move || {
         let mut canvas: Option<Pixmap> = None;
-        let mut ticks = tokio::time::interval(Duration::from_millis(33));
-        // Drawing can take longer than a tick in debug builds. Without this the task would never yield.
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut step = 0;
-        loop {
-            tokio::select! {
-                _ = ticks.tick() => {
-                    let screen = screens.shown().unwrap_or(0);
-                    let (width, height) = SIZES[screen as usize];
-                    let mut frame = draw(width, height, step);
-                    let now = Instant::now();
-                    marks_rx.apply(&mut scene, now);
-                    let size = (width as u32, height as u32);
-                    if canvas.as_ref().is_none_or(|canvas| (canvas.width(), canvas.height()) != size) {
-                        canvas = Pixmap::new(size.0, size.1);
-                        scene.forget_canvas();
-                    }
-                    if let Some(canvas) = &mut canvas {
-                        scene.draw(canvas, 1.0, now);
-                        blend(&mut frame, canvas);
-                    }
-                    screens.publish(&frame_tx, screen, frame);
-                    let pointer = (square(width, step) as f64, 300.0);
-                    screens.report_pointer(screen, Some(pointer), (width as f64, height as f64));
-                    screens.report_cursor(CURSORS[screen as usize]);
-                    step += 1;
-                }
-                event = input_rx.recv() => match event {
-                    Some(event) => {
-                        phone.touch(event);
-                        let _ = observer.send(event);
-                    }
-                    None => return,
-                }
+        while !frame_tx.is_closed() {
+            let screen = screens.shown().unwrap_or(0);
+            let (width, height) = SIZES[screen as usize];
+            let mut frame = draw(width, height, step);
+            let now = Instant::now();
+            marks_rx.apply(&mut scene, now);
+            let size = (width as u32, height as u32);
+            if canvas.as_ref().is_none_or(|canvas| (canvas.width(), canvas.height()) != size) {
+                canvas = Pixmap::new(size.0, size.1);
+                scene.forget_canvas();
             }
+            if let Some(canvas) = &mut canvas {
+                scene.draw(canvas, 1.0, now);
+                blend(&mut frame, canvas);
+            }
+            screens.publish(&frame_tx, screen, frame);
+            let pointer = (square(width, step) as f64, 300.0);
+            screens.report_pointer(screen, Some(pointer), (width as f64, height as f64));
+            screens.report_cursor(CURSORS[screen as usize]);
+            step += 1;
+            std::thread::sleep(Duration::from_millis(33));
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(event) = input_rx.recv().await {
+            phone.touch(event);
+            let _ = observer.send(event);
         }
     });
     let (clipboard, backend) = Clipboard::new();
