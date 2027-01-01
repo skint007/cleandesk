@@ -296,7 +296,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 Chromium
-In AccessKit, which lets programs for blind people read the windows.
+In AccessKit, which lets programs for blind people read the windows, and on ARM
+computers in simd-adler32, Copyright 2017 The Chromium Authors.
 --------------------------------------------------------------------------------
 
 Copyright 2015 The Chromium Authors. All rights reserved.
@@ -639,15 +640,23 @@ DEALINGS IN THE SOFTWARE.
 
 
 ================================================================================
-Noto Emoji and Cantarell
-Fonts. Cantarell is only in the programs for Linux.
+Cantarell
+Linux only. A font in sctk-adwaita.
 --------------------------------------------------------------------------------
 
-Noto Emoji: Copyright 2013 Google Inc. All Rights Reserved.
-
-Cantarell: Copyright (c) 2009-2011, Understanding Limited
-(dave@understandinglimited.com),
+Copyright (c) 2009-2011, Understanding Limited (dave@understandinglimited.com),
 Copyright (c) 2010-2011, Jakub Steiner (jimmac@gmail.com).
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1. It
+is the one that follows with Noto Emoji.
+
+
+================================================================================
+Noto Emoji
+A font.
+--------------------------------------------------------------------------------
+
+Copyright 2013 Google Inc. All Rights Reserved.
 
 
 
@@ -4177,7 +4186,7 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 
-zbus 5.19.2, zbus 6.11.1, zbus_names 4.3.5, zbus_utils 6.2.2, zbus_xml 5.2.1,
+zbus 5.19.3, zbus 6.12.0, zbus_names 4.3.5, zbus_utils 6.3.0, zbus_xml 5.2.1,
 zvariant 5.15.2
 --------------------------------------------------------------------------------
 

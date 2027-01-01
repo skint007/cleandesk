@@ -67,7 +67,8 @@ checked = ["sonora-agc2 0.3.0"]
 # The next ones are like that too. LICENSE.chromium is in the repository of AccessKit, and not in the crates.
 [[notice]]
 title = "Chromium"
-about = "In AccessKit, which lets programs for blind people read the windows."
+about = """In AccessKit, which lets programs for blind people read the windows, and on ARM computers in simd-adler32,
+Copyright 2017 The Chromium Authors."""
 texts = ["chromium.txt"]
 checked = [
     "accesskit 0.25.2",
@@ -75,6 +76,8 @@ checked = [
     "accesskit_consumer 0.39.3",
     "accesskit_macos 0.27.3",
     "accesskit_windows 0.35.3",
+    # Names adler32_simd.c of Chromium's zlib in src/imp/neon.rs.
+    "simd-adler32 0.3.10",
 ]
 
 # LICENSE of https://github.com/vitaut/zmij at the commit that the README of the crate names.
@@ -106,12 +109,18 @@ about = "Linux only. Parts of its headers, which are written in C."
 texts = ["pipewire.txt"]
 checked = ["libspa-sys 0.10.1", "pipewire-sys 0.10.1"]
 
-# The crates do not say that their fonts have other licences than they do. Cantarell names its own inside the file.
+# The copyright lines of these two are inside the fonts.
 [[notice]]
-title = "Noto Emoji and Cantarell"
-about = "Fonts. Cantarell is only in the programs for Linux."
-texts = ["ofl-fonts.txt"]
-checked = ["epaint_default_fonts 0.38.1", "sctk-adwaita 0.10.1"]
+title = "Cantarell"
+about = "Linux only. A font in sctk-adwaita."
+texts = ["cantarell.txt"]
+checked = ["sctk-adwaita 0.10.1"]
+
+[[notice]]
+title = "Noto Emoji"
+about = "A font."
+texts = ["noto-emoji.txt"]
+checked = ["epaint_default_fonts 0.38.1"]
 crate = "epaint_default_fonts"
 files = ["fonts/OFL.txt"]
 instead = true
