@@ -373,8 +373,10 @@ fn stream(
     let (events_tx, events) = channel();
     let output = Output::new(wanted.into(), screens.clone(), frames.clone(), events_tx);
     // SAFETY: the configuration is only ours until the stream gets it. macOS calls `output` on the queue and on threads of
-    // its own, and everything in it can be used from any thread. The stream only has weak references to it, so it does not
-    // matter which of the two goes first. Any queue will do, and this one takes one call after the other.
+    // its own, and everything in it can be used from any thread. It can go while macOS is still about to call it, because we
+    // do not wait for the end of the stream. Apple does not say what happens then. But the stream has weak references to
+    // it, which find nothing in that case, as the class itself says at run time on macOS 27. Any queue will do, and this
+    // one takes one call after the other.
     let stream = unsafe {
         let mode = CGDisplayCopyDisplayMode(display.displayID());
         let (width, height) = match &mode {
@@ -521,8 +523,9 @@ fn find(
 pub(super) fn shareable_content(patience: Duration) -> Result<Retained<SCShareableContent>> {
     /// ScreenCaptureKit hands this over on another thread and does not touch it again.
     struct Handover(Retained<SCShareableContent>);
-    // SAFETY: nothing in it can be changed, and it does not belong to a thread. References are counted in a way that works
-    // from any of them.
+    // SAFETY: nothing in it can be changed, and references are counted in a way that works from any thread. Apple does not
+    // say whether the rest does too. But it makes the object on a thread of its own choice and only hands it over there,
+    // so nobody could use it if it belonged to that one.
     unsafe impl Send for Handover {}
 
     let (tx, rx) = channel();
@@ -563,8 +566,10 @@ define_class!(
     #[ivars = OutputState]
     struct Output;
 
+    // SAFETY: NSObject has all that this asks for.
     unsafe impl NSObjectProtocol for Output {}
 
+    // SAFETY: the method has the signature that Apple gives it.
     unsafe impl SCStreamOutput for Output {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, _kind: SCStreamOutputType) {
@@ -582,6 +587,7 @@ define_class!(
         }
     }
 
+    // SAFETY: the method has the signature that Apple gives it.
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _stream: &SCStream, error: &NSError) {
