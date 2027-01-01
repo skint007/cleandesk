@@ -1,0 +1,302 @@
+# What `cargo about` cannot see or finds no text for. generate.py puts these first, in this order.
+#
+# title, about   What it says above the text.
+# crate, files   Files in a library itself, in whatever version the programs use.
+# texts          Files in the folder `texts`, from elsewhere.
+# checked        The versions of libraries that someone has compared `texts` with. With another version, generate.py
+#                fails, so that someone looks again.
+# instead        This is the text that `cargo about` does not find for these libraries. Without it, generate.py fails if
+#                one of them comes without a text of its own.
+
+[[notice]]
+title = "libopus"
+about = "The codec for sound, written in C."
+crate = "opusic-sys"
+files = ["opus/COPYING"]
+
+[[notice]]
+title = "OpenH264"
+about = "The video codec, written in C++."
+crate = "openh264-sys2"
+files = ["upstream/LICENSE"]
+
+# The repository has no text. Its README says: "Wrapper code is BSD-2, Ralf Biedert". So this is the standard text of it.
+[[notice]]
+title = "openh264-rs"
+about = "Lets programs in Rust use OpenH264."
+texts = ["openh264-rs.txt"]
+checked = ["openh264 0.9.10", "openh264-sys2 0.9.10"]
+instead = true
+
+# From the top of sqlite3.c in libsqlite3-sys.
+[[notice]]
+title = "SQLite"
+about = "The database of the server, written in C. It is in the public domain."
+texts = ["sqlite.txt"]
+checked = ["libsqlite3-sys 0.41.0"]
+
+# LICENSE in its repository, at the commit of this version. The other crates of it have that file inside.
+[[notice]]
+title = "sonora-aec3"
+about = "Takes echoes out of calls."
+texts = ["sonora.txt"]
+checked = ["sonora-aec3 0.3.0"]
+instead = true
+
+# sonora does not mention these, but says in its sources what it was ported from. The texts are from
+# common_audio/third_party/ooura in WebRTC, and from third_party/pffft and third_party/rnnoise in Chromium, which is where
+# WebRTC has them from.
+[[notice]]
+title = "Ooura's FFT"
+about = "In sonora-fft, by way of WebRTC."
+texts = ["ooura.txt"]
+checked = ["sonora-fft 0.3.0"]
+
+[[notice]]
+title = "PFFFT"
+about = "In sonora-fft, by way of WebRTC."
+texts = ["pffft.txt"]
+checked = ["sonora-fft 0.3.0"]
+
+[[notice]]
+title = "RNNoise"
+about = "In sonora-agc2, by way of WebRTC."
+texts = ["rnnoise.txt"]
+checked = ["sonora-agc2 0.3.0"]
+
+# The next ones are like that too. LICENSE.chromium is in the repository of AccessKit, and not in the crates.
+[[notice]]
+title = "Chromium"
+about = """In AccessKit, which lets programs for blind people read the windows, and on ARM computers in simd-adler32,
+Copyright 2017 The Chromium Authors."""
+texts = ["chromium.txt"]
+checked = [
+    "accesskit 0.25.2",
+    "accesskit_atspi_common 0.21.2",
+    "accesskit_consumer 0.39.3",
+    "accesskit_macos 0.27.3",
+    "accesskit_windows 0.35.3",
+    # Names adler32_simd.c of Chromium's zlib in src/imp/neon.rs.
+    "simd-adler32 0.3.10",
+]
+
+# LICENSE of https://github.com/vitaut/zmij at the commit that the README of the crate names.
+[[notice]]
+title = "zmij in C++"
+about = "The crate zmij is a port of it."
+texts = ["zmij.txt"]
+checked = ["zmij 1.0.23"]
+
+# docs/FTL.TXT at the commit that skrifa names in its sources. It asks for the sentence in `about`.
+[[notice]]
+title = "FreeType"
+about = """Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved. They are in
+skrifa and read-fonts."""
+texts = ["freetype.txt"]
+checked = ["read-fonts 0.46.0", "skrifa 0.49.0"]
+
+# COPYING and the copyright lines of xcb-proto 1.17.0, which is in the repository of x11rb. Code is generated from it.
+[[notice]]
+title = "xcb-proto"
+about = "Linux only. In x11rb-protocol."
+texts = ["xcb-proto.txt"]
+checked = ["x11rb-protocol 0.13.2"]
+
+# COPYING of PipeWire 1.6.12. Small functions from its headers end up in the programs.
+[[notice]]
+title = "PipeWire"
+about = "Linux only. Parts of its headers, which are written in C."
+texts = ["pipewire.txt"]
+checked = ["libspa-sys 0.10.1", "pipewire-sys 0.10.1"]
+
+# The copyright lines of these two are inside the fonts.
+[[notice]]
+title = "Cantarell"
+about = "Linux only. A font in sctk-adwaita."
+texts = ["cantarell.txt"]
+checked = ["sctk-adwaita 0.10.1"]
+
+[[notice]]
+title = "Noto Emoji"
+about = "A font."
+texts = ["noto-emoji.txt"]
+checked = ["epaint_default_fonts 0.38.1"]
+crate = "epaint_default_fonts"
+files = ["fonts/OFL.txt"]
+instead = true
+
+[[notice]]
+title = "Ubuntu Light and Ubuntu Medium"
+about = "Fonts."
+texts = ["ubuntu-fonts.txt"]
+crate = "epaint_default_fonts"
+files = ["fonts/UFL.txt"]
+instead = true
+
+[[notice]]
+title = "Hack"
+about = "A font."
+crate = "epaint_default_fonts"
+files = ["fonts/Hack-Regular.txt"]
+
+[[notice]]
+title = "emoji-icon-font"
+about = "A font."
+crate = "epaint_default_fonts"
+files = ["fonts/emoji-icon-font-mit-license.txt"]
+
+# These have a text that `cargo about` does not recognise, or a second one for borrowed code.
+[[notice]]
+title = "libm"
+about = "Its part from musl is in tracing-subscriber as well."
+crate = "libm"
+files = ["LICENSE.txt"]
+instead = true
+
+# From the top of exp2.rs in libm.
+[[notice]]
+title = "FreeBSD"
+about = "A part of libm."
+texts = ["freebsd.txt"]
+checked = ["libm 0.2.16"]
+
+[[notice]]
+title = "dpi"
+about = "For the part that comes from libm."
+crate = "dpi"
+files = ["LICENSE-LIBM-MIT"]
+instead = true
+
+[[notice]]
+title = "minisign-verify"
+crate = "minisign-verify"
+files = ["LICENSE"]
+instead = true
+
+[[notice]]
+title = "rfd"
+about = "Linux only. For the part that comes from ashpd."
+crate = "rfd"
+files = ["src/backend/xdg_desktop_portal/window_identifier/LICENSE"]
+
+[[notice]]
+title = "tracing-core"
+about = "For the part that comes from spin."
+crate = "tracing-core"
+files = ["src/spin/LICENSE"]
+
+[[notice]]
+title = "atomic-waker and futures-lite"
+about = "For the parts that come from futures and tokio."
+crate = "atomic-waker"
+files = ["LICENSE-THIRD-PARTY"]
+
+# LICENSES/MIT.txt in its repository, at the commit of this version.
+[[notice]]
+title = "cookie-factory"
+about = "Linux only."
+texts = ["cookie-factory.txt"]
+checked = ["cookie-factory 0.3.3"]
+instead = true
+
+# LICENSE.txt in the repository of objc2, at the commits of the older versions here. The newer ones are still under the
+# MIT licence, but the repository only links to it. dispatch is by Steven Sheldon as well and has no text anywhere, only
+# the name of the licence.
+[[notice]]
+title = "objc2 and dispatch"
+about = """Mac only. Also for block2, objc2-encode, objc2-foundation, objc2-app-kit and objc-sys. All but dispatch are also by
+Mads Marquart."""
+texts = ["objc2.txt"]
+checked = [
+    "block2 0.5.1",
+    "block2 0.6.2",
+    "dispatch 0.2.0",
+    "objc-sys 0.3.5",
+    "objc2 0.5.3",
+    "objc2 0.6.5",
+    "objc2-app-kit 0.2.2",
+    "objc2-encode 4.1.0",
+    "objc2-foundation 0.2.2",
+    "objc2-foundation 0.3.2",
+]
+instead = true
+
+# From COPYRIGHT-library.html of Rust 1.101.0. It is in every program, but not in Cargo.lock.
+[[notice]]
+title = "The standard library of Rust"
+texts = ["rust-std.txt", "llvm-exception.txt", "unicode.txt"]
+
+# The next two are what packaging/windows/Dockerfile links into the programs. From the copyright file of the package
+# mingw-w64-x86-64-dev 12.0.0 in Debian, without what is only for profiling, tools and tests.
+[[notice]]
+title = "MinGW-w64 and winpthreads"
+about = "Windows only."
+texts = ["mingw-w64.txt"]
+
+# The exception is from the copyright file of gcc-mingw-w64-base 14.2.0 in Debian, and the rest from the headers.
+[[notice]]
+title = "The GNU C++ library and libgcc"
+about = "Windows only."
+texts = ["gcc-exception.txt", "libstdcxx.txt"]
+
+# Only names and types for talking to the desktop. The window library uses it for blurred windows on KDE.
+[[notice]]
+title = "blur.xml of KDE's Wayland protocols"
+about = "Linux only."
+texts = ["kde-blur.txt"]
+checked = ["winit 0.30.13"]
+crate = "wayland-protocols-plasma"
+files = ["plasma-wayland-protocols/COPYING.LIB"]
+
+# Code is generated from these.
+[[protocols]]
+crate = "wayland-client"
+
+[[protocols]]
+crate = "wayland-protocols"
+
+[[protocols]]
+crate = "wayland-protocols-experimental"
+
+[[protocols]]
+crate = "wayland-protocols-misc"
+# The one of KDE, which nothing here uses.
+unused = ["server-decoration.xml"]
+
+[[protocols]]
+crate = "wayland-protocols-wlr"
+
+[known]
+# Licences that do not need a place above.
+files = [
+    # The same as that of atomic-waker.
+    "futures-lite/LICENSE-THIRD-PARTY",
+    # From Rust, under the same licences as Rust itself.
+    "parking/LICENSE-THIRD-PARTY",
+    # Only for pictures in its documentation.
+    "petgraph/assets/images/LICENSE.md",
+    # The protocols are above, each with its own lines.
+    "wayland-protocols/protocols/COPYING",
+    # Only blur.xml is used, which is above.
+    "wayland-protocols-plasma/plasma-wayland-protocols/LICENSES/BSD-3-Clause.txt",
+    "wayland-protocols-plasma/plasma-wayland-protocols/LICENSES/CC0-1.0.txt",
+    "wayland-protocols-plasma/plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt",
+    "wayland-protocols-plasma/plasma-wayland-protocols/LICENSES/MIT-CMU.txt",
+    "wayland-protocols-plasma/plasma-wayland-protocols/LICENSES/MIT.txt",
+]
+# Libraries with C code, fonts or the like that someone has looked at. Those that are not above have nothing by others.
+native = [
+    "epaint_default_fonts",
+    "libspa-sys",
+    "libsqlite3-sys",
+    "objc-sys",
+    "openh264-sys2",
+    "opusic-sys",
+    "sctk-adwaita",
+    "wayland-backend",
+    # Only for their own tests.
+    "ttf-parser",
+    "wayland-protocols-plasma",
+    # Says which functions Windows has.
+    "windows_x86_64_gnu",
+]
