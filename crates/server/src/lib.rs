@@ -218,14 +218,8 @@ impl Server {
             }
             Login::Agent { id, key, os, address, locked, version } => {
                 let (device, os, version) = (id.clone(), clean_os(&os), clean_os(&version));
-                let login = move |server: &Self| server.db.login_device(&device, &key, &os, &version, locked);
-                if !self.blocking(login).await? {
-                    let reason = "this computer is not in the directory; enrol it again".into();
-                    return write_msg(&mut writer, &LoginReply::Refused(reason)).await;
-                }
-                drop(place);
-                write_msg(&mut writer, &LoginReply::Agent).await?;
-                self.run_agent(id, address, reader, writer).await
+                let log_in = move |db: &Db| db.login_device(&device, &key, &os, &version, locked);
+                self.run_agent(id, address, log_in, (reader, writer), place).await
             }
             Login::Viewer { token } => {
                 let whose = token.clone();
@@ -251,30 +245,44 @@ impl Server {
         }
     }
 
+    /// `log_in` returns whether it is a computer of this directory.
     async fn run_agent(
         self: &Arc<Self>,
         id: DeviceId,
         address: String,
-        mut reader: OwnedReadHalf,
-        writer: OwnedWriteHalf,
+        log_in: impl FnOnce(&Db) -> Result<bool> + Send + 'static,
+        (mut reader, mut writer): Halves,
+        place: Place<IpAddr>,
     ) -> Result<()> {
         let (tx, rx) = mpsc::channel(16);
-        spawn_writer(writer, rx, ServerToAgent::Ping);
         let connection = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (kick, kicked) = oneshot::channel();
         let access = watch::Sender::default();
         let agent = OnlineAgent { connection, address, tx: tx.clone(), access: access.clone(), _kick: kick };
-        lock(&self.agents).insert(id.clone(), agent);
+        let device = id.clone();
+        let register = move |server: &Self| {
+            // All at once, so that what is left of an old connection cannot undo what this one says, and so that it
+            // cannot be removed in between.
+            let _order = lock(&server.order);
+            if !log_in(&server.db)? {
+                return Ok(false);
+            }
+            let now = server.db.device_access(&device)?;
+            agent.access.send_modify(|news| news.now = now);
+            lock(&server.agents).insert(device, agent);
+            Ok(true)
+        };
+        if !self.blocking(register).await? {
+            let reason = "this computer is not in the directory; enrol it again".into();
+            return write_msg(&mut writer, &LoginReply::Refused(reason)).await;
+        }
+        drop(place);
         self.changed.send_replace(());
         info!(id, "computer online");
 
         let read_loop = async {
-            let device = id.clone();
-            self.blocking(move |server| {
-                let _order = lock(&server.order);
-                server.tell_access(&device)
-            })
-            .await?;
+            write_msg(&mut writer, &LoginReply::Agent).await?;
+            spawn_writer(writer, rx, ServerToAgent::Ping);
             // What it said last.
             let mut always_allowed: Option<Vec<PersonId>> = None;
             loop {
@@ -308,8 +316,9 @@ impl Server {
             biased;
             // First, so that what is left of an old connection does not count after the new one.
             _ = kicked => Err(anyhow::anyhow!("computer was removed or connected again")),
-            result = read_loop => result,
+            // Before reading, or a computer that never stops talking would not hear of it.
             () = AccessNews::pass_on(access, tx) => unreachable!("never ends"),
+            result = read_loop => result,
         };
 
         {
@@ -542,17 +551,24 @@ impl Server {
         Ok(())
     }
 
+    /// Whose token this is and what is set for the computer. Fails if they may not connect to it. `order` has to be
+    /// locked.
+    fn may_connect(&self, token: &Secret, device: &str) -> Result<(Viewer, Access)> {
+        let viewer = self.viewer(token)?;
+        let access = match self.db.may_connect(&viewer, device)? {
+            true => self.db.device_access(device)?,
+            false => None,
+        };
+        // Does not say whether it exists.
+        Ok((viewer, access.context("this computer is no longer in the directory")?))
+    }
+
     /// Gives the agent a fresh ticket and returns where the viewer should present it.
     async fn introduce(self: &Arc<Self>, device: &DeviceId, token: &Secret) -> Result<(String, Secret)> {
         let (to, whose) = (device.clone(), token.clone());
         let look_up = move |server: &Self| {
-            let viewer = server.viewer(&whose)?;
-            let access = match server.db.may_connect(&viewer, &to)? {
-                true => server.db.device_access(&to)?,
-                false => None,
-            };
-            // Does not say whether it exists.
-            let access = access.context("this computer is no longer in the directory")?;
+            let _order = lock(&server.order);
+            let (viewer, access) = server.may_connect(&whose, &to)?;
             let ask_again = server.db.must_ask_again(&to, &viewer.id)?;
             Ok((viewer, access, ask_again))
         };
@@ -582,9 +598,8 @@ impl Server {
         // Can have been taken back while we waited.
         let (to, whose) = (device.clone(), token.clone());
         let check = move |server: &Self| {
-            let viewer = server.viewer(&whose)?;
-            let allowed = server.db.may_connect(&viewer, &to)?;
-            anyhow::ensure!(allowed, "this computer is no longer in the directory");
+            let _order = lock(&server.order);
+            let (viewer, _) = server.may_connect(&whose, &to)?;
             // The computer has heard of it for sure only if that was before the offer.
             let changed = !ask_again && server.db.must_ask_again(&to, &viewer.id)?;
             anyhow::ensure!(!changed, "whom this computer asks about has just changed; try again");
@@ -843,5 +858,97 @@ mod tests {
             Ok(server.db.devices()?.remove(0).access)
         });
         assert_eq!(done.await.unwrap(), Unattended);
+    }
+
+    /// Logs in as the computer and returns its side of the connection.
+    async fn log_in(world: &World, key: &Secret, locked: bool) -> Halves {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ours, theirs) = tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        let login = Login::Agent {
+            id: world.device.clone(),
+            key: key.clone(),
+            os: "Linux".into(),
+            address: "127.0.0.1:1".into(),
+            locked,
+            version: "1.0.0".into(),
+        };
+        let (server, place) = (world.server.clone(), Limit::new(1).admit(address.ip()).unwrap());
+        tokio::spawn(async move { server.handle(login, theirs.unwrap().0.into_split(), place).await });
+        let (mut reader, writer) = ours.unwrap().into_split();
+        let reply: LoginReply = read_live(&mut reader, CONTROL_LIMIT).await.unwrap();
+        assert!(matches!(reply, LoginReply::Agent), "{reply:?}");
+        (reader, writer)
+    }
+
+    async fn next_access(reader: &mut OwnedReadHalf) -> Access {
+        let next = async {
+            loop {
+                if let ServerToAgent::Access(access) = read_live(reader, CONTROL_LIMIT).await.unwrap() {
+                    return access;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), next).await.expect("did not hear of it")
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_counts_more_than_the_old_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("server.db");
+        let db = Db::open(&path).unwrap();
+        let (code, _) = db.create_code(Purpose::Computer).unwrap();
+        let (device, key) = db.enroll(&code, "den", "Linux", Ask).unwrap().unwrap();
+        let world = World { device, ..world(db) };
+        let (mut old, mut to_server) = log_in(&world, &key, false).await;
+        assert_eq!(next_access(&mut old).await, Ask);
+
+        // Both wait for the database.
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        write_msg(&mut to_server, &AgentToServer::SetAccess(Unattended)).await.unwrap();
+        let (new, ()) = tokio::join!(log_in(&world, &key, true), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let (mut new, _to_server) = new;
+        assert_eq!(next_access(&mut new).await, Ask);
+        // The old one ends.
+        while read_live::<ServerToAgent>(&mut old, CONTROL_LIMIT).await.is_ok() {}
+        let devices = world.server.db.devices().unwrap();
+        let den = devices.iter().find(|device| device.id == world.device).unwrap();
+        assert!(den.locked && den.access == Ask);
+        assert!(lock(&world.server.agents).contains_key(&world.device));
+    }
+
+    #[tokio::test]
+    async fn a_computer_that_never_stops_talking_hears_of_changes() {
+        let db = Db::in_memory().unwrap();
+        let (code, _) = db.create_code(Purpose::Computer).unwrap();
+        let (device, key) = db.enroll(&code, "den", "Linux", Ask).unwrap().unwrap();
+        let world = World { device, ..world(db) };
+        let (mut reader, mut writer) = log_in(&world, &key, false).await;
+        assert_eq!(next_access(&mut reader).await, Ask);
+        let mut many = Vec::new();
+        for _ in 0..10_000 {
+            write_msg(&mut many, &AgentToServer::OfferReady { offer: 0 }).await.unwrap();
+        }
+        // On its own thread, so that there is always more to read.
+        let runtime = tokio::runtime::Handle::current();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let talking = tokio::task::spawn_blocking({
+            let stop = stop.clone();
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let writing = tokio::io::AsyncWriteExt::write_all(&mut writer, &many);
+                    runtime.block_on(writing).unwrap();
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        world.admin_sets(Unattended).await;
+        assert_eq!(next_access(&mut reader).await, Unattended);
+        stop.store(true, Ordering::Relaxed);
+        talking.await.unwrap();
     }
 }
