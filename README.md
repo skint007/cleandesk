@@ -257,8 +257,8 @@ the desktop has to have the Inhibit portal, as KDE does.
 
 Up to 4 people can be connected to a computer at the same time. All of them see the same screen, but only one has
 control. Whoever wants it while somebody else has it asks them: they have 10 seconds to answer, and no answer means no.
-An admin gets it without an answer too. The bar shows who is there and who controls, each with their own
-color.
+An admin or the computer's owner gets it even without an answer. The bar shows who is there and who controls, each with
+their own color.
 
 With "Ask first", each person needs a yes of their own, and the question says who is connected already. At the computer,
 one notification names everybody, and the icon's menu can disconnect or call each of them, or disconnect everybody.
@@ -275,17 +275,18 @@ quarter of a processor core with a video on a 1080p screen, and next to nothing 
 ## Chat
 
 The speech bubble in the session's bar opens a panel for writing to whoever is at the other computer, and to everybody
-who is connected to it, also while only viewing. While you are typing there, keys go to the chat and not to the other computer. Click on the picture to go back.
-If the panel is closed, a new message shows up over the picture for a moment, and a blue dot stays until you have read it.
+who is connected to it, also while only viewing. While you are typing there, keys go to the chat and not to the other
+computer. Click on the picture to go back. If the panel is closed, a new message shows up over the picture for a moment,
+and a blue dot stays until you have read it.
 
 At the computer, a small window comes up with the first message, on top but without taking the keyboard away from what
-someone is doing. They can answer there, or write first with "Write to" in the menu of the CleanDesk icon. Everybody reads what they write. If they close
-the window, the next message brings it back. On Linux, staying out of the way needs XWayland, which KDE has. Without it,
-some desktops give the keyboard to every new window.
+someone is doing. They can answer there, or write first with "Write to" in the menu of the CleanDesk icon. Everybody
+reads what they write. If they close the window, the next message brings it back. On Linux, staying out of the way needs
+XWayland, which KDE has. Without it, some desktops give the keyboard to every new window.
 
 It is only for text of up to 2000 characters. Links can be copied, but a click does not open them. Nothing is saved, and
-the chat is gone when the session ends. Those who come later do not see what was written before. Whoever controls the computer can also type in the window there, so an answer
-is no proof of who wrote it.
+the chat is gone when the session ends. Those who come later do not see what was written before. Whoever controls the
+computer can also type in the window there, so an answer is no proof of who wrote it.
 
 If a message could not be shown, the panel says so, for example because a Windows computer is at its login screen. On a
 computer that is locked, it is there once someone has unlocked it.
