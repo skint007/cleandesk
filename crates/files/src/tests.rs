@@ -287,8 +287,10 @@ impl Disk {
     }
 
     fn free(&self) -> u64 {
-        // Files can go while we look.
-        let sizes = fs::read_dir(self.folder.path()).unwrap().filter_map(|file| file.ok()?.metadata().ok());
+        let files = fs::read_dir(self.folder.path()).unwrap();
+        // Not what the folder says, because on Windows, that is out of date for a file that is still open. They can go while
+        // we look.
+        let sizes = files.filter_map(|file| fs::metadata(file.ok()?.path()).ok());
         self.size - self.others.load(Relaxed) - sizes.map(|file| file.len()).sum::<u64>()
     }
 
