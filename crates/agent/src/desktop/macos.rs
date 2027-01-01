@@ -375,8 +375,8 @@ fn stream(
     // SAFETY: the configuration is only ours until the stream gets it. macOS calls `output` on the queue and on threads of
     // its own, and everything in it can be used from any thread. It can go while macOS is still about to call it, because we
     // do not wait for the end of the stream. Apple does not say what happens then. But the stream has weak references to
-    // it, which find nothing in that case, as the class itself says at run time on macOS 27. Any queue will do, and this
-    // one takes one call after the other.
+    // it, which find nothing in that case, as the class itself says at run time on macOS 27.3. We have not
+    // looked at older ones. Any queue will do, and this one takes one call after the other.
     let stream = unsafe {
         let mode = CGDisplayCopyDisplayMode(display.displayID());
         let (width, height) = match &mode {
@@ -618,9 +618,10 @@ impl Output {
 }
 
 fn copy_frame(image: &CVImageBuffer) -> Option<Frame> {
-    // SAFETY: macOS only locks what has pixels in memory. Until we unlock it, they stay where they are, and nobody writes
-    // to them. All of them are in one piece with this many rows of `stride` bytes, because that is how it is with the format
-    // that the stream was asked for.
+    // SAFETY: the pixels stay where they are until we unlock them. All of them are in one piece with this many rows of
+    // `stride` bytes, because that is how it is with the format that the stream was asked for. Apple does not promise that
+    // nobody writes to them meanwhile. We count on it that the stream does not use this memory for another picture while
+    // the sample is there, which the caller still has.
     unsafe {
         if CVPixelBufferLockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
             return None;

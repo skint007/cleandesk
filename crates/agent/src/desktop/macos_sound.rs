@@ -66,8 +66,8 @@ fn stream(samples: &Samples, patience: &mut Patience) -> Result<End> {
     // SAFETY: the configuration is only ours until the stream gets it. macOS calls `output` on the queue and on threads of
     // its own, and everything in it can be used from any thread. It can go while macOS is still about to call it, because we
     // do not wait for the end of the stream. Apple does not say what happens then. But the stream has weak references to
-    // it, which find nothing in that case, as the class itself says at run time on macOS 27. Any queue will do, and this
-    // one takes one call after the other.
+    // it, which find nothing in that case, as the class itself says at run time on macOS 27.3. We have not
+    // looked at older ones. Any queue will do, and this one takes one call after the other.
     let stream = unsafe {
         let config = SCStreamConfiguration::new();
         config.setCapturesAudio(true);
@@ -113,7 +113,7 @@ fn stream(samples: &Samples, patience: &mut Patience) -> Result<End> {
     });
     let _stop = Stop(&stream);
     // SAFETY: macOS keeps a copy of the block until it has called it, from another thread. What the block has can go there,
-    // and its argument is the one that macOS passes.
+    // except that Apple does not say so for the stream, see above. Its argument is the one that macOS passes.
     unsafe { stream.startCaptureWithCompletionHandler(Some(&on_result)) };
     if let Some(error) =
         started.recv_timeout(Duration::from_secs(10)).context("capturing sound did not start")?
