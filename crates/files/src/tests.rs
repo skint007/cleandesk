@@ -1,5 +1,8 @@
 use std::fs;
-use std::path::Path;
+use std::future::poll_fn;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::UNIX_EPOCH;
 
 use tempfile::TempDir;
@@ -21,9 +24,13 @@ async fn transfer(items: Vec<PathBuf>, into: &Path) -> Result<Received> {
     received
 }
 
+/// Empty if there is no such folder.
 fn names(folder: &Path) -> Vec<String> {
-    let mut names: Vec<_> =
-        fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
     names.sort();
     names
 }
@@ -93,6 +100,69 @@ async fn an_interrupted_file_is_removed() {
     let (result, ()) = tokio::join!(receiving, sending);
     assert!(result.is_err());
     assert_eq!(names(to.path()), ["complete"]);
+}
+
+/// Cancels a transfer at every point where it waits, both while a step is still running on another thread and when it
+/// is over but nobody has taken the result.
+#[test]
+fn a_cancelled_transfer_leaves_only_complete_files() {
+    let contents = vec![7; 5000];
+    let msgs = [
+        FileMsg::Folder { name: "folder".into() },
+        FileMsg::File { name: "a".into(), modified: None },
+        FileMsg::Data(contents.clone()),
+        FileMsg::End,
+        FileMsg::End,
+        FileMsg::File { name: "b".into(), modified: Some(1) },
+        FileMsg::Data(contents[..1000].to_vec()),
+        FileMsg::Data(contents[1000..].to_vec()),
+        FileMsg::End,
+        FileMsg::Done { note: None },
+    ];
+    for while_running in [true, false] {
+        let mut cancelled = 0;
+        loop {
+            let to = dir();
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+            let finished = runtime.block_on(async {
+                let (mut here, mut there) = duplex(1 << 20);
+                for msg in &msgs {
+                    write_msg(&mut here, msg).await.unwrap();
+                }
+                let mut receiving = pin!(receive(to.path().to_owned(), &mut there, |_| ()));
+                let mut left = cancelled;
+                poll_fn(|cx| {
+                    if !while_running && left == 0 {
+                        return Poll::Ready(false);
+                    }
+                    if let Poll::Ready(result) = receiving.as_mut().poll(cx) {
+                        result.unwrap();
+                        return Poll::Ready(true);
+                    }
+                    if left == 0 {
+                        return Poll::Ready(false);
+                    }
+                    left -= 1;
+                    Poll::Pending
+                })
+                .await
+            });
+            // Waits for what is still running.
+            drop(runtime);
+            for folder in [to.path().to_owned(), to.path().join("folder")] {
+                for name in names(&folder).iter().filter(|name| *name != "folder") {
+                    assert!(["a", "b"].contains(&&**name), "{name} is left after {cancelled} steps");
+                    assert_eq!(fs::read(folder.join(name)).unwrap(), contents);
+                }
+            }
+            if finished {
+                break;
+            }
+            cancelled += 1;
+        }
+        // The transfer has more steps than this on other threads.
+        assert!(cancelled >= 8, "{cancelled}");
+    }
 }
 
 /// What comes of these messages, and what is in the folder afterwards.
@@ -180,6 +250,86 @@ async fn links_do_not_lead_in_circles() {
     assert_eq!(names(&to.path().join("folder")), ["file", "link"]);
 }
 
+/// Something that was a file when it was looked at can be a pipe when it is its turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_becomes_a_pipe_is_left_out() {
+    let (from, to) = (dir(), dir());
+    let (large, other) = (from.path().join("large"), from.path().join("other"));
+    fs::write(&large, vec![1; 100_000]).unwrap();
+    fs::write(&other, "x").unwrap();
+    let (mut here, mut there) = duplex(1000);
+    let items = vec![large, other.clone()];
+    let sending = tokio::spawn(async move { send(items, &mut here, |_| ()).await });
+    // The plan is made by now, and the large file does not fit into the connection.
+    let msg: FileMsg = read_msg(&mut there, TRANSFER_LIMIT).await.unwrap();
+    assert!(matches!(msg, FileMsg::Total(100_001)), "{msg:?}");
+    fs::remove_file(&other).unwrap();
+    rustix::fs::mkfifoat(rustix::fs::CWD, &other, rustix::fs::Mode::RWXU).unwrap();
+    let receiving = receive(to.path().to_owned(), &mut there, |_| ());
+    let received = tokio::time::timeout(Duration::from_secs(10), receiving).await.unwrap().unwrap();
+    sending.await.unwrap().unwrap();
+    let note = received.note.unwrap();
+    assert!(note.contains("other") && note.contains("not a normal file"), "{note}");
+    assert_eq!(names(to.path()), ["large"]);
+}
+
+/// Asks for something in the way that a viewer does.
+fn ask(request: FileRequest) -> tokio::io::DuplexStream {
+    let (here, there) = duplex(1000);
+    tokio::spawn(async move {
+        let (mut input, mut output) = split(there);
+        serve(request, &mut input, &mut output).await;
+    });
+    here
+}
+
+// macOS does not allow such names.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn names_that_are_not_unicode_lead_to_the_right_place() {
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    let name = |last| std::os::unix::ffi::OsStringExt::from_vec(vec![b'x', 0xe9, last]);
+    #[cfg(windows)]
+    let name = |last: u8| std::os::windows::ffi::OsStringExt::from_wide(&[0x78, 0xd800, last.into()]);
+    let (from, to) = (dir(), dir());
+    // They all look the same with a replacement character, and the last one is called that.
+    let folders: [OsString; 2] = [name(b'1'), "x\u{fffd}1".into()];
+    for (index, folder) in folders.iter().enumerate() {
+        let folder = from.path().join(folder);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(name(b'2')), format!("{index}")).unwrap();
+    }
+
+    let listing = list(from.path().to_str()).unwrap();
+    assert_eq!(listing.entries.len(), 2);
+    for entry in &listing.entries {
+        assert_eq!(readable(&entry.name), "x\u{fffd}1");
+        let index = usize::from(entry.name == "x\u{fffd}1");
+        let folder = from.path().join(&folders[index]);
+
+        let path = listing.path_of(&entry.name);
+        let mut there = ask(FileRequest::List { folder: Some(path.clone()) });
+        let FileMsg::Listing(inside) = read_msg(&mut there, TRANSFER_LIMIT).await.unwrap() else { panic!() };
+        assert_eq!(inside.path, path);
+        assert_eq!(inside.parent.as_deref(), from.path().to_str());
+
+        let into = to.path().join(index.to_string());
+        fs::create_dir(&into).unwrap();
+        let mut there = ask(FileRequest::Download { path: inside.path_of(&inside.entries[0].name) });
+        receive(into.clone(), &mut there, |_| ()).await.unwrap();
+        assert_eq!(names(&into), ["x\u{fffd}2"]);
+        assert_eq!(fs::read(into.join("x\u{fffd}2")).unwrap(), index.to_string().as_bytes());
+
+        let mut there = ask(FileRequest::Upload { folder: path });
+        send(vec![into.join("x\u{fffd}2")], &mut there, |_| ()).await.unwrap();
+        let answer: FileMsg = read_msg(&mut there, TRANSFER_LIMIT).await.unwrap();
+        assert!(matches!(answer, FileMsg::Done { note: None }), "{answer:?}");
+        assert_eq!(fs::read(folder.join("x\u{fffd}2")).unwrap(), index.to_string().as_bytes());
+    }
+}
+
 #[test]
 fn listing() {
     let dir = dir();
@@ -205,14 +355,11 @@ async fn requests_are_answered() {
         (FileRequest::Download { path: dir.path().join("missing").to_str().unwrap().into() }, "Failed"),
         (FileRequest::Upload { folder: dir.path().join("missing").to_str().unwrap().into() }, "Failed"),
         (FileRequest::Upload { folder: "relative".into() }, "Failed"),
+        // Neither a name that is not written right, nor one that seems to be somewhere else.
+        (FileRequest::List { folder: Some("/tmp\0".into()) }, "Failed"),
+        (FileRequest::Download { path: "/tmp\x0002f..".into() }, "Failed"),
     ] {
-        let (here, there) = duplex(1000);
-        tokio::spawn(async move {
-            let (mut input, mut output) = split(there);
-            serve(request, &mut input, &mut output).await;
-        });
-        let (mut input, _output) = split(here);
-        let msg: FileMsg = read_msg(&mut input, TRANSFER_LIMIT).await.unwrap();
+        let msg: FileMsg = read_msg(&mut ask(request), TRANSFER_LIMIT).await.unwrap();
         assert!(format!("{msg:?}").starts_with(expected), "{msg:?}");
     }
 }
