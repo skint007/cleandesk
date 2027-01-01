@@ -331,7 +331,8 @@ pub fn sing(samples: &Samples) -> Result<()> {
 }
 
 /// Nothing to see. It says that it shows every message, and makes it look as if someone there answers each new one with
-/// the same text, with "remote" and the name of the viewer in front. After "close", they close it.
+/// the same text, with "remote" and the name of who wrote it in front. After "close", they close it, and "quiet" gets no
+/// answer.
 pub fn chat_window(start: Start) -> Window {
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (mut input, mut output) = tokio::io::split(theirs);
@@ -348,8 +349,11 @@ pub fn chat_window(start: Start) -> Window {
                 if message.text.as_str() == "close" {
                     return anyhow::Ok(());
                 }
-                let answer = format!("remote {} {}", start.viewer, message.text.as_str());
-                write_msg(&mut output, &FromWindow::Wrote(ChatText::from(answer))).await?;
+                if message.text.as_str() != "quiet" {
+                    let by = message.by.map(|person| person.name).unwrap_or_default();
+                    let answer = format!("remote {by} {}", message.text.as_str());
+                    write_msg(&mut output, &FromWindow::Wrote(ChatText::from(answer))).await?;
+                }
             }
             if let ToWindow::Show(message) = read_msg(&mut input, CONTROL_LIMIT).await? {
                 newest = Some(message);

@@ -39,7 +39,8 @@ const CONNECT_TIME: Duration = Duration::from_secs(15);
 /// How long it can take until a click has reached a window. Windows does not say when.
 pub(crate) const SETTLE: Duration = Duration::from_millis(500);
 
-/// The call of one session. Dropping it ends the call.
+/// The call of one session. Dropping it ends the call. There is one at a time, which the session makes sure of when it gets
+/// [`News::Ask`], because no call gets further without that.
 pub(crate) struct Call {
     requests: mpsc::Sender<Request>,
     news: mpsc::UnboundedReceiver<News>,
@@ -461,8 +462,12 @@ impl Room {
 
     fn clear(&mut self) {
         (self.window, self.line, self.deadline, self.stage) = (None, None, None, Stage::Off);
-        (self.awaited, self.key) = (None, None);
-        self.lines.is_on.send_replace(false);
+        self.awaited = None;
+        // Another session can have a call now, and this one only takes its own away.
+        if let Some(key) = self.key.take() {
+            lock(&self.lines.waiting).take_if(|(other, _)| *other == key);
+            self.lines.is_on.send_replace(false);
+        }
     }
 
     fn tell_window(&self, msg: ToWindow) {

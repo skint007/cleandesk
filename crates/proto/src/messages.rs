@@ -365,8 +365,8 @@ pub enum ViewerToAgent {
         request: FileRequest,
     },
     /// Instead of [`Self::Open`]: use this connection for what the computer plays. From then on both sides send only
-    /// [`SoundMsg`]. The agent captures sound only while there is such a connection, and there is one at a time: a
-    /// new one takes the place of the one before.
+    /// [`SoundMsg`]. The agent captures sound only while there is such a connection. Each session has one at a time: a new
+    /// one takes the place of the one before.
     Sound {
         /// The same as for [`Self::Files`].
         key: Secret,
@@ -416,6 +416,9 @@ pub enum AgentToViewer {
         by: Option<Participant>,
         text: ChatText,
     },
+    /// This many messages of others did not get here, because the connection is too slow for them. They would have come
+    /// between the one before and the next one.
+    ChatMissed(u32),
     /// Whether a [`ViewerToAgent::Chat`] is visible at the computer now.
     ChatAnswer {
         id: u32,

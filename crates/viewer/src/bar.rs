@@ -712,7 +712,11 @@ fn files_button(ui: &mut Ui, status: &Status) -> Response {
 }
 
 fn chat_button(ui: &mut Ui, status: &Status) -> Response {
-    let tip = if status.unread { "Chat: there is a new message" } else { "Chat: write to the other person" };
+    let tip = match status.everyone.people.len() {
+        _ if status.unread => "Chat: there is a new message",
+        0 | 1 => "Chat: write to the other person",
+        _ => "Chat: write to everybody",
+    };
     let look = if status.show_chat { Look::On } else { Look::Plain };
     let chat = button(ui, icons::CHAT, look, tip);
     if status.unread {
@@ -725,8 +729,10 @@ fn chat_button(ui: &mut Ui, status: &Status) -> Response {
 /// Turns the sound on and off, and has a list with the volume next to that.
 fn sound_buttons(ui: &mut Ui, status: &Status) -> Option<Action> {
     let (look, tip) = match (status.sound, status.call) {
-        (true, false) => (Look::On, "Sound: you hear what the other computer plays"),
         (true, true) => (Look::Dimmed, "Sound: comes back after the call, because you would hear yourself"),
+        // It is off for everybody then.
+        (true, false) if status.everyone.call.is_some() => (Look::Dimmed, "Sound: comes back after the call"),
+        (true, false) => (Look::On, "Sound: you hear what the other computer plays"),
         (false, _) => (Look::Off, "Sound: off"),
     };
     let toggled = Clicks::on("sound", &button(ui, icons::SPEAKER, look, tip));
