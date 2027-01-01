@@ -164,11 +164,13 @@ lower one by themselves.
   "Always allow", the computer does not ask about that viewer again.
 - **Unattended**: connections start right away. A notification stays up while someone is connected.
 
-Admin viewers can switch between the two in a computer's menu, and rename or remove it there. The person at the
-computer can choose as well, from the CleanDesk icon in the tray (in the menu bar on a Mac). They have the last
-word: once they have chosen "Ask me first", only they can change it back. The computer remembers that itself
-and asks no matter what the server says, except about those whom someone there always allowed. If it cannot save such
-a choice, for example because the disk is full, the menu says so, and it keeps trying.
+Admin viewers can switch between the two in a computer's menu, and rename or remove it there. A change to "Ask first"
+also counts for someone who is just connecting. A computer that has just lost the server asks too, because it cannot
+know whether that was changed. The person at the computer can choose as well, from the CleanDesk icon in the tray (in
+the menu bar on a Mac). They have the last word: once they have chosen "Ask me first", only they can change it back.
+The computer remembers that itself and asks no matter what the server says, except about those whom someone there
+always allowed. If it cannot save such a choice, for example because the disk is full, the menu says so, and it keeps
+trying.
 
 "Always allow" can only be chosen in the question at that computer. To take it back, use "Stop always allowing" in
 the icon's menu there. Admins and the computer's owner can also do it in the viewer, with "Ask again" where they
@@ -374,7 +376,13 @@ there is no such mark. Neither is anything over 1 MB.
     cargo test --workspace
     cargo clippy --workspace --all-targets
     cargo deny check advisories sources                     # known problems in dependencies
+    packaging/licences/generate.py                          # after a change to Cargo.lock, needs cargo-about
     cargo run --bin cleandesk-agent -- run --test-pattern   # share a fake screen
+
+The licences of the libraries that are built into the programs are in `THIRD-PARTY-LICENCES.txt`, which that script
+writes. The programs contain it too: `cleandesk-agent licences` and `cleandesk-server licences` print it, and the viewer
+shows it with "Licences" in its settings. What the script cannot find out by itself is in
+`packaging/licences/notices.toml`.
 
 `crates/viewer/tests/end_to_end.rs` runs all three parts together with a fake desktop. To support
 another operating system, add a module in `crates/agent/src/desktop`.

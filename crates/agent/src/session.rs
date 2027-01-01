@@ -92,7 +92,7 @@ async fn session(
     tx: &mpsc::Sender<AgentToViewer>,
     incoming: &mut mpsc::Receiver<ViewerToAgent>,
 ) -> Result<&'static str> {
-    // Looked up now, because someone can have chosen something else after the offer came.
+    // Looked up now, because someone here or an admin can have chosen something else after the offer came.
     let asks = || agent.door.asks(offer.access, &offer.person);
     let asked = asks();
     let prepare = async {
@@ -119,7 +119,7 @@ async fn session(
     let _notice = agent.backend.announce(caller).await;
     // Someone may have changed their mind in the meantime. Nothing may wait between this and the start.
     if !asked && asks() {
-        bail!("someone at the computer now wants to be asked first");
+        bail!("this computer has to ask first now; try again");
     }
     let (files, allowed) = agent.files.allow();
     let mut chat = Chat::new(agent.backend.clone(), caller.who().to_owned());
