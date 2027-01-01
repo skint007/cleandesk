@@ -72,6 +72,7 @@ fn is_hidden(name: &str, entry: &std::fs::DirEntry) -> bool {
 }
 
 fn drives() -> Listing {
+    // SAFETY: it takes nothing and returns a number.
     #[cfg(windows)]
     let present = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     #[cfg(not(windows))]

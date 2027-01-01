@@ -70,6 +70,7 @@ impl Locker for WindowsLocker {
             return Ok(());
         }
         // Everything that the viewer does waits for us too.
+        // SAFETY: this handle always stands for the thread that uses it, and does not have to be closed.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
         let mut _hooks = Hooks::set().context("Windows does not allow it")?;
         FILTER.set(Some(Filter::new(VK_ESCAPE.into(), keys_down())));
@@ -79,8 +80,11 @@ impl Locker for WindowsLocker {
         let mut unlocked: Option<Instant> = None;
         loop {
             // Windows calls the hooks while we wait here.
+            // SAFETY: a message has numbers and a handle, and all of them may be zero.
             let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: Windows fills in the message.
             ensure!(unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0, "Windows has ended it");
+            // SAFETY: the message is the one that Windows has just filled in, and nobody has changed it.
             unsafe { DispatchMessageW(&msg) };
             if over.is_over() {
                 return Ok(());
@@ -155,6 +159,7 @@ fn with_filter<R>(act: impl FnOnce(&mut Filter) -> R) -> Option<R> {
 /// Keys that are held. Buttons of the mouse need no care, because Windows does not repeat them.
 fn keys_down() -> impl Iterator<Item = u32> {
     let after_the_buttons = u32::from(VK_XBUTTON2) + 1;
+    // SAFETY: it takes and returns nothing but a number.
     (after_the_buttons..255).filter(|key| unsafe { GetAsyncKeyState(*key as i32) } < 0)
 }
 
@@ -179,6 +184,7 @@ impl Hooks {
 
 impl Drop for Hook {
     fn drop(&mut self) {
+        // SAFETY: `Hooks::set` got this hook, and nobody else has it. If Windows has removed it already, this only fails.
         unsafe { UnhookWindowsHookEx(self.0) };
     }
 }
@@ -187,10 +193,12 @@ fn lets_through(is_injected: bool, action: Action) -> bool {
     with_filter(|filter| filter.lets_through(is_injected, action, Instant::now())).unwrap_or(true)
 }
 
+/// Only for Windows to call, as a hook of the kind `WH_KEYBOARD_LL`.
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: with this code, Windows passes the address of such a structure, which is there until we return. The next
+    // hook gets exactly what we got.
     unsafe {
         if code == HC_ACTION as i32 {
-            // SAFETY: that is what Windows passes with this code.
             let event = &*(lparam as *const KBDLLHOOKSTRUCT);
             let is_up = event.flags & LLKHF_UP != 0;
             let action = if is_up { Action::Release(event.vkCode) } else { Action::Press(event.vkCode) };
@@ -202,12 +210,14 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     }
 }
 
+/// Only for Windows to call, as a hook of the kind `WH_MOUSE_LL`.
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     /// No key has a number like this.
     const BUTTONS: u32 = 1000;
+    // SAFETY: with this code, Windows passes the address of such a structure, which is there until we return. The next
+    // hook gets exactly what we got.
     unsafe {
         if code == HC_ACTION as i32 {
-            // SAFETY: that is what Windows passes with this code.
             let event = &*(lparam as *const MSLLHOOKSTRUCT);
             let other_button = BUTTONS + 3 + (event.mouseData >> 16);
             let action = match wparam as u32 {
@@ -234,6 +244,7 @@ struct Timer(usize);
 
 impl Timer {
     fn start() -> io::Result<Self> {
+        // SAFETY: without a window and a function, it only sends messages to this thread.
         let timer = unsafe { SetTimer(null_mut(), 0, TICK.as_millis() as u32, None) };
         check((timer != 0).into())?;
         Ok(Self(timer))
@@ -242,6 +253,7 @@ impl Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
+        // SAFETY: it takes nothing but the number of a timer, and only knows those of this thread.
         unsafe { KillTimer(null_mut(), self.0) };
     }
 }
@@ -291,6 +303,7 @@ impl<'a> Notes<'a> {
 impl Note {
     fn new(who: &str, screen: &RECT) -> Option<Self> {
         let (mut dpi, mut same) = (96, 96);
+        // SAFETY: Windows reads the area and writes one number to each of the others, all during the calls.
         unsafe {
             let monitor = MonitorFromRect(screen, MONITOR_DEFAULTTONEAREST);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);

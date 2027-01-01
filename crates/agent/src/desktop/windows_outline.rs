@@ -99,6 +99,7 @@ impl<F: FnMut() -> Option<RECT>> Edges for EdgeWindows<F> {
             shown.stay_in_front();
         }
         // Also draws the windows when they are new.
+        // SAFETY: a message has numbers and a handle, and all of them may be zero. Windows fills it in before we pass it on.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -112,6 +113,7 @@ impl Shown {
     fn new(area: RECT, look: &Look) -> io::Result<Self> {
         let windows = (0..4).map(|_| Window::new(&area, look.color)).collect::<io::Result<Vec<_>>>()?;
         // They are on that screen already, so this is its scale.
+        // SAFETY: the window is there for as long as `windows`.
         let dpi = unsafe { GetDpiForWindow(windows[0].0) }.max(96);
         let thickness = (look.thickness * dpi / 96) as i32;
         // While they are not visible yet, so that the viewer never sees them.
@@ -135,6 +137,7 @@ impl Shown {
         self.raised = Instant::now();
         let mut behind = HWND_TOPMOST;
         for window in &self.windows {
+            // SAFETY: both windows are there for as long as `self`. The first one is not a window, but a fixed value.
             unsafe { SetWindowPos(window.0, behind, 0, 0, 0, 0, KEEP | SWP_NOMOVE | SWP_NOSIZE) };
             behind = window.0;
         }
@@ -195,11 +198,13 @@ impl Window {
     }
 
     fn leave_out_of_capture(&self) -> io::Result<()> {
+        // SAFETY: the window is there for as long as `self`, and belongs to this program, which Windows asks for.
         check(unsafe { SetWindowDisplayAffinity(self.0, WDA_EXCLUDEFROMCAPTURE) })
     }
 
     fn show(&self, edge: &RECT) -> io::Result<()> {
         let (width, height) = size_of_area(edge);
+        // SAFETY: the window is there for as long as `self`.
         unsafe {
             check(SetWindowPos(
                 self.0,
@@ -216,11 +221,16 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // SAFETY: nobody else destroys it. This is the thread that has made it, because a handle is a pointer, which
+        // keeps `self` from moving to another one.
         unsafe { DestroyWindow(self.0) };
     }
 }
 
+/// Only for Windows to call, for a window of ours.
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: with this message, Windows passes a context to draw with. The brush is ours, and is not selected into it, so
+    // it can go right after. All other messages go on to Windows as they came.
     unsafe {
         if message != WM_ERASEBKGND {
             return DefWindowProcW(window, message, wparam, lparam);

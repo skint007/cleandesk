@@ -133,6 +133,8 @@ impl Default for InputDesktop {
 impl InputDesktop {
     /// The desktop that has the display, and its name.
     fn front(access: u32) -> Option<(HDESK, Vec<u16>)> {
+        // SAFETY: Windows writes at most as many bytes as we say, which is the size of `name`. The handle is a new one,
+        // so nobody else can be using it when we close it.
         unsafe {
             let handle = OpenInputDesktop(0, FALSE, access);
             if handle.is_null() {
@@ -155,6 +157,7 @@ impl InputDesktop {
     fn other(&self) -> Option<(HDESK, Vec<u16>)> {
         let (handle, name) = Self::front(GENERIC_ALL)?;
         if name == self.name {
+            // SAFETY: `front` has opened this one for us, and no thread was put on it.
             unsafe { CloseDesktop(handle) };
             return None;
         }
@@ -164,6 +167,7 @@ impl InputDesktop {
     /// Whether the one that we follow still has the display. If Windows does not say, it does not.
     pub fn is_in_front(&self) -> bool {
         let Some((handle, name)) = Self::front(GENERIC_ALL) else { return false };
+        // SAFETY: `front` has opened this one for us, and no thread was put on it.
         unsafe { CloseDesktop(handle) };
         name == self.name
     }
@@ -177,6 +181,7 @@ impl InputDesktop {
     pub fn has_changed(&self) -> bool {
         let other = self.other();
         if let Some((handle, _)) = &other {
+            // SAFETY: `front` has opened this one for us, and no thread was put on it.
             unsafe { CloseDesktop(*handle) };
         }
         other.is_some()
@@ -229,6 +234,7 @@ fn is_normal(desktop: &[u16]) -> bool {
 /// administrator. Also works with the rights of a user, who may not even look at the others.
 pub(super) fn is_normal_desktop_in_front() -> bool {
     let Some((handle, name)) = InputDesktop::front(DESKTOP_READOBJECTS) else { return false };
+    // SAFETY: `front` has opened this one for us, and no thread was put on it.
     unsafe { CloseDesktop(handle) };
     is_normal(&name)
 }
@@ -241,6 +247,7 @@ pub(super) fn screen_areas() -> Vec<(ScreenId, RECT)> {
         TRUE
     }
     let mut areas: Vec<(ScreenId, RECT)> = Vec::new();
+    // SAFETY: Windows only calls `add` until this returns. We do not touch the vector before that.
     unsafe { EnumDisplayMonitors(null_mut(), null(), Some(add), (&raw mut areas) as LPARAM) };
     areas.sort_by_key(|(_, area)| (area.left, area.top));
     areas
@@ -248,6 +255,8 @@ pub(super) fn screen_areas() -> Vec<(ScreenId, RECT)> {
 
 /// Made from the name of the output, such as `\\.\DISPLAY2`. The handle is another one after changes.
 fn screen_id(monitor: HMONITOR) -> ScreenId {
+    // SAFETY: the structure only has numbers, which may be zero. Its size tells Windows that it is the longer one, with
+    // room for the name. Windows checks the handle, because a monitor can go away at any time.
     unsafe {
         let mut info: MONITORINFOEXW = std::mem::zeroed();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -273,8 +282,10 @@ pub(super) fn size_of_area(area: &RECT) -> (i32, i32) {
 }
 
 fn report_pointer(screens: &ScreensBackend, id: ScreenId, area: &RECT) {
+    // SAFETY: it has numbers and a handle, and all of them may be zero.
     let mut info: CURSORINFO = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<CURSORINFO>() as u32;
+    // SAFETY: Windows fills in the structure, and its size is set.
     let known = unsafe { GetCursorInfo(&mut info) } != 0 && info.flags & CURSOR_SHOWING != 0;
     let position = (info.ptScreenPos.x - area.left, info.ptScreenPos.y - area.top);
     let (width, height) = size_of_area(area);
@@ -305,7 +316,12 @@ fn shape(cursor: HCURSOR) -> Cursor {
         (IDC_SIZENWSE, Cursor::ResizeNwSe),
         (IDC_SIZENESW, Cursor::ResizeNeSw),
     ];
-    let found = shapes.into_iter().find(|(name, _)| unsafe { LoadCursorW(null_mut(), *name) } == cursor);
+    let found = shapes.into_iter().find(|(name, _)| {
+        // SAFETY: the name is a number that stands for one of the system's own cursors. These are shared, so there is
+        // nothing to free.
+        let system = unsafe { LoadCursorW(null_mut(), *name) };
+        system == cursor
+    });
     found.map(|(_, shape)| shape).unwrap_or_default()
 }
 
@@ -379,6 +395,9 @@ struct ScreenCopy {
 impl ScreenCopy {
     fn open(area: RECT) -> io::Result<Self> {
         let size = size_of_area(&area);
+        // SAFETY: the description is complete, needs no table of colors with 32 bits per pixel, and is only read during
+        // the call. Windows refuses a bitmap without a size. Each of the calls copes with a null from the one before,
+        // also those in `drop`.
         unsafe {
             let source = GetDC(null_mut());
             let memory = CreateCompatibleDC(source);
@@ -407,6 +426,9 @@ impl ScreenCopy {
 
     fn grab(&mut self) -> io::Result<Frame> {
         let (width, height) = size_of_area(&self.area);
+        // SAFETY: both contexts are open for as long as `self`. The bitmap is this large and lives as long as `self` too;
+        // 32-bit rows have no padding. Windows writes nothing more to it after `GdiFlush`, and we do not either while
+        // `pixels` is there.
         let pixels = unsafe {
             check(BitBlt(
                 self.memory,
@@ -420,7 +442,6 @@ impl ScreenCopy {
                 SRCCOPY,
             ))?;
             GdiFlush();
-            // SAFETY: the bitmap is this large and lives as long as `self`; 32-bit rows have no padding.
             std::slice::from_raw_parts(self.pixels.cast::<u8>(), width as usize * height as usize * 4)
         };
         Frame::from_rows(pixels, width as usize, height as usize, width as usize * 4)
@@ -430,6 +451,9 @@ impl ScreenCopy {
 
 impl Drop for ScreenCopy {
     fn drop(&mut self) {
+        // SAFETY: all of them are ours, and nobody uses them after this. The bitmap may go once the context that it was
+        // selected into is gone. This is the thread that got the context of the screen, because the pointer in `self`
+        // keeps it from moving to another one.
         unsafe {
             DeleteDC(self.memory);
             DeleteObject(self.bitmap);
@@ -440,6 +464,7 @@ impl Drop for ScreenCopy {
 
 /// Converts a position on the selected screen to one on the desktop that all screens form.
 fn locate(x: u16, y: u16, area: &RECT) -> (i32, i32) {
+    // SAFETY: it takes and returns nothing but numbers.
     let (left, top, width, height) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -505,6 +530,8 @@ fn inject(event: InputEvent, screens: &ScreensBackend) -> io::Result<()> {
         }
         InputEvent::ReleaseAll => vec![],
     };
+    // SAFETY: the pointer and the number belong to the same list, and each entry has the part of the union filled in that
+    // its type stands for.
     let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
     if sent as usize == inputs.len() { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
@@ -605,6 +632,7 @@ mod tests {
 
     #[test]
     fn shapes_of_the_pointer() {
+        // SAFETY: the names are numbers that stand for the system's own cursors.
         let system = |name| shape(unsafe { LoadCursorW(null_mut(), name) });
         assert_eq!(system(IDC_SIZEWE), Cursor::ResizeHorizontal);
         assert_eq!(system(IDC_IBEAM), Cursor::Text);
