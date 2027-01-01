@@ -403,10 +403,18 @@ mod clipboard {
     const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"];
     /// The program on the other end may never answer, and neither may the desktop.
     const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Longer, because without this the whole session has no clipboard.
+    const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Has to happen before the session starts. `None` if the desktop does not offer it.
     pub async fn request(session: &Session<RemoteDesktop>) -> Option<Portal> {
-        enable(tokio::time::timeout(TRANSFER_TIMEOUT, Portal::new()).await.ok()?.ok()?, session).await
+        match tokio::time::timeout(OPEN_TIMEOUT, Portal::new()).await {
+            Ok(portal) => enable(portal.ok()?, session).await,
+            Err(_) => {
+                warn!("the desktop does not answer about its clipboard, so this session has none");
+                None
+            }
+        }
     }
 
     /// An answer that only comes later is no problem. Once the session starts, the desktop says whether it shares its
