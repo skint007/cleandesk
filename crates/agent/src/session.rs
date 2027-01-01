@@ -71,7 +71,7 @@ pub(crate) async fn serve(
         Err(reason) => reason,
         Ok(mut active) => {
             info!(viewer = offer.viewer, "session requested");
-            let result = session(&mut active, &offer, &caller, &tx, &mut incoming).await;
+            let result = session(agent, &mut active, &offer, &caller, &tx, &mut incoming).await;
             info!(viewer = offer.viewer, "session over: {result:?}");
             match result {
                 Ok(reason) => reason.to_owned(),
@@ -85,13 +85,13 @@ pub(crate) async fn serve(
 
 /// Returns why the session ended.
 async fn session(
+    agent: &Agent,
     active: &mut Active<'_>,
     offer: &Offer,
     caller: &Caller,
     tx: &mpsc::Sender<AgentToViewer>,
     incoming: &mut mpsc::Receiver<ViewerToAgent>,
 ) -> Result<&'static str> {
-    let agent = active.agent;
     // Looked up now, because someone can have chosen something else after the offer came.
     let asks = || agent.door.asks(offer.access, &offer.person);
     let asked = asks();
