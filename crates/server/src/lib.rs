@@ -15,9 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use cleandesk_proto::net::{self, First, Halves, Limit, Place, read_live, spawn_writer};
 use cleandesk_proto::{
-    AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Person, PersonId,
-    Secret, ServerInfo, ServerSetting, ServerSettings, ServerToAgent, ServerToViewer, ViewerToServer, You,
-    write_msg,
+    Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Device, DeviceId, Login, LoginReply, Person,
+    PersonId, Secret, ServerInfo, ServerSetting, ServerSettings, ServerToAgent, ServerToViewer,
+    ViewerToServer, You, write_msg,
 };
 use cleandesk_update::TOTAL_TIMEOUT;
 use tokio::net::TcpListener;
@@ -45,7 +45,8 @@ struct Server {
     next_id: AtomicU64,
     /// Ticks whenever the directory changes.
     changed: watch::Sender<()>,
-    /// Held while someone's rights are looked up and used.
+    /// Held while someone's rights are looked up and used, and while a computer's settings are changed and it is
+    /// told. Only to be locked in [`Self::blocking`], because that can take as long as the database does.
     order: Mutex<()>,
     /// Of each viewer, by name.
     connections: Limit<String>,
@@ -69,25 +70,50 @@ struct OnlineAgent {
     connection: u64,
     address: String,
     tx: mpsc::Sender<ServerToAgent>,
+    access: watch::Sender<AccessNews>,
     /// Dropped with this entry, which ends the connection if the device was removed or replaced.
     _kick: oneshot::Sender<()>,
 }
 
+/// What a computer still has to be told about its access. Not in its queue, where there can be no room: this may not
+/// get lost, and only the newest counts.
+#[derive(Debug, Default)]
+struct AccessNews {
+    /// The answer to what was chosen there last. The computer waits for it, so it is said even if an admin has changed
+    /// that again already. But not once something else was chosen there, which it could be taken for the answer to.
+    answer: Option<Access>,
+    /// What is set now, if that has changed since.
+    now: Option<Access>,
+}
+
+impl AccessNews {
+    fn next(&mut self) -> Option<Access> {
+        self.answer.take().or_else(|| self.now.take())
+    }
+
+    /// Passes it on whenever the queue has room. Ends only when dropped.
+    async fn pass_on(news: watch::Sender<Self>, queue: mpsc::Sender<ServerToAgent>) {
+        let mut changed = news.subscribe();
+        loop {
+            // Cannot fail while we have a sender.
+            let _ = changed.wait_for(|news| news.answer.is_some() || news.now.is_some()).await;
+            let Ok(room) = queue.reserve().await else {
+                // The connection is about to end. What the computer has said until then still counts.
+                return std::future::pending().await;
+            };
+            // Only taken now, because it can have changed while we waited.
+            news.send_modify(|news| {
+                if let Some(access) = news.next() {
+                    room.send(ServerToAgent::Access(access));
+                }
+            });
+        }
+    }
+}
+
 /// `updates` is the folder with newer versions of the programs, which does not have to exist.
 pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()> {
-    let server = Arc::new(Server {
-        db,
-        agents: Mutex::default(),
-        offers: Mutex::default(),
-        next_id: AtomicU64::new(1),
-        changed: watch::Sender::new(()),
-        order: Mutex::default(),
-        connections: Limit::new(MAX_CONNECTIONS),
-        guesses: Guesses::default(),
-        updates,
-        address: listener.local_addr()?,
-        started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64),
-    });
+    let server = Arc::new(Server::new(db, updates, listener.local_addr()?));
     let handle = move |first, halves, place| {
         let server = server.clone();
         async move {
@@ -96,7 +122,7 @@ pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()
                 // Keeps its place until it is done, because nobody has to show who they are here.
                 First::Updates => {
                     let _place = place;
-                    let offered = || Ok(server.db.settings()?.offer_updates);
+                    let offered = || server.blocking(|server| Ok(server.db.settings()?.offer_updates));
                     tokio::time::timeout(TOTAL_TIMEOUT, updates::serve(&server.updates, offered, halves))
                         .await
                         .context("the download took too long")?
@@ -108,21 +134,60 @@ pub async fn serve(listener: TcpListener, db: Db, updates: PathBuf) -> Result<()
 }
 
 impl Server {
-    async fn handle(&self, login: Login, (reader, mut writer): Halves, place: Place<IpAddr>) -> Result<()> {
+    fn new(db: Db, updates: PathBuf, address: SocketAddr) -> Self {
+        Self {
+            db,
+            agents: Mutex::default(),
+            offers: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            changed: watch::Sender::new(()),
+            order: Mutex::default(),
+            connections: Limit::new(MAX_CONNECTIONS),
+            guesses: Guesses::default(),
+            updates,
+            address,
+            started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64),
+        }
+    }
+
+    /// Runs what uses the database on a thread that may wait, for the disk or for the command line. Once started, it
+    /// runs to the end even if the result is dropped, so everything that belongs together has to be in `work`.
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || work(&server)).await.context("the server has a problem")?
+    }
+
+    async fn handle(
+        self: &Arc<Self>,
+        login: Login,
+        (reader, mut writer): Halves,
+        place: Place<IpAddr>,
+    ) -> Result<()> {
         match login {
             Login::Enroll { code, name, os, access } => {
                 let reply = match clean_name(&name) {
                     None => LoginReply::Refused("the computer needs a name".into()),
                     Some(_) if !self.guesses.attempt(*place.who()) => too_many_guesses(),
-                    Some(name) => match self.db.enroll(&code, &name, &clean_os(&os), access)? {
-                        Some((id, key)) => {
-                            self.guesses.was_right(*place.who());
-                            info!(name, id, "computer enrolled");
-                            self.changed.send_replace(());
-                            LoginReply::Enrolled { id, key }
+                    Some(name) => {
+                        let (wanted, os) = (name.clone(), clean_os(&os));
+                        match self
+                            .blocking(move |server| server.db.enroll(&code, &wanted, &os, access))
+                            .await?
+                        {
+                            Some((id, key)) => {
+                                self.guesses.was_right(*place.who());
+                                info!(name, id, "computer enrolled");
+                                self.changed.send_replace(());
+                                LoginReply::Enrolled { id, key }
+                            }
+                            None => {
+                                LoginReply::Refused("this enrolment code is wrong, used or expired".into())
+                            }
                         }
-                        None => LoginReply::Refused("this enrolment code is wrong, used or expired".into()),
-                    },
+                    }
                 };
                 write_msg(&mut writer, &reply).await
             }
@@ -130,26 +195,31 @@ impl Server {
                 let reply = match clean_name(&name) {
                     None => LoginReply::Refused("enter your name too".into()),
                     Some(_) if !self.guesses.attempt(*place.who()) => too_many_guesses(),
-                    Some(name) => match self.db.join(&code, &name)? {
-                        Joined::Yes(token) => {
-                            self.guesses.was_right(*place.who());
-                            info!(name, "viewer joined");
-                            self.changed.send_replace(());
-                            LoginReply::Joined { token }
+                    Some(name) => {
+                        let wanted = name.clone();
+                        match self.blocking(move |server| server.db.join(&code, &wanted)).await? {
+                            Joined::Yes(token) => {
+                                self.guesses.was_right(*place.who());
+                                info!(name, "viewer joined");
+                                self.changed.send_replace(());
+                                LoginReply::Joined { token }
+                            }
+                            Joined::NameTaken => {
+                                self.guesses.was_right(*place.who());
+                                LoginReply::Refused(format!("there is already someone called {name}"))
+                            }
+                            Joined::WrongCode => {
+                                LoginReply::Refused("this invite code is wrong, used or expired".into())
+                            }
                         }
-                        Joined::NameTaken => {
-                            self.guesses.was_right(*place.who());
-                            LoginReply::Refused(format!("there is already someone called {name}"))
-                        }
-                        Joined::WrongCode => {
-                            LoginReply::Refused("this invite code is wrong, used or expired".into())
-                        }
-                    },
+                    }
                 };
                 write_msg(&mut writer, &reply).await
             }
             Login::Agent { id, key, os, address, locked, version } => {
-                if !self.db.login_device(&id, &key, &clean_os(&os), &clean_os(&version), locked)? {
+                let (device, os, version) = (id.clone(), clean_os(&os), clean_os(&version));
+                let login = move |server: &Self| server.db.login_device(&device, &key, &os, &version, locked);
+                if !self.blocking(login).await? {
                     let reason = "this computer is not in the directory; enrol it again".into();
                     return write_msg(&mut writer, &LoginReply::Refused(reason)).await;
                 }
@@ -157,29 +227,32 @@ impl Server {
                 write_msg(&mut writer, &LoginReply::Agent).await?;
                 self.run_agent(id, address, reader, writer).await
             }
-            Login::Viewer { token } => match self.db.viewer(&token)? {
-                None => {
+            Login::Viewer { token } => {
+                let whose = token.clone();
+                let look_up = move |server: &Self| {
+                    let Some(viewer) = server.db.viewer(&whose)? else { return Ok(None) };
+                    let you = you(&viewer, &server.db.settings()?);
+                    Ok(Some((viewer, you)))
+                };
+                let Some((viewer, you)) = self.blocking(look_up).await? else {
                     let reason = "the server does not recognise this access token".into();
-                    write_msg(&mut writer, &LoginReply::Refused(reason)).await
-                }
-                Some(viewer) => {
-                    // Not an answer that says no, because the viewer would not try again.
-                    let _connection = self
-                        .connections
-                        .admit(viewer.name.clone())
-                        .with_context(|| format!("{} has too many connections", viewer.name))?;
-                    drop(place);
-                    let you = you(&viewer, &self.db.settings()?);
-                    write_msg(&mut writer, &LoginReply::Viewer(you)).await?;
-                    info!(viewer = viewer.name, "viewer connected");
-                    self.run_viewer(token, reader, writer).await
-                }
-            },
+                    return write_msg(&mut writer, &LoginReply::Refused(reason)).await;
+                };
+                // Not an answer that says no, because the viewer would not try again.
+                let _connection = self
+                    .connections
+                    .admit(viewer.name.clone())
+                    .with_context(|| format!("{} has too many connections", viewer.name))?;
+                drop(place);
+                write_msg(&mut writer, &LoginReply::Viewer(you)).await?;
+                info!(viewer = viewer.name, "viewer connected");
+                self.run_viewer(token, reader, writer).await
+            }
         }
     }
 
     async fn run_agent(
-        &self,
+        self: &Arc<Self>,
         id: DeviceId,
         address: String,
         mut reader: OwnedReadHalf,
@@ -189,51 +262,23 @@ impl Server {
         spawn_writer(writer, rx, ServerToAgent::Ping);
         let connection = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (kick, kicked) = oneshot::channel();
-        lock(&self.agents)
-            .insert(id.clone(), OnlineAgent { connection, address, tx: tx.clone(), _kick: kick });
-        let confirm = tx;
+        let access = watch::Sender::default();
+        let agent = OnlineAgent { connection, address, tx: tx.clone(), access: access.clone(), _kick: kick };
+        lock(&self.agents).insert(id.clone(), agent);
         self.changed.send_replace(());
         info!(id, "computer online");
 
         let read_loop = async {
-            self.tell_access(&id)?;
+            let device = id.clone();
+            self.blocking(move |server| {
+                let _order = lock(&server.order);
+                server.tell_access(&device)
+            })
+            .await?;
             // What it said last.
             let mut always_allowed: Option<Vec<PersonId>> = None;
             loop {
-                match read_live(&mut reader, CONTROL_LIMIT).await? {
-                    // These come every few seconds. Often enough to say it again if it did not arrive or could not be
-                    // saved there, and to notice what the command line has changed.
-                    AgentToServer::Ping => {
-                        self.remind(&id, always_allowed.as_deref().unwrap_or_default(), &confirm)?;
-                    }
-                    AgentToServer::SetAccess(access) => {
-                        info!(id, ?access, "chosen at the computer");
-                        let changed = self.db.choose_access(&id, access)?;
-                        // The computer waits for this. An admin can have changed it again already, which it
-                        // hears of right after.
-                        let _ = confirm.try_send(ServerToAgent::Access(access));
-                        self.tell_access(&id)?;
-                        if changed {
-                            self.changed.send_replace(());
-                            // Nobody chooses faster than this, and each change is written to the disk.
-                            tokio::time::sleep(CHOICE_INTERVAL).await;
-                        }
-                    }
-                    AgentToServer::AlwaysAllowed(people) => {
-                        let changed = self.db.set_always_allowed(&id, &people)?;
-                        // Only the first time. Later it is an answer, and answering that could go on forever.
-                        if always_allowed.is_none() {
-                            self.remind(&id, &people, &confirm)?;
-                        }
-                        if changed {
-                            info!(id, ?people, "always allowed at the computer");
-                            self.changed.send_replace(());
-                        }
-                        always_allowed = Some(people);
-                        if changed {
-                            tokio::time::sleep(CHOICE_INTERVAL).await;
-                        }
-                    }
+                let msg = match read_live(&mut reader, CONTROL_LIMIT).await? {
                     AgentToServer::OfferReady { offer } => {
                         let mut offers = lock(&self.offers);
                         if offers.get(&offer).is_some_and(|(device, _)| *device == id)
@@ -241,7 +286,21 @@ impl Server {
                         {
                             let _ = ready.send(());
                         }
+                        continue;
                     }
+                    msg => msg,
+                };
+                let device = id.clone();
+                let changed;
+                (always_allowed, changed) = self
+                    .blocking(move |server| {
+                        let changed = server.agent_message(msg, &device, connection, &mut always_allowed)?;
+                        Ok((always_allowed, changed))
+                    })
+                    .await?;
+                if changed {
+                    // Nobody chooses faster than this, and each change is written to the disk.
+                    tokio::time::sleep(CHOICE_INTERVAL).await;
                 }
             }
         };
@@ -250,6 +309,7 @@ impl Server {
             // First, so that what is left of an old connection does not count after the new one.
             _ = kicked => Err(anyhow::anyhow!("computer was removed or connected again")),
             result = read_loop => result,
+            () = AccessNews::pass_on(access, tx) => unreachable!("never ends"),
         };
 
         {
@@ -258,7 +318,8 @@ impl Server {
                 agents.remove(&id);
             }
         }
-        if let Err(e) = self.db.touch_device(&id) {
+        let device = id.clone();
+        if let Err(e) = self.blocking(move |server| server.db.touch_device(&device)).await {
             warn!(id, "could not note when it was last seen: {e:#}");
         }
         self.changed.send_replace(());
@@ -266,8 +327,58 @@ impl Server {
         result
     }
 
-    async fn run_viewer(
+    /// Does what a computer says, other than confirming an offer. `always_allowed` is what it said last about that.
+    /// Returns whether anything is different now.
+    fn agent_message(
         &self,
+        msg: AgentToServer,
+        id: &str,
+        connection: u64,
+        always_allowed: &mut Option<Vec<PersonId>>,
+    ) -> Result<bool> {
+        let _order = lock(&self.order);
+        // It can have connected again while this waited. What it says there counts, and not what is left of this.
+        let (queue, news) = lock(&self.agents)
+            .get(id)
+            .filter(|agent| agent.connection == connection)
+            .map(|agent| (agent.tx.clone(), agent.access.clone()))
+            .context("computer was removed or connected again")?;
+        let changed = match msg {
+            AgentToServer::OfferReady { .. } => unreachable!("does not need the database"),
+            // These come every few seconds. Often enough to say it again if it did not arrive or could not be
+            // saved there, and to notice what the command line has changed.
+            AgentToServer::Ping => {
+                self.remind(id, always_allowed.as_deref().unwrap_or_default(), &queue)?;
+                false
+            }
+            AgentToServer::SetAccess(access) => {
+                info!(id, ?access, "chosen at the computer");
+                let changed = self.db.choose_access(id, access)?;
+                // Instead of whatever it has not been told yet, which was before this.
+                news.send_replace(AccessNews { answer: Some(access), now: None });
+                changed
+            }
+            AgentToServer::AlwaysAllowed(people) => {
+                let changed = self.db.set_always_allowed(id, &people)?;
+                // Only the first time. Later it is an answer, and answering that could go on forever.
+                if always_allowed.is_none() {
+                    self.remind(id, &people, &queue)?;
+                }
+                if changed {
+                    info!(id, ?people, "always allowed at the computer");
+                }
+                *always_allowed = Some(people);
+                changed
+            }
+        };
+        if changed {
+            self.changed.send_replace(());
+        }
+        Ok(changed)
+    }
+
+    async fn run_viewer(
+        self: &Arc<Self>,
         token: Secret,
         mut reader: OwnedReadHalf,
         writer: OwnedWriteHalf,
@@ -279,7 +390,8 @@ impl Server {
             loop {
                 let msg = read_live::<ViewerToServer>(&mut reader, CONTROL_LIMIT).await?;
                 // Looks them up every time, so removing a viewer takes effect while it is connected.
-                self.viewer(&token)?;
+                let whose = token.clone();
+                self.blocking(move |server| server.viewer(&whose)).await?;
                 self.viewer_message(msg, &token, &tx).await?;
             }
         };
@@ -304,7 +416,7 @@ impl Server {
     }
 
     async fn viewer_message(
-        &self,
+        self: &Arc<Self>,
         msg: ViewerToServer,
         token: &Secret,
         tx: &mpsc::Sender<ServerToViewer>,
@@ -316,7 +428,10 @@ impl Server {
                 Ok((address, ticket)) => Some(ServerToViewer::ConnectReady { device, address, ticket }),
                 Err(e) => Some(ServerToViewer::ConnectFailed { device, reason: e.to_string() }),
             },
-            change => self.change(change, token)?,
+            change => {
+                let token = token.clone();
+                self.blocking(move |server| server.change(change, &token)).await?
+            }
         };
         if let Some(reply) = reply {
             tx.send(reply).await?;
@@ -407,13 +522,13 @@ impl Server {
         self.db.viewer(token)?.context("viewer was removed")
     }
 
-    /// Tells a computer what is set for it now.
+    /// Tells a computer what is set for it now. `order` has to be locked, so that two changes cannot arrive in the
+    /// wrong order.
     fn tell_access(&self, device: &str) -> Result<()> {
-        // Locked until it is on its way, so that two changes cannot arrive in the wrong order.
-        let agents = lock(&self.agents);
-        if let (Some(agent), Some(access)) = (agents.get(device), self.db.device_access(device)?) {
-            // Fails if it is just leaving. It hears of it when it comes back.
-            let _ = agent.tx.try_send(ServerToAgent::Access(access));
+        if let Some(access) = self.db.device_access(device)?
+            && let Some(agent) = lock(&self.agents).get(device)
+        {
+            agent.access.send_modify(|news| news.now = Some(access));
         }
         Ok(())
     }
@@ -428,22 +543,26 @@ impl Server {
     }
 
     /// Gives the agent a fresh ticket and returns where the viewer should present it.
-    async fn introduce(&self, device: &str, token: &Secret) -> Result<(String, Secret)> {
-        let viewer = self.viewer(token)?;
-        let access = match self.db.may_connect(&viewer, device)? {
-            true => self.db.device_access(device)?,
-            false => None,
+    async fn introduce(self: &Arc<Self>, device: &DeviceId, token: &Secret) -> Result<(String, Secret)> {
+        let (to, whose) = (device.clone(), token.clone());
+        let look_up = move |server: &Self| {
+            let viewer = server.viewer(&whose)?;
+            let access = match server.db.may_connect(&viewer, &to)? {
+                true => server.db.device_access(&to)?,
+                false => None,
+            };
+            // Does not say whether it exists.
+            let access = access.context("this computer is no longer in the directory")?;
+            let ask_again = server.db.must_ask_again(&to, &viewer.id)?;
+            Ok((viewer, access, ask_again))
         };
-        // Does not say whether it exists.
-        let access = access.context("this computer is no longer in the directory")?;
-        let Viewer { id: person, name: viewer, .. } = viewer;
+        let (Viewer { id: person, name: viewer, .. }, access, ask_again) = self.blocking(look_up).await?;
         let (address, agent) = lock(&self.agents)
             .get(device)
             .map(|agent| (agent.address.clone(), agent.tx.clone()))
             .context("this computer is offline")?;
 
         info!(viewer, device, "introducing viewer to computer");
-        let ask_again = self.db.must_ask_again(device, &person)?;
         let offer = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ticket = Secret::generate();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -461,35 +580,45 @@ impl Server {
         .await;
         delivered.ok().flatten().context("this computer is not responding")?;
         // Can have been taken back while we waited.
-        let viewer = self.viewer(token)?;
-        anyhow::ensure!(self.db.may_connect(&viewer, device)?, "this computer is no longer in the directory");
-        // The computer has heard of it for sure only if that was before the offer.
-        let changed = !ask_again && self.db.must_ask_again(device, &viewer.id)?;
-        anyhow::ensure!(!changed, "whom this computer asks about has just changed; try again");
+        let (to, whose) = (device.clone(), token.clone());
+        let check = move |server: &Self| {
+            let viewer = server.viewer(&whose)?;
+            let allowed = server.db.may_connect(&viewer, &to)?;
+            anyhow::ensure!(allowed, "this computer is no longer in the directory");
+            // The computer has heard of it for sure only if that was before the offer.
+            let changed = !ask_again && server.db.must_ask_again(&to, &viewer.id)?;
+            anyhow::ensure!(!changed, "whom this computer asks about has just changed; try again");
+            Ok(())
+        };
+        self.blocking(check).await?;
         Ok((address, ticket))
     }
 
-    async fn view(&self, token: &Secret) -> Result<View> {
+    async fn view(self: &Arc<Self>, token: &Secret) -> Result<View> {
         // First, because what they may see can change while we wait.
         let update = updates::release(&self.updates).await.unwrap_or_else(|e| {
             debug!("{e:#}");
             None
         });
-        let _order = lock(&self.order);
-        let viewer = self.viewer(token)?;
-        let settings = self.db.settings()?;
-        Ok(View {
-            you: you(&viewer, &settings),
-            directory: self.directory(&viewer)?,
-            people: self.db.people_for(&viewer)?,
-            server: viewer.admin.then(|| ServerInfo {
-                version: env!("CARGO_PKG_VERSION").into(),
-                address: net::reachable(self.address).unwrap_or(self.address).to_string(),
-                started: self.started,
-                update: update.map(|release| release.version.to_string()),
-                settings,
-            }),
-        })
+        let token = token.clone();
+        let look_up = move |server: &Self| {
+            let _order = lock(&server.order);
+            let viewer = server.viewer(&token)?;
+            let settings = server.db.settings()?;
+            Ok(View {
+                you: you(&viewer, &settings),
+                directory: server.directory(&viewer)?,
+                people: server.db.people_for(&viewer)?,
+                server: viewer.admin.then(|| ServerInfo {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    address: net::reachable(server.address).unwrap_or(server.address).to_string(),
+                    started: server.started,
+                    update: update.map(|release| release.version.to_string()),
+                    settings,
+                }),
+            })
+        };
+        self.blocking(look_up).await
     }
 
     fn directory(&self, viewer: &Viewer) -> Result<Vec<Device>> {
@@ -562,4 +691,157 @@ fn clean_name(name: &str) -> Option<String> {
 /// No code panics while holding these locks in a way that leaves the maps inconsistent.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use Access::{Ask, Unattended};
+    use cleandesk_proto::Purpose;
+
+    use super::*;
+
+    /// A server with one computer, whose queue has room for one message and is full.
+    struct World {
+        server: Arc<Server>,
+        admin: Secret,
+        device: DeviceId,
+        queue: mpsc::Receiver<ServerToAgent>,
+    }
+
+    fn world(db: Db) -> World {
+        let (code, _) = db.create_code(Purpose::Computer).unwrap();
+        let (device, _) = db.enroll(&code, "pc", "Linux", Ask).unwrap().unwrap();
+        let admin = db.add_viewer("admin", true).unwrap();
+        let server = Arc::new(Server::new(db, PathBuf::new(), "127.0.0.1:1".parse().unwrap()));
+        let (tx, queue) = mpsc::channel(1);
+        tx.try_send(ServerToAgent::Ping).unwrap();
+        let access = watch::Sender::default();
+        let agent = OnlineAgent {
+            connection: 1,
+            address: String::new(),
+            tx: tx.clone(),
+            access: access.clone(),
+            _kick: oneshot::channel().0,
+        };
+        lock(&server.agents).insert(device.clone(), agent);
+        tokio::spawn(AccessNews::pass_on(access, tx));
+        World { server, admin, device, queue }
+    }
+
+    impl World {
+        async fn admin_sets(&self, access: Access) {
+            let change = ViewerToServer::SetAccess { device: self.device.clone(), access };
+            self.server.change(change, &self.admin).unwrap();
+            settle().await;
+        }
+
+        async fn computer_chooses(&self, access: Access) {
+            self.says(1, AgentToServer::SetAccess(access)).unwrap();
+            settle().await;
+        }
+
+        fn says(&self, connection: u64, msg: AgentToServer) -> Result<bool> {
+            self.server.agent_message(msg, &self.device, connection, &mut None)
+        }
+
+        /// What arrives once the computer reads again.
+        async fn hears(&mut self) -> Vec<Access> {
+            let mut heard = Vec::new();
+            loop {
+                settle().await;
+                match self.queue.try_recv() {
+                    Ok(ServerToAgent::Access(access)) => heard.push(access),
+                    Ok(ServerToAgent::Ping) => {}
+                    Ok(other) => panic!("{other:?}"),
+                    Err(_) => return heard,
+                }
+            }
+        }
+
+        fn fill_queue(&self) {
+            lock(&self.server.agents)[&self.device].tx.try_send(ServerToAgent::Ping).unwrap();
+        }
+    }
+
+    /// Lets the other tasks do what they can. They all run on this thread.
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_computer_with_a_full_queue_hears_the_newest_access() {
+        let mut world = world(Db::in_memory().unwrap());
+        for _ in 0..50 {
+            world.admin_sets(Ask).await;
+            world.admin_sets(Unattended).await;
+        }
+        assert_eq!(world.hears().await, [Unattended]);
+
+        // The answer that it waits for comes first.
+        world.fill_queue();
+        world.computer_chooses(Ask).await;
+        world.computer_chooses(Unattended).await;
+        world.admin_sets(Ask).await;
+        assert_eq!(world.hears().await, [Unattended, Ask]);
+        // Also if nothing is different.
+        world.computer_chooses(Ask).await;
+        world.hears().await;
+        world.fill_queue();
+        world.computer_chooses(Ask).await;
+        assert_eq!(world.hears().await, [Ask]);
+    }
+
+    #[tokio::test]
+    async fn what_was_set_before_a_choice_is_not_said_after_it() {
+        let mut world = world(Db::in_memory().unwrap());
+        // The computer could take either for the answer if it chooses to let people in once more.
+        world.admin_sets(Unattended).await;
+        world.computer_chooses(Ask).await;
+        assert_eq!(world.hears().await, [Ask]);
+        world.fill_queue();
+        world.computer_chooses(Unattended).await;
+        world.computer_chooses(Ask).await;
+        // Refused, but it is told again what counts.
+        world.admin_sets(Unattended).await;
+        assert_eq!(world.hears().await, [Ask, Ask]);
+    }
+
+    #[tokio::test]
+    async fn an_old_connection_does_not_count() {
+        let mut world = world(Db::in_memory().unwrap());
+        let choice = || AgentToServer::SetAccess(Unattended);
+        assert!(world.says(0, choice()).is_err());
+        assert_eq!(world.server.db.device_access(&world.device).unwrap(), Some(Ask));
+        assert!(world.hears().await.is_empty());
+        assert!(world.says(1, choice()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_database_stops_nobody_and_is_not_given_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("server.db");
+        let world = world(Db::open(&path).unwrap());
+        // Someone else is changing it, like the command line.
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let (admin, device) = (world.admin.clone(), world.device.clone());
+        let change = ViewerToServer::SetAccess { device, access: Unattended };
+        let change = world.server.blocking(move |server| server.change(change, &admin));
+        // The viewer disconnects. This would not end in time if the change were made on this thread.
+        let started = std::time::Instant::now();
+        assert!(tokio::time::timeout(Duration::from_millis(300), change).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        // Nobody else gets in between until it is done.
+        assert!(world.server.order.try_lock().is_err());
+
+        other.execute_batch("COMMIT").unwrap();
+        let done = world.server.blocking(|server| {
+            let _order = lock(&server.order);
+            Ok(server.db.devices()?.remove(0).access)
+        });
+        assert_eq!(done.await.unwrap(), Unattended);
+    }
 }
