@@ -142,11 +142,7 @@ async fn session(
                     // Neither can it cover the question.
                     Some(ViewerToAgent::Input(_) | ViewerToAgent::Mark(_)) if is_asking => {}
                     Some(ViewerToAgent::Input(event)) => {
-                        for event in held.track(event) {
-                            if desktop.input.send(event).await.is_err() {
-                                break;
-                            }
-                        }
+                        held.pass_on(event, &desktop.input).await;
                     }
                     Some(ViewerToAgent::Ack) => flow.acknowledged(),
                     Some(ViewerToAgent::ShareClipboard(share)) => {
@@ -155,9 +151,7 @@ async fn session(
                     Some(ViewerToAgent::Clipboard(text)) => desktop.clipboard.set(text),
                     Some(ViewerToAgent::SelectScreen(screen)) => {
                         // What is held belongs to the old screen.
-                        for event in held.track(InputEvent::ReleaseAll) {
-                            let _ = desktop.input.send(event).await;
-                        }
+                        held.pass_on(InputEvent::ReleaseAll, &desktop.input).await;
                         desktop.screens.select(screen as usize);
                     }
                     Some(ViewerToAgent::Mark(mark)) => desktop.marks.send(mark),
@@ -274,9 +268,7 @@ async fn session(
 
 /// Lets go of what the viewer holds, and waits until everything has happened that it did.
 async fn let_go(held: &mut Held, input: &mpsc::Sender<InputEvent>) {
-    for event in held.track(InputEvent::ReleaseAll) {
-        let _ = input.send(event).await;
-    }
+    held.pass_on(InputEvent::ReleaseAll, input).await;
     // Does nothing itself, but once it was taken, the one before is done. This ends, because a desktop that does not
     // respond to input ends too.
     let _ = input.send(InputEvent::ReleaseAll).await;
@@ -327,31 +319,49 @@ struct Held {
 }
 
 impl Held {
-    /// Turns an event from the viewer into the events to inject.
-    fn track(&mut self, event: InputEvent) -> Vec<InputEvent> {
-        match event {
-            InputEvent::Key { code, .. } if code == 0 || code > keys::MAX_KEY => return vec![],
-            InputEvent::Key { code, pressed: true } => _ = self.keys.insert(code),
-            InputEvent::PointerButton { button, pressed: true } => _ = self.buttons.insert(button),
-            // Something pressed before the viewer connected is not ours to release.
-            InputEvent::Key { code, pressed: false } if !self.keys.remove(&code) => return vec![],
-            InputEvent::PointerButton { button, pressed: false } if !self.buttons.remove(&button) => {
-                return vec![];
+    /// Gives an event from the viewer to the desktop. If this is dropped while the desktop is busy, what was not
+    /// delivered counts as not done, so a key whose release was waiting is still held.
+    async fn pass_on(&mut self, event: InputEvent, input: &mpsc::Sender<InputEvent>) {
+        for event in self.allowed(event) {
+            if input.send(event).await.is_err() {
+                return;
             }
-            InputEvent::Scroll { dx, dy } if !dx.is_finite() || !dy.is_finite() => return vec![],
+            self.delivered(event);
+        }
+    }
+
+    /// Turns an event from the viewer into the events to inject.
+    fn allowed(&self, event: InputEvent) -> Vec<InputEvent> {
+        match event {
+            InputEvent::Key { code, .. } if code == 0 || code > keys::MAX_KEY => vec![],
+            // Something pressed before the viewer connected is not ours to release.
+            InputEvent::Key { code, pressed: false } if !self.keys.contains(&code) => vec![],
+            InputEvent::PointerButton { button, pressed: false } if !self.buttons.contains(&button) => {
+                vec![]
+            }
+            InputEvent::Scroll { dx, dy } if !dx.is_finite() || !dy.is_finite() => vec![],
             InputEvent::Scroll { dx, dy } => {
                 // Far more than one movement of a wheel, and safe to convert to any platform's units.
-                return vec![InputEvent::Scroll { dx: dx.clamp(-100.0, 100.0), dy: dy.clamp(-100.0, 100.0) }];
+                vec![InputEvent::Scroll { dx: dx.clamp(-100.0, 100.0), dy: dy.clamp(-100.0, 100.0) }]
             }
             InputEvent::ReleaseAll => {
-                let keys = self.keys.drain().map(|code| InputEvent::Key { code, pressed: false });
-                let buttons =
-                    self.buttons.drain().map(|button| InputEvent::PointerButton { button, pressed: false });
-                return keys.chain(buttons).collect();
+                let keys = self.keys.iter().map(|&code| InputEvent::Key { code, pressed: false });
+                let buttons = self.buttons.iter();
+                let buttons = buttons.map(|&button| InputEvent::PointerButton { button, pressed: false });
+                keys.chain(buttons).collect()
             }
+            _ => vec![event],
+        }
+    }
+
+    fn delivered(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key { code, pressed: true } => _ = self.keys.insert(code),
+            InputEvent::Key { code, pressed: false } => _ = self.keys.remove(&code),
+            InputEvent::PointerButton { button, pressed: true } => _ = self.buttons.insert(button),
+            InputEvent::PointerButton { button, pressed: false } => _ = self.buttons.remove(&button),
             _ => {}
         }
-        vec![event]
     }
 }
 
@@ -359,24 +369,68 @@ impl Held {
 mod tests {
     use super::*;
 
+    /// What the desktop gets for an event while it is not busy.
+    fn pass_on(held: &mut Held, event: InputEvent) -> Vec<InputEvent> {
+        let events = held.allowed(event);
+        for event in &events {
+            held.delivered(*event);
+        }
+        events
+    }
+
     #[test]
     fn releases_only_what_is_held() {
         let key = |code, pressed| InputEvent::Key { code, pressed };
         let mut held = Held::default();
-        assert_eq!(held.track(key(keys::A, true)), [key(keys::A, true)]);
-        assert_eq!(held.track(key(keys::B, true)), [key(keys::B, true)]);
-        assert_eq!(held.track(key(keys::B, false)), [key(keys::B, false)]);
-        assert_eq!(held.track(key(keys::B, false)), []);
-        assert_eq!(held.track(InputEvent::ReleaseAll), [key(keys::A, false)]);
-        assert_eq!(held.track(InputEvent::ReleaseAll), []);
+        assert_eq!(pass_on(&mut held, key(keys::A, true)), [key(keys::A, true)]);
+        assert_eq!(pass_on(&mut held, key(keys::B, true)), [key(keys::B, true)]);
+        assert_eq!(pass_on(&mut held, key(keys::B, false)), [key(keys::B, false)]);
+        assert_eq!(pass_on(&mut held, key(keys::B, false)), []);
+        assert_eq!(pass_on(&mut held, InputEvent::ReleaseAll), [key(keys::A, false)]);
+        assert_eq!(pass_on(&mut held, InputEvent::ReleaseAll), []);
     }
 
     #[test]
     fn drops_invalid_input() {
-        let mut held = Held::default();
-        assert_eq!(held.track(InputEvent::Key { code: 0x110, pressed: true }), []);
-        assert_eq!(held.track(InputEvent::Scroll { dx: f32::NAN, dy: 0.0 }), []);
+        let held = Held::default();
+        assert_eq!(held.allowed(InputEvent::Key { code: 0x110, pressed: true }), []);
+        assert_eq!(held.allowed(InputEvent::Scroll { dx: f32::NAN, dy: 0.0 }), []);
         let limited = InputEvent::Scroll { dx: 0.0, dy: 100.0 };
-        assert_eq!(held.track(InputEvent::Scroll { dx: 0.0, dy: f32::MAX }), [limited]);
+        assert_eq!(held.allowed(InputEvent::Scroll { dx: 0.0, dy: f32::MAX }), [limited]);
+    }
+
+    #[tokio::test]
+    async fn nothing_stays_pressed_if_the_session_ends_while_the_desktop_is_busy() {
+        let key = |pressed| InputEvent::Key { code: keys::A, pressed };
+        let button = |pressed| InputEvent::PointerButton { button: MouseButton::Left, pressed };
+        for [press, release] in [[key(true), key(false)], [button(true), button(false)]] {
+            for waiting in [release, InputEvent::ReleaseAll] {
+                let (input, mut desktop) = mpsc::channel(1);
+                let mut held = Held::default();
+                held.pass_on(press, &input).await;
+                // The press still takes the only place.
+                let wait = held.pass_on(waiting, &input);
+                assert!(tokio::time::timeout(Duration::from_millis(10), wait).await.is_err());
+                let taken = tokio::spawn(async move {
+                    let mut taken = Vec::new();
+                    while let Some(event) = desktop.recv().await {
+                        taken.push(event);
+                    }
+                    taken
+                });
+                let_go(&mut held, &input).await;
+                drop(input);
+                assert_eq!(taken.await.unwrap(), [press, release, InputEvent::ReleaseAll]);
+            }
+        }
+        // What never arrived is not ours to release.
+        let (input, mut desktop) = mpsc::channel(1);
+        input.try_send(InputEvent::ReleaseAll).unwrap();
+        let mut held = Held::default();
+        let wait = held.pass_on(key(true), &input);
+        assert!(tokio::time::timeout(Duration::from_millis(10), wait).await.is_err());
+        desktop.recv().await.unwrap();
+        held.pass_on(InputEvent::ReleaseAll, &input).await;
+        assert!(desktop.try_recv().is_err());
     }
 }

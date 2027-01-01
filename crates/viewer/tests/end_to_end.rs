@@ -1,5 +1,6 @@
 //! A real server, agent and viewer client talking over loopback. Only the desktop is simulated.
 
+use std::future::ready;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,7 +68,7 @@ async fn world(access: Access, answer: Answer) -> World {
     };
     let path = config_dir.path().join("agent.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
+    let agent = tokio::spawn(cleandesk_agent::run(config, path, ready(listener), backend)).abort_handle();
     let tray = trays.recv().await.unwrap();
     World { server, db, admin, guest, agent, input, tray, keyboard, phone, config: config_dir }
 }
@@ -1051,7 +1052,8 @@ async fn always_allowing_someone() {
             let (keyboard, phone) = (OwnKeyboard::default(), OwnPhone::default());
             let backend = Backend::TestPattern { answer, input, tray: tray_tx, keyboard, phone };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let agent = tokio::spawn(cleandesk_agent::run(config, path, listener, backend)).abort_handle();
+            let agent =
+                tokio::spawn(cleandesk_agent::run(config, path, ready(listener), backend)).abort_handle();
             (agent, trays.recv().await.unwrap())
         }
     };
@@ -1081,8 +1083,11 @@ async fn always_allowing_someone() {
     device_where(&mut guest, |d| d.online && !d.always_allowed).await;
     let (address, asked) = ticket(&mut guest, &device).await;
     assert!(ended(&Session::open(address, asked, String::new(), wake())).await.contains("declined"));
-    let saved = cleandesk_agent::Config::load(&world.config.path().join("agent.json")).unwrap();
-    assert_eq!((saved.ask_first, saved.always_allowed), (true, vec![]));
+    until("that to be saved", || {
+        let saved = cleandesk_agent::Config::load(&world.config.path().join("agent.json")).unwrap();
+        saved.ask_first && saved.always_allowed.is_empty()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
