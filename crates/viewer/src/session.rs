@@ -444,20 +444,21 @@ async fn run(
                         person.name = shortened(std::mem::take(&mut person.name));
                         person.viewer = person.viewer.take().map(shortened);
                     }
-                    if !text.is_empty() && paces.take(by.as_ref().map(|person| person.number), Instant::now())
-                    {
-                        lock(chat).add(Message { id: 0, own: false, by, text, state: State::Shown });
-                        wake();
+                    if text.is_empty() {
+                        continue;
                     }
+                    if paces.take(by.as_ref().map(|person| person.number), Instant::now()) {
+                        lock(chat).add(Message { id: 0, own: false, by, text, state: State::Shown });
+                    } else {
+                        // Many can come at once after the connection was stuck. Nothing gets lost in silence.
+                        lock(chat).miss(1);
+                    }
+                    wake();
                     continue;
                 }
                 AgentToViewer::ChatMissed(count) => {
-                    // As one of the person at the computer, who nobody can pretend to be.
-                    if paces.take(None, Instant::now()) {
-                        let (text, state) = (ChatText::from(String::new()), State::Missed(count));
-                        lock(chat).add(Message { id: 0, own: false, by: None, text, state });
-                        wake();
-                    }
+                    lock(chat).miss(count);
+                    wake();
                     continue;
                 }
                 AgentToViewer::ChatAnswer { id, problem } => {

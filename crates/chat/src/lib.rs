@@ -68,6 +68,16 @@ impl History {
         self.messages.push_back(message);
     }
 
+    /// Notes that this many messages are missing here. Several in a row are one gap.
+    pub fn miss(&mut self, count: u32) {
+        if let Some(Message { state: State::Missed(before), .. }) = self.messages.back_mut() {
+            *before = before.saturating_add(count);
+            return;
+        }
+        let (text, state) = (ChatText::from(String::new()), State::Missed(count));
+        self.add(Message { id: 0, own: false, by: None, text, state });
+    }
+
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Message> {
         self.messages.iter()
     }
@@ -178,6 +188,20 @@ mod tests {
         let taken = (100..10_000).filter(|number| paces.take(Some(*number), now)).count();
         assert!(taken < Paces::MOST && paces.0.len() == Paces::MOST);
         assert!(paces.take(Some(5), now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_gap_is_one_entry() {
+        let mut history = History::default();
+        let message =
+            || Message { id: 0, own: false, by: None, text: "a".to_owned().into(), state: State::Shown };
+        for count in [2, 3, u32::MAX] {
+            history.miss(count);
+        }
+        history.add(message());
+        history.miss(1);
+        let states: Vec<_> = history.iter().map(|message| message.state).collect();
+        assert_eq!(states, [State::Missed(u32::MAX), State::Shown, State::Missed(1)]);
     }
 
     #[test]
