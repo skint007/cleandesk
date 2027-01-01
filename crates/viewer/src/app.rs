@@ -1,6 +1,8 @@
 //! The window. Everything here runs on the UI thread; [`crate::directory`] and [`crate::session`]
 //! do the waiting.
 
+#[cfg(test)]
+mod control_tests;
 mod main_page;
 mod settings_page;
 
@@ -13,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleandesk_audio::Volume;
 use cleandesk_proto::{
-    Access, CallState, ControlWish, Device, DeviceId, NO_SOUND_IN_CALL, NoControl, Person, PersonId,
-    ServerInfo, ServerToViewer, ViewerToServer, You, net,
+    Access, CallState, ControlWish, Device, DeviceId, Everyone, NO_SOUND_IN_CALL, NoControl, Person,
+    PersonId, ServerInfo, ServerToViewer, ViewerToServer, You, net,
 };
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -24,13 +26,15 @@ use crate::bar::{Action, Bar, Mode, Options, Status};
 use crate::call_panel::{Answer, CallPanel};
 use crate::chat_panel::ChatPanel;
 use crate::clipboard::LocalClipboard;
+use crate::control_panel::{self, Content, ControlPanel, Lost};
 use crate::directory::{Directory, Event};
 use crate::drawing::{Pen, Tool};
 use crate::files::Files;
 use crate::files_panel;
 use crate::keyboard::{Grab, Target};
+use crate::people::{self, Notes, other_in_control};
 use crate::pointer::{self, Pointer, normalize};
-use crate::session::{Phase, Session};
+use crate::session::{Phase, Session, Standing};
 use crate::shortcuts::Shortcuts;
 use crate::sound::Sound;
 use crate::updates::{self, News, Updates};
@@ -52,6 +56,10 @@ const LOCK_HINT_TIME: Duration = Duration::from_secs(8);
 const HANG_UP_TIME: Duration = Duration::from_secs(1);
 /// How long a request to the server can take until it is on its way.
 const SEND_TIME: Duration = Duration::from_secs(2);
+/// How long it says that somebody else has handed over control.
+const GOT_IT_TIME: Duration = Duration::from_secs(4);
+/// How long the bar stays away after the user has lost control. It can appear just where they are about to click.
+const BAR_DELAY: Duration = Duration::from_millis(700);
 /// How long the bar is there at first.
 const INTRODUCTION: Duration = Duration::from_secs(4);
 
@@ -130,8 +138,15 @@ struct Remote {
     pen: Pen,
     /// When the user last tried to do something that needs control.
     refused: Option<Instant>,
-    /// Why they do not have control, and since when we know.
+    /// Why they did not get control, and since when we know.
     no_control: Option<(String, Instant)>,
+    /// They had control, and do not have it any more.
+    lost: Option<Lost>,
+    turn: Turn,
+    control_panel: ControlPanel,
+    /// The request that the user has heard of last.
+    announced: Option<u64>,
+    notes: Notes,
     /// Why the other computer's keyboard and mouse are not locked, and since when we know.
     unlocked: Option<(String, Instant)>,
     pointer: Pointer,
@@ -159,6 +174,17 @@ struct Remote {
     /// Since when it cannot go on.
     call_failed: Option<Instant>,
     call_panel: CallPanel,
+}
+
+/// What has happened since the user has wanted control the last time.
+#[derive(Default)]
+struct Turn {
+    /// They have asked somebody else for it.
+    has_waited: bool,
+    /// When they got it.
+    got_it: Option<Instant>,
+    /// They have said that somebody else may have it.
+    hands_over: bool,
 }
 
 /// What to say if the agent on this computer could not be started.
@@ -589,7 +615,7 @@ impl eframe::App for App {
         self.leave_ended(ctx);
         if let Some(remote) = &mut self.remote {
             remote.chat.announce(ctx, &remote.session);
-            remote.follow_control();
+            remote.follow_control(ctx);
             remote.follow_call(ctx);
         }
         self.note_place(ctx);
@@ -692,6 +718,11 @@ impl Remote {
             pen: Pen::default(),
             refused: None,
             no_control: None,
+            lost: None,
+            turn: Turn::default(),
+            control_panel: ControlPanel::default(),
+            announced: None,
+            notes: Notes::default(),
             unlocked: None,
             pointer: Pointer::default(),
             fullscreen: false,
@@ -732,16 +763,88 @@ impl Remote {
             self.session.control(ControlWish::Take);
         }
         self.mode = mode;
-        (self.refused, self.no_control) = (None, None);
+        (self.refused, self.no_control, self.lost) = (None, None, None);
+        self.turn = Turn::default();
     }
 
-    /// Notices when the user did not get control, or has lost it. To be called also while the window is hidden.
-    fn follow_control(&mut self) {
-        if let Some(why) = self.session.take_no_control() {
-            if self.mode == Mode::Controlling {
-                self.set_mode(Mode::Viewing);
+    /// Whether the user wants control and somebody else still has it.
+    fn is_asking(&self, everyone: &Everyone) -> bool {
+        self.mode == Mode::Controlling && !self.session.has_control() && other_in_control(everyone).is_some()
+    }
+
+    /// Notices who comes and leaves, who asks for control, and when the user has got it or lost it. To be called also
+    /// while the window is hidden.
+    fn follow_control(&mut self, ctx: &egui::Context) {
+        let everyone = self.session.everyone();
+        self.notes.follow(&everyone, Instant::now());
+        if self.mode != Mode::Controlling {
+            return;
+        }
+        match self.session.standing() {
+            Standing::Unknown => {}
+            Standing::Waits(_) => self.turn.has_waited = true,
+            Standing::Controls => {
+                self.turn.got_it.get_or_insert_with(Instant::now);
+                // It was too late for that.
+                self.turn.hands_over = false;
+                let newest = everyone.requests.iter().map(|request| request.number).max();
+                if newest > self.announced {
+                    self.announced = newest;
+                    if ctx.input(|input| input.viewport().focused) != Some(true) {
+                        let attention = egui::UserAttentionType::Informational;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
+                    }
+                }
             }
-            self.no_control = Some((explain(&why), Instant::now()));
+            Standing::Nothing => self.stop_controlling(&everyone),
+        }
+    }
+
+    /// The user does not have control, or not any more. The other computer knows that already, so it does not have to be
+    /// told.
+    fn stop_controlling(&mut self, everyone: &Everyone) {
+        let why = self.session.take_no_control();
+        let turn = std::mem::take(&mut self.turn);
+        self.mode = Mode::Viewing;
+        (self.refused, self.no_control) = (None, None);
+        let other = other_in_control(everyone).map(people::name);
+        let now = match &other {
+            Some(other) => format!("{other} controls it now."),
+            None => "Nobody controls it now.".into(),
+        };
+        if turn.hands_over {
+            let after = "You only watch now, and what you type does nothing there.";
+            self.lost =
+                Some(Lost::new("You have handed over control".into(), format!("{now} {after}"), true));
+        } else if turn.got_it.is_some() {
+            let why = why.map_or(now, |why| explain(&why, other.as_deref()));
+            let after = "What you type and click does nothing there any more.";
+            let title = format!("You no longer control {}", self.name);
+            self.lost = Some(Lost::new(title, format!("{why} {after}"), false));
+        } else {
+            let why = why.map_or(now, |why| explain(&why, other.as_deref()));
+            self.no_control = Some((why, Instant::now()));
+        }
+    }
+
+    /// Asks the user whether somebody else may have control, or shows that they wait for it themselves.
+    fn show_control_panel(&mut self, ctx: &egui::Context, place: Rect, everyone: &Everyone) {
+        let content = match self.session.standing() {
+            _ if self.mode != Mode::Controlling => Content::Nothing,
+            Standing::Controls => Content::requests(everyone),
+            Standing::Waits(_) => Content::waiting(everyone),
+            Standing::Unknown | Standing::Nothing => Content::Nothing,
+        };
+        match self.control_panel.show(ctx, place, self.bar.height(), &content) {
+            None => {}
+            Some(control_panel::Answer::HandOver(request)) => {
+                self.turn.hands_over = true;
+                self.session.control(ControlWish::Answer { request, hand_over: true });
+            }
+            Some(control_panel::Answer::NotNow(request)) => {
+                self.session.control(ControlWish::Answer { request, hand_over: false });
+            }
+            Some(control_panel::Answer::Cancel) => self.set_mode(Mode::Viewing),
         }
     }
 
@@ -807,9 +910,11 @@ impl Remote {
             && let Some(files) = &self.files
         {
             let panel = egui::Panel::right("files").default_size(360.0).min_size(300.0);
-            self.show_files = !panel.show(ui, |ui| files_panel::show(ui, files, frame)).inner;
+            let may_send = self.controls();
+            self.show_files = !panel.show(ui, |ui| files_panel::show(ui, files, may_send, frame)).inner;
         }
         self.chat.show(ui, &self.session, &self.name);
+        let everyone = self.session.everyone();
         let mut place = Rect::NOTHING;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
             place = ui.max_rect();
@@ -828,8 +933,14 @@ impl Remote {
                     // For each event, because the pointer can already be somewhere else by the end of a frame. The
                     // layer says whether something is in front there. egui itself lets the outermost points of
                     // the bar count for what is behind.
-                    let free =
-                        |pos| usable && rect.contains(pos) && ctx.layer_id_at(pos) == Some(picture.layer_id);
+                    // A question that has just gone away still counts as something in front.
+                    let gone = self.control_panel.gone(Instant::now());
+                    let free = |pos| {
+                        usable
+                            && rect.contains(pos)
+                            && ctx.layer_id_at(pos) == Some(picture.layer_id)
+                            && !gone.iter().any(|area| area.contains(pos))
+                    };
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
                     if !self.controls()
@@ -853,8 +964,10 @@ impl Remote {
                         if self.mode == Mode::Pointing {
                             self.point(ui, rect, &free);
                         }
-                        self.explain_mode(ui, rect, &free);
+                        self.explain_mode(ui, rect, &everyone, &free);
                     }
+                    self.welcome_control(ui, rect);
+                    self.notes.paint(ui, area, Instant::now());
                     self.chat.paint_preview(ui, area, &self.name);
                     self.explain_silence(ui, rect);
                     self.explain_lock(ui, rect);
@@ -883,7 +996,12 @@ impl Remote {
                 None => {}
             }
         }
-        self.show_bar(&ctx, place, phase, options)
+        let leave = self.show_bar(&ctx, place, phase, &everyone, options);
+        // After the bar, which finds out what was clicked.
+        if *phase == Phase::Active {
+            self.show_control_panel(&ctx, place, &everyone);
+        }
+        leave
     }
 
     /// Whether there is a call, or about to be one.
@@ -892,7 +1010,14 @@ impl Remote {
     }
 
     /// Returns whether the user wants to disconnect.
-    fn show_bar(&mut self, ctx: &egui::Context, place: Rect, phase: &Phase, options: &mut Options) -> bool {
+    fn show_bar(
+        &mut self,
+        ctx: &egui::Context,
+        place: Rect,
+        phase: &Phase,
+        everyone: &Everyone,
+        options: &mut Options,
+    ) -> bool {
         let active = *phase == Phase::Active;
         if !active {
             // Counts from when there is a picture.
@@ -904,6 +1029,8 @@ impl Remote {
             fps: self.fps.value,
             active,
             mode: self.mode,
+            asking: self.is_asking(everyone),
+            everyone,
             fullscreen: self.fullscreen,
             screens: &screens,
             show_files: self.show_files,
@@ -941,7 +1068,7 @@ impl Remote {
             Some(Action::SetMode(mode)) => self.set_mode(mode),
             Some(Action::Mark(mark)) => self.session.mark(mark),
             Some(Action::LockInput(on)) if self.controls() => self.session.lock_input(on),
-            Some(Action::LockInput(_)) => self.refused = Some(Instant::now()),
+            Some(Action::LockInput(_) | Action::Refused) => self.refused = Some(Instant::now()),
             Some(Action::SelectScreen(screen)) => {
                 self.session.select_screen(screen);
                 self.pointer.await_screen(screen, Instant::now());
@@ -1015,10 +1142,22 @@ impl Remote {
     }
 
     /// Tells a user who types, or clicks while viewing, why nothing happens.
-    fn explain_mode(&mut self, ui: &Ui, rect: Rect, free: &dyn Fn(egui::Pos2) -> bool) {
+    fn explain_mode(&mut self, ui: &Ui, rect: Rect, everyone: &Everyone, free: &dyn Fn(egui::Pos2) -> bool) {
         let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
         if self.mode == Mode::Viewing && pressed.is_some_and(free) {
             self.refused = Some(Instant::now());
+        }
+        if let Some(lost) = &mut self.lost {
+            // They go on as if nothing had happened, so it has to stay.
+            if lost.paint(ui, rect, self.refused.take().is_some()) {
+                if lost.age() > BAR_DELAY {
+                    self.bar.introduce(BAR_DELAY);
+                } else {
+                    ui.ctx().request_repaint_after(BAR_DELAY);
+                }
+                return;
+            }
+            self.lost = None;
         }
         if let Some((why, at)) = &self.no_control
             && let Some(left) = PROBLEM_TIME.checked_sub(at.elapsed())
@@ -1037,8 +1176,24 @@ impl Remote {
         ui.ctx().request_repaint_after(left);
         self.bar.introduce(left);
         let doing = if self.mode == Mode::Pointing { "pointing" } else { "viewing" };
-        let text = format!("You are only {doing}. Click the arrow in the bar above to take control.");
+        let text = match other_in_control(everyone).map(people::name) {
+            Some(other) => format!(
+                "You are only {doing}, and {other} has control. Click the arrow in the bar above to ask for it."
+            ),
+            None => format!("You are only {doing}. Click the arrow in the bar above to take control."),
+        };
         paint_hint(ui, rect, self.hint_place(), text);
+    }
+
+    /// Tells the user that somebody has handed over control to them, because that can take a while.
+    fn welcome_control(&mut self, ui: &Ui, rect: Rect) {
+        if self.turn.has_waited
+            && self.controls()
+            && let Some(left) = self.turn.got_it.and_then(|at| GOT_IT_TIME.checked_sub(at.elapsed()))
+        {
+            ui.ctx().request_repaint_after(left);
+            paint_hint(ui, rect, self.hint_place(), format!("You control {} now.", self.name));
+        }
     }
 
     /// Tells the user why there is no sound.
@@ -1082,13 +1237,16 @@ impl Remote {
     }
 }
 
-/// Why the user does not have control.
-fn explain(why: &NoControl) -> String {
+/// Why the user does not have control. `other` is who has it.
+fn explain(why: &NoControl, other: Option<&str>) -> String {
+    let other = other.unwrap_or("Whoever controls this computer");
     match why {
-        NoControl::Declined => "Whoever controls this computer has said \"not now\".".into(),
-        NoControl::NoAnswer => "Whoever controls this computer did not answer.".into(),
-        NoControl::TakenOver { by } => format!("{by} has taken over control, because you did not answer."),
-        NoControl::Given { to } => format!("{to} has control now."),
+        NoControl::Declined => format!("{other} has said \"not now\"."),
+        NoControl::NoAnswer => format!("{other} did not answer."),
+        NoControl::TakenOver { by } => {
+            format!("{} has taken over control, because you did not answer.", people::short(by))
+        }
+        NoControl::Given { to } => format!("{} has control now.", people::short(to)),
         NoControl::TooSoon { seconds: 1 } => "You can ask for control again in a second.".into(),
         NoControl::TooSoon { seconds } => format!("You can ask for control again in {seconds} seconds."),
     }

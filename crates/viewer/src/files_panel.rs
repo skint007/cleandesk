@@ -11,8 +11,8 @@ use crate::files::{Files, Status, Transfer};
 
 const ROW: f32 = 30.0;
 
-/// Returns whether the user wants to close it.
-pub(crate) fn show(ui: &mut Ui, files: &Files, frame: &eframe::Frame) -> bool {
+/// `may_send` is whether the user has control. Returns whether they want to close it.
+pub(crate) fn show(ui: &mut Ui, files: &Files, may_send: bool, frame: &eframe::Frame) -> bool {
     let view = files.view();
     let mut close = false;
     ui.add_space(6.0);
@@ -45,7 +45,7 @@ pub(crate) fn show(ui: &mut Ui, files: &Files, frame: &eframe::Frame) -> bool {
     let transfers_height = ui.available_height() * 0.4;
     egui::Panel::bottom("transfers").show(ui, |ui| {
         ui.add_space(6.0);
-        show_sending(ui, files, &view.listing, view.choosing, frame);
+        show_sending(ui, files, &view.listing, view.choosing, may_send, frame);
         show_transfers(ui, files, &view.transfers, transfers_height);
         ui.add_space(6.0);
     });
@@ -91,15 +91,29 @@ fn show_entry(ui: &mut Ui, files: &Files, listing: &Listing, entry: &Entry) {
     });
 }
 
-fn show_sending(ui: &mut Ui, files: &Files, listing: &Listing, choosing: bool, frame: &eframe::Frame) {
+fn show_sending(
+    ui: &mut Ui,
+    files: &Files,
+    listing: &Listing,
+    choosing: bool,
+    may_send: bool,
+    frame: &eframe::Frame,
+) {
     // Not into the list of drives, and not before a folder is shown.
-    ui.add_enabled_ui(!listing.path.is_empty() && !choosing, |ui| {
+    ui.add_enabled_ui(may_send && !listing.path.is_empty() && !choosing, |ui| {
         ui.horizontal(|ui| {
             let dialog = || rfd::AsyncFileDialog::new().set_parent(frame);
-            if ui.button("Send files here").clicked() {
+            let button = |ui: &mut Ui, text| {
+                let button = ui.button(text);
+                if may_send {
+                    return button;
+                }
+                button.on_disabled_hover_text("Only whoever controls this computer can send files there.")
+            };
+            if button(ui, "Send files here").clicked() {
                 files.choose(paths(dialog().pick_files()), listing.path.clone());
             }
-            if ui.button("Send a folder here").clicked() {
+            if button(ui, "Send a folder here").clicked() {
                 files.choose(paths(dialog().pick_folders()), listing.path.clone());
             }
         });
