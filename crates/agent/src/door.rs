@@ -516,6 +516,9 @@ mod tests {
         let test = async {
             let mut status = door.status();
             status.wait_for(|status| status.unsaved).await.unwrap();
+            // Until only time is left as a reason to try again.
+            tokio::time::sleep(TRY_AGAIN / 2).await;
+            assert!(status.borrow().unsaved);
             std::fs::remove_dir(&path).unwrap();
             status.wait_for(|status| !status.unsaved).await.unwrap();
         };
@@ -561,16 +564,20 @@ mod tests {
 
     #[test]
     fn enrolling_again_at_the_same_moment_loses_nothing() {
-        for _ in 0..50 {
-            let home = Home::new(false);
-            let path = home.folder.path().join("agent.json");
-            let new = Config { id: "new".into(), ..home.saved() };
-            std::thread::scope(|scope| {
-                scope.spawn(|| new.enrol(&path).unwrap());
-                scope.spawn(|| home.choose(Ask));
-            });
-            assert_eq!((home.saved().id.as_str(), home.saved().ask_first), ("new", true));
-        }
+        let home = Home::new(false);
+        let path = home.folder.path().join("agent.json");
+        let new = Config { id: "new".into(), ..home.saved() };
+        std::thread::scope(|scope| {
+            let other = Config::lock(&path).unwrap();
+            scope.spawn(|| new.enrol(&path).unwrap());
+            scope.spawn(|| home.choose(Ask));
+            std::thread::sleep(Duration::from_millis(200));
+            // Both wait for whoever is changing it.
+            let saved = home.saved();
+            drop(other);
+            assert_eq!((saved.id.as_str(), saved.ask_first), ("old", false));
+        });
+        assert_eq!((home.saved().id.as_str(), home.saved().ask_first), ("new", true));
     }
 
     #[test]
