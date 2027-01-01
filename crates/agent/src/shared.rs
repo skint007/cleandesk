@@ -42,6 +42,8 @@ pub(crate) enum Action {
     /// A position in the last list of screens that this session got.
     SelectScreen(usize),
     LockInput(bool),
+    /// They want to lock it, but cannot now, and why.
+    RefuseLock(&'static str),
 }
 
 /// What one session has of the desktop.
@@ -82,7 +84,7 @@ impl Seat {
     }
 
     /// Everything that only one person can do at a time goes through here, and nowhere else. So this is the place to
-    /// decide who may.
+    /// decide who may. [`Self::make_way`] and [`Self::leave`] only let go of things.
     pub async fn control(&mut self, action: Action) {
         match action {
             Action::Input(event) => self.held.pass_on(event, &self.desktop.input).await,
@@ -94,6 +96,7 @@ impl Seat {
                 self.screens.select(position);
             }
             Action::LockInput(lock) => self.lock.set(lock),
+            Action::RefuseLock(reason) => _ = self.lock.refuse(reason).await,
         }
     }
 
@@ -102,18 +105,13 @@ impl Seat {
         self.marks.send(mark);
     }
 
-    /// Unlocks the keyboard and mouse there, and says why they cannot be locked now.
-    pub async fn refuse_lock(&self, reason: &str) -> bool {
-        self.lock.refuse(reason).await
-    }
-
     /// Lets go of everything, so that whoever is at the computer can see and answer a question. `reason` is why they
     /// cannot be locked out now. Returns `false` if their keyboard and mouse stay locked.
     pub async fn make_way(&mut self, reason: &str) -> bool {
         let_go(&mut self.held, &self.desktop.input).await;
         self.marks.send(Mark::Pointer { at: None, color: MarkColor::default() });
         self.marks.send(Mark::Clear);
-        if self.lock.is_wanted() { self.refuse_lock(reason).await } else { self.lock.end().await }
+        if self.lock.is_wanted() { self.lock.refuse(reason).await } else { self.lock.end().await }
     }
 
     /// Waits for something to tell the viewer. `None` once the desktop has ended by itself, for example because someone

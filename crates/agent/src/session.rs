@@ -158,7 +158,7 @@ async fn session(
                         }
                     }
                     Some(ViewerToAgent::LockInput(true)) if is_asking || is_calling => {
-                        seat.refuse_lock(CALL).await;
+                        seat.control(Action::RefuseLock(CALL)).await;
                     }
                     Some(ViewerToAgent::LockInput(lock)) => seat.control(Action::LockInput(lock)).await,
                     Some(ViewerToAgent::Call(request)) => call.request(request),
