@@ -431,6 +431,8 @@ impl Notice {
             } else {
                 let before = SelectObject(dc, self.font);
                 SetTextColor(dc, self.colors().text);
+                area.left += self.scale(10);
+                area.right -= self.scale(10);
                 // In the middle. Windows itself only does that with a single line.
                 let height = area.bottom - area.top;
                 area.top += (height - self.measure_note(area.right - area.left)).max(0) / 2;
