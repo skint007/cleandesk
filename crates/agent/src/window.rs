@@ -5,6 +5,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+#[cfg(windows)]
+use cleandesk_chat::alt_numbers::{AltNumbers, Typed};
 use cleandesk_proto::{CONTROL_LIMIT, read_msg, write_msg};
 use eframe::egui::{self, Context, IconData, ViewportCommand};
 use serde::{Serialize, de::DeserializeOwned};
@@ -227,6 +229,27 @@ pub(crate) async fn listen<T: DeserializeOwned>(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     std::process::exit(0);
+}
+
+/// Shows `typed` what winit does not know, see [`cleandesk_chat::alt_numbers`].
+#[cfg(windows)]
+pub(crate) fn with_alt_numbers(
+    prepare: eframe::EventLoopBuilderHook,
+    typed: Typed,
+) -> eframe::EventLoopBuilderHook {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    Box::new(move |builder| {
+        prepare(builder);
+        let mut numbers = AltNumbers::default();
+        builder.with_msg_hook(move |message| {
+            // SAFETY: winit passes the message that it has just got from Windows.
+            let message = unsafe { &*message.cast::<MSG>() };
+            let character = numbers.hear(message.hwnd as isize, message.message, message.wParam);
+            character.map(|character| typed.add(character)).is_some()
+        });
+    })
 }
 
 /// What the system has to know before there is a window.

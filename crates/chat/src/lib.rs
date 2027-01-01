@@ -1,5 +1,6 @@
 //! The chat of a session, as far as it is the same at both computers: what was written, how fast, and how it looks.
 
+pub mod alt_numbers;
 mod panel;
 
 use std::collections::VecDeque;
