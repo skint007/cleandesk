@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use cleandesk_audio::Volume;
-use cleandesk_chat::{History, Message, Pace, State};
+use cleandesk_chat::{History, Message, Paces, State};
 use cleandesk_proto::net::{self, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, ControlRequest, ControlWish, Cursor,
@@ -265,7 +265,7 @@ impl Session {
     pub fn send_chat(&self, text: ChatText) {
         let id = self.written.get();
         self.written.set(id.wrapping_add(1));
-        self.chat().add(Message { id, own: true, text: text.clone(), state: State::Sent });
+        self.chat().add(Message { id, own: true, by: None, text: text.clone(), state: State::Sent });
         let _ = self.messages.send(ViewerToAgent::Chat { id, text });
     }
 
@@ -489,7 +489,7 @@ async fn run(
         }
     });
 
-    let mut pace = Pace::receiving();
+    let mut paces = Paces::default();
     let mut no_control = None;
     let read_loop = async {
         loop {
@@ -529,11 +529,26 @@ async fn run(
                     wake();
                     continue;
                 }
-                AgentToViewer::Chat { text, .. } => {
-                    if !text.is_empty() && pace.take(Instant::now()) {
-                        lock(chat).add(Message { id: 0, own: false, text, state: State::Shown });
-                        wake();
+                AgentToViewer::Chat { mut by, text } => {
+                    if let Some(person) = &mut by {
+                        person.name = shortened(std::mem::take(&mut person.name));
+                        person.viewer = person.viewer.take().map(shortened);
                     }
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if paces.take(by.as_ref().map(|person| person.number), Instant::now()) {
+                        lock(chat).add(Message { id: 0, own: false, by, text, state: State::Shown });
+                    } else {
+                        // Many can come at once after the connection was stuck. Nothing gets lost in silence.
+                        lock(chat).miss(1);
+                    }
+                    wake();
+                    continue;
+                }
+                AgentToViewer::ChatMissed(count) => {
+                    lock(chat).miss(count);
+                    wake();
                     continue;
                 }
                 AgentToViewer::ChatAnswer { id, problem } => {

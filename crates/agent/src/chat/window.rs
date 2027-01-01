@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use cleandesk_chat::{History, Message, Panel};
-use cleandesk_proto::{ChatText, read_msg};
+use cleandesk_proto::{ChatText, Participant, read_msg};
 use eframe::egui::{self, Context, UserAttentionType, ViewportBuilder, ViewportCommand};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -17,11 +17,11 @@ use crate::window;
 /// The first message to the window.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Start {
-    /// The name of who is connected.
-    pub viewer: String,
+    /// Who is connected.
+    pub people: Vec<Participant>,
     /// Whether someone has asked for the window. Otherwise it must not take the keyboard away.
     pub front: bool,
-    /// What was written before, also what nobody has seen yet.
+    /// What was written since the last one of them came, also what nobody has seen yet.
     pub history: Vec<Message>,
 }
 
@@ -31,6 +31,12 @@ pub(crate) const START_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ToWindow {
     Show(Message),
+    /// Others are connected now. If somebody has come, nothing of what is there may stay except for the messages with
+    /// these numbers, because they can see this window too.
+    People {
+        people: Vec<Participant>,
+        keep: Option<Vec<u32>>,
+    },
     /// Someone wants to see the window that is already open.
     Front,
 }
@@ -59,7 +65,7 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
     runtime.spawn(window::listen(input, inbox_tx, context.clone()));
 
     let mut viewport = ViewportBuilder::default()
-        .with_title(format!("Chat with {}", start.viewer))
+        .with_title(title(&start.people))
         .with_app_id("dev.skint007.cleandesk")
         .with_inner_size([360.0, 440.0])
         .with_min_inner_size([260.0, 240.0])
@@ -93,9 +99,15 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
                 window::style(&cc.egui_ctx);
                 let _ = context.set(cc.egui_ctx.clone());
                 let _ = said.send(FromWindow::Ready);
-                let (viewer, history) = (start.viewer, History::default());
-                let mut app =
-                    App { viewer, history, panel: Panel::default(), inbox, said, raised: !start.front };
+                let mut app = App {
+                    people: start.people,
+                    history: History::default(),
+                    is_cut: false,
+                    panel: Panel::default(),
+                    inbox,
+                    said,
+                    raised: !start.front,
+                };
                 for message in start.history {
                     app.add(message);
                 }
@@ -113,9 +125,20 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
     std::process::exit(0);
 }
 
+/// Names can have a comma, so this is only for the title.
+fn names(people: &[Participant]) -> String {
+    people.iter().map(cleandesk_chat::name_of).collect::<Vec<_>>().join(", ")
+}
+
+fn title(people: &[Participant]) -> String {
+    format!("Chat with {}", names(people))
+}
+
 struct App {
-    viewer: String,
+    people: Vec<Participant>,
     history: History,
+    /// Something was there that somebody who came later must not read.
+    is_cut: bool,
     panel: Panel,
     inbox: Receiver<ToWindow>,
     said: mpsc::UnboundedSender<FromWindow>,
@@ -143,6 +166,15 @@ impl eframe::App for App {
                     new |= !message.own;
                     self.add(message);
                 }
+                ToWindow::People { people, keep } => {
+                    self.people = people;
+                    ctx.send_viewport_cmd(ViewportCommand::Title(title(&self.people)));
+                    if let Some(keep) = keep {
+                        let before = self.history.iter().count();
+                        self.history.keep(&keep);
+                        self.is_cut |= self.history.iter().count() < before;
+                    }
+                }
                 ToWindow::Front => {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -162,13 +194,24 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let sent = egui::CentralPanel::default()
-            .show(ui, |ui| self.panel.show(ui, &self.viewer, &self.history, true))
-            .inner;
+        let hint = if self.is_cut {
+            Some(
+                "Somebody else has connected, and could read here what was written before. So it is gone."
+                    .into(),
+            )
+        } else if self.history.iter().next().is_none() {
+            let to = names(&self.people);
+            Some(format!("Write to {to}. The chat is gone when nobody is connected any more."))
+        } else {
+            None
+        };
+        // Nobody but us is at the computer.
+        let show = |ui: &mut egui::Ui| self.panel.show(ui, hint.as_deref(), "", &self.history, true);
+        let sent = egui::CentralPanel::default().show(ui, show).inner;
         if let Some(text) = sent {
             let _ = self.said.send(FromWindow::Wrote(text.clone()));
             let state = cleandesk_chat::State::Shown;
-            self.history.add(Message { id: 0, own: true, text, state });
+            self.history.add(Message { id: 0, own: true, by: None, text, state });
             ui.ctx().request_repaint();
         }
     }

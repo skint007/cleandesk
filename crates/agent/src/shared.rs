@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::Result;
 use cleandesk_proto::{
-    AgentToViewer, ControlWish, Cursor, Everyone, InputEvent, Mark, MarkColor, MouseButton, PersonId, Point,
-    keys,
+    AgentToViewer, ControlWish, Cursor, Everyone, InputEvent, Mark, MarkColor, MouseButton, Participant,
+    PersonId, Point, keys,
 };
 use tokio::sync::{MutexGuard, mpsc, watch};
 use tokio::time::Instant;
@@ -74,6 +74,11 @@ impl SharedDesktop {
     /// Whether the session with this number may do that now. Fails with the reason.
     pub fn may(&self, number: u64, what: Right) -> Result<(), &'static str> {
         self.control.borrow().may(number, what)
+    }
+
+    /// For those who have to know when something changes.
+    pub fn follow(&self) -> watch::Receiver<Control> {
+        self.control.subscribe()
     }
 
     /// Tells everybody if something is different after that.
@@ -277,9 +282,19 @@ impl Seat {
         drop(self.open.hands(&self.shared.control).await);
     }
 
-    /// Whether they have a call, or are about to.
-    pub fn calls(&self, is_on: bool) {
-        self.shared.change(|control| control.set_call(self.number, is_on));
+    /// Whether they have a call, or are about to. Returns `false` if they want one and somebody else has it.
+    pub fn calls(&self, is_on: bool) -> bool {
+        self.shared.change(|control| control.set_call(self.number, is_on))
+    }
+
+    /// Whether somebody else has a call, or is about to have one.
+    pub fn others_call(&self) -> bool {
+        self.shared.control.borrow().others_call(self.number)
+    }
+
+    /// What the others see of them.
+    pub fn participant(&self) -> Option<Participant> {
+        self.shared.control.borrow().participant(self.number)
     }
 
     /// Everybody has marks of their own.

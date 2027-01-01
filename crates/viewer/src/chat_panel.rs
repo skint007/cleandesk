@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use cleandesk_chat::Panel;
+use cleandesk_chat::{Panel, State, author, origin};
 use eframe::egui::{
     self, Align, Color32, Event, FontId, Layout, Pos2, Rect, RichText, Ui, UserAttentionType,
     ViewportCommand, vec2,
@@ -29,7 +29,8 @@ pub(crate) struct ChatPanel {
     /// How many of the messages the user has seen, and how many were announced.
     seen: u64,
     announced: u64,
-    preview: Option<(Instant, String)>,
+    /// Since when it is there, who has written it, and the beginning of it.
+    preview: Option<(Instant, Option<String>, String)>,
 }
 
 impl ChatPanel {
@@ -69,13 +70,19 @@ impl ChatPanel {
         }
         if !self.open
             && let Some(message) = chat.iter().rev().find(|message| !message.own)
+            && !matches!(message.state, State::Missed(_))
         {
             let words: Vec<_> = message.text.as_str().split_whitespace().collect();
             let mut text: String = words.join(" ");
             if let Some((end, _)) = text.char_indices().nth(PREVIEW) {
                 text.replace_range(end.., "…");
             }
-            self.preview = Some((Instant::now(), text));
+            let by = message.by.as_ref().map(|_| author(message, ""));
+            // In a line of its own, which the text cannot have here.
+            if let Some(origin) = message.by.as_ref().and_then(origin) {
+                text = format!("{origin}\n{text}");
+            }
+            self.preview = Some((Instant::now(), by, text));
         }
     }
 
@@ -101,7 +108,21 @@ impl ChatPanel {
             });
             ui.add_space(4.0);
             // Not held while sending, which needs it too.
-            let sent = self.panel.show(ui, name, &session.chat(), self.typing);
+            let others = session.everyone().people.len() > 1;
+            let sent = {
+                let chat = session.chat();
+                let hint = match (chat.iter().next().is_none(), others) {
+                    (false, _) => None,
+                    (true, false) => {
+                        Some(format!("Write to {name}. The chat is gone when the session ends."))
+                    }
+                    (true, true) => Some(format!(
+                        "Everybody who is connected can read this, and whoever is at {name}. You do not see what was \
+                         written before you came."
+                    )),
+                };
+                self.panel.show(ui, hint.as_deref(), &format!("At the computer ({name})"), &chat, self.typing)
+            };
             if let Some(text) = sent {
                 session.send_chat(text);
                 ui.ctx().request_repaint();
@@ -130,7 +151,7 @@ impl ChatPanel {
     /// Shows the beginning of a new message over the picture for a moment. Clicks go through it to the other
     /// computer, because it can appear just when the user is about to click there.
     pub fn paint_preview(&mut self, ui: &Ui, picture: Rect, name: &str) {
-        let Some((since, text)) = &self.preview else { return };
+        let Some((since, by, text)) = &self.preview else { return };
         let Some(left) = PREVIEW_TIME.checked_sub(since.elapsed()) else {
             self.preview = None;
             return;
@@ -138,7 +159,12 @@ impl ChatPanel {
         ui.ctx().request_repaint_after(left);
         let width = (picture.width() - 48.0).min(320.0);
         let painter = ui.painter();
-        let title = painter.layout(format!("Message from {name}"), medium(14.0), Color32::WHITE, width);
+        let title = match by {
+            // Their name can be anything, also that of the computer.
+            Some(by) => format!("{by} writes to everybody"),
+            None => format!("Message from {name}"),
+        };
+        let title = painter.layout(title, medium(14.0), Color32::WHITE, width);
         let text = painter.layout(text.clone(), FontId::proportional(14.0), Color32::from_gray(215), width);
         let size = vec2(title.size().x.max(text.size().x), title.size().y + 4.0 + text.size().y);
         let area = Rect::from_min_size(picture.max - size - vec2(24.0, 24.0), size);
