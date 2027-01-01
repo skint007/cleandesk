@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cleandesk_proto::net::{self, VersionMismatch, read_live, spawn_writer, tailnet_ip};
+use cleandesk_proto::net::{self, VersionMismatch, read_live, spawn_writer};
 use cleandesk_proto::{
     Access, AgentToServer, CONTROL_LIMIT, DIRECTORY_VERSION, Login, LoginReply, PersonId, SESSION_VERSION,
     Secret, ServerToAgent,
@@ -58,7 +58,7 @@ pub(crate) struct Agent {
     offers: Mutex<Vec<Offer>>,
     /// Name of the connected viewer. Only one can connect at a time.
     pub active: Mutex<Option<String>>,
-    pub door: Door,
+    pub door: Arc<Door>,
     /// Counts them.
     sessions: AtomicU64,
     /// The session that someone at the computer wants to end.
@@ -132,6 +132,12 @@ impl Agent {
         if tokio::time::timeout(Duration::from_secs(5), end).await.is_err() {
             warn!("the session does not end, quitting anyway");
         }
+        // Ending now would undo what someone has just chosen.
+        let door = self.door.clone();
+        let saved = tokio::task::spawn_blocking(move || door.settle().is_some());
+        if !matches!(tokio::time::timeout(Duration::from_secs(5), saved).await, Ok(Ok(true))) {
+            warn!("the last choice could not be saved, quitting anyway");
+        }
         // For the icon.
         tokio::time::sleep(Duration::from_millis(300)).await;
         true
@@ -165,15 +171,15 @@ pub async fn enroll(server: &str, code: Secret, name: String, access: Access) ->
     }
 }
 
-/// Runs until someone at the computer quits. `path` is where the configuration comes from.
-pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: Backend) -> Result<()> {
-    let mut address = listener.local_addr()?;
-    if address.ip().is_unspecified() {
-        // Listening on every address, but viewers need one they can use.
-        address.set_ip(tailnet_ip().context("Tailscale is not running; use --bind with a specific address")?);
-    }
-    let address = address.to_string();
-    let door = Door::new(config, path, backend.has_viewer());
+/// Runs until someone at the computer quits. `path` is where the configuration comes from. `listener` can take its time,
+/// for example until Tailscale is connected. Whoever is at the computer can already see the icon and choose meanwhile.
+pub async fn run(
+    config: Config,
+    path: PathBuf,
+    listener: impl Future<Output = TcpListener>,
+    backend: Backend,
+) -> Result<()> {
+    let door = Arc::new(Door::new(config, path, backend.has_viewer()));
     let (choices_tx, mut choices) = mpsc::unbounded_channel();
     backend.show_tray(Tray { status: door.status(), choices: choices_tx });
     let agent = Arc::new(Agent {
@@ -209,13 +215,29 @@ pub async fn run(config: Config, path: PathBuf, listener: TcpListener, backend: 
         std::future::pending().await
     };
     tokio::spawn(update::stay_current(agent.clone()));
-    let sessions = net::listen(listener, SESSION_VERSION, {
-        let agent = agent.clone();
-        move |first, halves, place| session::serve(agent.clone(), first, halves, place)
-    });
+    let serve = async {
+        let listener = listener.await;
+        let bound = listener.local_addr()?;
+        // Viewers need an address they can use, also if we listen on every one.
+        let address = loop {
+            match net::reachable(bound) {
+                Some(address) => break address.to_string(),
+                None => warn!("Tailscale is not running; retrying in 5s"),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        let sessions = net::listen(listener, SESSION_VERSION, {
+            let agent = agent.clone();
+            move |first, halves, place| session::serve(agent.clone(), first, halves, place)
+        });
+        tokio::select! {
+            never = sessions => Ok(never),
+            () = stay_connected(&agent, &address) => unreachable!("reconnects forever"),
+        }
+    };
     tokio::select! {
-        never = sessions => match never {},
-        () = stay_connected(&agent, &address) => unreachable!("reconnects forever"),
+        result = serve => result.map(|never| match never {}),
+        never = agent.door.keep() => match never {},
         () = choose => unreachable!("never ends"),
         () = quit.notified() => {
             info!("someone here has quit CleanDesk");
@@ -243,11 +265,11 @@ async fn stay_connected(agent: &Agent, address: &str) {
 async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::Infallible> {
     let config = agent.door.config();
     let login = Login::Agent {
-        id: config.id,
-        key: config.key,
+        id: config.id.clone(),
+        key: config.key.clone(),
         os: os_name(),
         address: address.to_owned(),
-        locked: config.ask_first,
+        locked: agent.door.is_locked(),
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let (reply, (mut reader, writer)) = net::ask(&config.server, DIRECTORY_VERSION, &login).await?;
@@ -263,7 +285,7 @@ async fn serve_directory(agent: &Agent, address: &str) -> Result<std::convert::I
     update::OTHER_PROTOCOL.store(false, Ordering::Relaxed);
     loop {
         match read_live(&mut reader, CONTROL_LIMIT).await? {
-            ServerToAgent::Ping => agent.door.try_again(),
+            ServerToAgent::Ping => {}
             ServerToAgent::Access(access) => agent.door.server_says(access),
             ServerToAgent::AskAgain(people) => {
                 agent.door.ask_again(|person| people.contains(&person.id));
@@ -300,4 +322,40 @@ fn os_name() -> String {
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use desktop::{Answer, OwnKeyboard, OwnPhone};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn whoever_is_there_can_choose_before_tailscale_is_connected() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("agent.json");
+        let config = Config {
+            server: "127.0.0.1:1".into(),
+            id: "pc".into(),
+            key: Secret::generate(),
+            ask_first: false,
+            always_allowed: Vec::new(),
+        };
+        config.save(&path).unwrap();
+        let (tray, mut trays) = mpsc::unbounded_channel();
+        let input = mpsc::unbounded_channel().0;
+        let (keyboard, phone) = (OwnKeyboard::default(), OwnPhone::default());
+        let backend = Backend::TestPattern { answer: Answer::No, input, tray, keyboard, phone };
+        let agent = tokio::spawn(run(config, path.clone(), std::future::pending(), backend));
+        let test = async {
+            let tray = trays.recv().await.unwrap();
+            tray.choices.send(Choice::Access(Access::Ask)).unwrap();
+            // Right after that, so it may still be being saved.
+            tray.choices.send(Choice::Quit).unwrap();
+            agent.await.unwrap().unwrap();
+            assert!(tray.status.borrow().locked && tray.status.borrow().closing);
+        };
+        tokio::time::timeout(Duration::from_secs(20), test).await.unwrap();
+        assert!(Config::load(&path).unwrap().ask_first);
+    }
 }

@@ -244,9 +244,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Run { bind, port, test_pattern, .. } => {
             info!("this is CleanDesk {}", env!("CARGO_PKG_VERSION"));
             let config = Config::load(&path)?;
-            let listener = listen(bind, port).await;
             let backend = if test_pattern { test_backend() } else { Backend::Native };
-            cleandesk_agent::run(config, path, listener, backend).await?;
+            cleandesk_agent::run(config, path, listen(bind, port), backend).await?;
             leave().await?;
         }
         #[cfg(windows)]
@@ -296,14 +295,8 @@ async fn enroll(
     if path == Config::default_path()? {
         cleandesk_agent::service::prepare_data_dir()?;
     }
-    let mut config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
-    // What someone here has chosen stays.
-    config.ask_first = match Config::load(path) {
-        Ok(before) => before.ask_first,
-        // It is there but damaged, so nobody knows. Being asked too often does no harm.
-        Err(_) => path.exists(),
-    };
-    config.save(path)?;
+    let config = cleandesk_agent::enroll(&server, Secret::from(code), name, access).await?;
+    config.enrol(path)?;
     println!("Added to the directory.");
     Ok(())
 }

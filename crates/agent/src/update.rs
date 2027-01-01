@@ -20,6 +20,7 @@ use cleandesk_update::{
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
+use crate::door::Door;
 use crate::{Agent, Config, lock};
 
 const NAME: &str = "cleandesk-agent";
@@ -63,6 +64,9 @@ pub(crate) static SERVICE_RUNS: AtomicBool = AtomicBool::new(false);
 
 /// This program, as it was when we started. The path would be lost once it is replaced.
 static PROGRAM: OnceLock<Program> = OnceLock::new();
+
+/// Has to save what was chosen before we continue as another program. Not set for the service.
+static DOOR: OnceLock<Arc<Door>> = OnceLock::new();
 
 struct Program {
     path: PathBuf,
@@ -244,6 +248,7 @@ fn config_among(args: &[String]) -> Option<PathBuf> {
 /// Runs for as long as the agent does.
 pub(crate) async fn stay_current(agent: Arc<Agent>) {
     let Some(program) = PROGRAM.get() else { return };
+    let _ = DOOR.set(agent.door.clone());
     #[cfg(target_os = "linux")]
     tokio::spawn(replaced::follow(agent.clone()));
     let state = State::load(&program.state);
@@ -322,6 +327,11 @@ fn go_back(program: &Program, reason: &str) -> bool {
     let _changing = lock(&CHANGING);
     let mut state = State::load(&program.state);
     let Some(trial) = state.trial.as_mut().filter(|trial| trial.version == current()) else { return false };
+    if DOOR.get().is_some_and(|door| door.settle().is_none()) {
+        // Otherwise people could get in who would have been asked about.
+        error!("not going back to the version before yet, because what was chosen here cannot be saved");
+        return true;
+    }
     error!("going back to the version before {}, because {reason}", current());
     let old = trial.old.clone();
     // The old version makes sense of this when it starts. It still has to come back if this cannot be saved.
@@ -337,6 +347,15 @@ fn go_back(program: &Program, reason: &str) -> bool {
 
 /// Continues as the program that is there now.
 fn restart(program: &Program) -> ! {
+    // Someone can have chosen something since the last look, and it may be just being saved. Kept until we are gone.
+    let _saved = DOOR.get().map(|door| {
+        loop {
+            match door.settle() {
+                Some(saved) => break saved,
+                None => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+    });
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -371,7 +390,7 @@ pub(crate) fn repair(program: &Path) {
 }
 
 async fn check(agent: &Agent, program: &Program) -> Result<()> {
-    let source = Source::new(agent.door.config().server);
+    let source = Source::new(agent.door.config().server.clone());
     let Some(release) = source.latest().await? else { return Ok(()) };
     if release.version > current() {
         let other_protocol = OTHER_PROTOCOL.load(Ordering::Relaxed);
@@ -441,10 +460,11 @@ async fn install(
     Ok(true)
 }
 
-/// Returns `false` if someone is connected, or about to be, or has quit the agent.
+/// Returns `false` if someone is connected, or about to be, or has quit the agent, or if what was chosen here cannot be
+/// saved, because then it would be lost.
 fn take_over(agent: &Agent, program: &Program, unit: &Path, new: &Path, version: &Version) -> Result<bool> {
     let active = lock(&agent.active);
-    if active.is_some() || agent.is_expecting() || agent.door.is_closed() {
+    if active.is_some() || agent.is_expecting() || agent.door.is_closed() || agent.door.settle().is_none() {
         return Ok(false);
     }
     let _changing = lock(&CHANGING);
@@ -690,7 +710,12 @@ mod replaced {
             {
                 // Held so that nobody can connect in between.
                 let active = lock(&agent.active);
-                if active.is_none() && !agent.is_expecting() && !agent.door.is_closed() {
+                if active.is_none()
+                    && !agent.is_expecting()
+                    && !agent.door.is_closed()
+                    // Otherwise what was chosen here would be lost.
+                    && agent.door.settle().is_some()
+                {
                     info!("continuing as the updated program");
                     restart(program);
                 }
