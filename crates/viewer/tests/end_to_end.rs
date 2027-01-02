@@ -1774,7 +1774,8 @@ async fn an_answer_to_an_old_request_does_not_count_for_a_new_one() {
         };
         asks.control(ControlWish::Take);
         let number = request(&guest).await;
-        assert!(matches!(asks.standing(), Standing::Waits(_)));
+        // Everyone hears it over their own connection, so the guest can know it first.
+        until("their own request", || matches!(asks.standing(), Standing::Waits(_))).await;
         // All at the same moment: a no, somebody who cancels and asks again, and control that gets free.
         guest.control(ControlWish::Answer { request: number, hand_over: false });
         guest.control(ControlWish::GiveUp);
