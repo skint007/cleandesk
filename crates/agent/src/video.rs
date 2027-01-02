@@ -10,6 +10,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::desktop::{Frame, Frames};
 use crate::flow::Flow;
+#[cfg(windows)]
+use crate::manners::Manners;
 
 const BITRATE: u32 = 12_000_000;
 const MAX_FPS: f32 = 60.0;
@@ -27,9 +29,19 @@ pub(crate) fn spawn(
 ) -> oneshot::Receiver<Result<()>> {
     let (done_tx, done) = oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
-    std::thread::spawn(move || {
-        let _ = done_tx.send(encode_loop(&runtime, frames, &flow, &tx));
+    #[cfg(windows)]
+    let manners = Arc::new(Manners::new());
+    #[cfg(windows)]
+    let (own, watcher) = (manners.clone(), runtime.clone());
+    let made_one = move || {
+        #[cfg(windows)]
+        own.made_one();
+    };
+    let _thread = std::thread::spawn(move || {
+        let _ = done_tx.send(encode_loop(&runtime, frames, &flow, &tx, made_one));
     });
+    #[cfg(windows)]
+    watcher.spawn(async move { manners.keep_going(&_thread).await });
     done
 }
 
@@ -44,6 +56,7 @@ fn encode_loop(
     mut frames: Frames,
     flow: &Flow,
     tx: &mpsc::Sender<AgentToViewer>,
+    made_one: impl Fn(),
 ) -> Result<()> {
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(BITRATE))
@@ -90,6 +103,7 @@ fn encode_loop(
             .encode_at(picture, openh264::Timestamp::from_millis(elapsed))
             .context("encoding the screen")?
             .to_vec();
+        made_one();
         if data.is_empty() {
             // Skipped. Make sure this picture is tried again even if nothing else changes.
             refinements_left = refinements_left.max(1);

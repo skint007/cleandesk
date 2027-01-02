@@ -57,6 +57,11 @@ pub(crate) enum FromWindow {
 
 pub(crate) type Window = window::Window<ToWindow, FromWindow>;
 
+/// What the system calls the window. It is not written anywhere.
+pub(crate) fn title(viewer: &str) -> String {
+    format!("Call with {viewer}")
+}
+
 /// How often to look whether everything is as it should be.
 const LOOK: Duration = Duration::from_millis(200);
 /// If the window was not seen for this long, it is hidden. Also how long the microphone stays on if this process gets
@@ -158,7 +163,7 @@ pub fn run(runtime: &Runtime) -> Result<std::convert::Infallible> {
     });
 
     let mut viewport = ViewportBuilder::default()
-        .with_title(format!("Call with {}", start.viewer))
+        .with_title(title(&start.viewer))
         .with_app_id("dev.skint007.cleandesk")
         .with_inner_size(SIZE)
         .with_resizable(false)

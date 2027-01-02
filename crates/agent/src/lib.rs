@@ -12,6 +12,8 @@ mod flow;
 #[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
+mod manners;
+#[cfg(windows)]
 pub mod service;
 mod session;
 #[cfg(target_os = "linux")]

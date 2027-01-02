@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::native::wide;
 use super::tray::{Choice, Entry, PROGRAM, Status, Tray};
 use super::windows_notice::{dpi_aware, prefers_dark};
-use crate::lock;
+use crate::{call, lock};
 
 /// From the taskbar, about the pointer on our icon.
 const WM_ICON: u32 = WM_APP + 1;
@@ -264,8 +264,12 @@ unsafe fn show_menu(window: HWND, status: &Status) -> Option<Choice> {
         GetCursorPos(&mut pointer);
         // Without this, the menu stays open when the user clicks somewhere else.
         SetForegroundWindow(window);
+        // If the window of a call is in the way, the menu opens beside it, so that the way there does not lead across it.
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
-        let chosen = TrackPopupMenuEx(menu, flags, pointer.x, pointer.y, window, null());
+        let call = call_window(status)
+            .map(|area| TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: area });
+        let around = call.as_ref().map_or(null(), |call| &raw const *call);
+        let chosen = TrackPopupMenuEx(menu, flags, pointer.x, pointer.y, window, around);
         // Microsoft's advice. Otherwise, the next menu can close by itself if it is opened right after this one.
         PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
@@ -274,6 +278,20 @@ unsafe fn show_menu(window: HWND, status: &Status) -> Option<Choice> {
             _ => None,
         }
     }
+}
+
+/// Where the window of a call is. It says that the microphone is on, so it stays above everything else, also above a menu.
+fn call_window(status: &Status) -> Option<RECT> {
+    status.connected.iter().filter(|_| status.calling).find_map(|person| {
+        let title = wide(&call::window::title(&person.name));
+        // SAFETY: the title ends with a zero and outlives the call, and Windows writes to the area only during that.
+        // If the window is gone by then, Windows says so.
+        unsafe {
+            let window = FindWindowW(null(), title.as_ptr());
+            let mut area = std::mem::zeroed();
+            (!window.is_null() && GetWindowRect(window, &mut area) != 0).then_some(area)
+        }
+    })
 }
 
 unsafe extern "system" fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
