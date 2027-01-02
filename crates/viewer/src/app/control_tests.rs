@@ -154,7 +154,7 @@ async fn a_request_is_not_answered_by_accident() {
         assert_eq!(test.clicks(), 1);
         test.hear(Some(YOU), &[(7, BEN)], None);
         // With the name that can be trusted.
-        assert!(test.says("Ben wants control") && test.says("Connecting from mallory"));
+        assert!(test.says("Ben wants control") && test.says("From mallory"));
         let yes = test.button(Answer::HandOver(7));
         assert!(test.window.contains(yes));
         // Right away, and again and again. That only makes it take longer.

@@ -138,7 +138,7 @@ impl Status {
                 menu.push(Entry::Separator);
                 for person in people {
                     // Two can have the same name. In a line of its own, because a name can look like both of them.
-                    menu.push(Entry::Text(format!("Connecting from {}", person.viewer)));
+                    menu.push(Entry::Text(format!("From {}", person.viewer)));
                     menu.extend([disconnect(person), call(person)]);
                 }
                 menu.push(Entry::Separator);
@@ -292,13 +292,13 @@ mod tests {
         let expected = [
             Entry::Text("3 people are connected".into()),
             Entry::Separator,
-            Entry::Text("Connecting from Anna's computer".into()),
+            Entry::Text("From Anna's computer".into()),
             action("Disconnect Anna", Some(Choice::Disconnect(7))),
             action("Call Anna", Some(Choice::Call(7))),
-            Entry::Text("Connecting from Ben's computer".into()),
+            Entry::Text("From Ben's computer".into()),
             action("Disconnect Ben", Some(Choice::Disconnect(8))),
             action("Call Ben", Some(Choice::Call(8))),
-            Entry::Text("Connecting from Anna's computer".into()),
+            Entry::Text("From Anna's computer".into()),
             action("Disconnect Anna", Some(Choice::Disconnect(9))),
             action("Call Anna", Some(Choice::Call(9))),
             Entry::Separator,

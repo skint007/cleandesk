@@ -446,7 +446,7 @@ impl App {
                 }
                 Dialog::SetAdmin(person, admin) => {
                     let (question, effect, action) = if *admin {
-                        let effect = "They can connect to every computer and manage the server.";
+                        let effect = "They can connect to every computer, and manage people and the server.";
                         (format!("Make {} an admin?", person.name), effect, "Make admin")
                     } else {
                         let effect =

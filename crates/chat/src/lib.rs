@@ -44,7 +44,7 @@ pub fn name_of(person: &Participant) -> String {
 
 /// The name that can be trusted, if it is another one. Never in the same line, because a name can look like both of them.
 pub fn origin(person: &Participant) -> Option<String> {
-    person.viewer.as_ref().map(|viewer| format!("Connecting from {}", in_one_line(viewer)))
+    person.viewer.as_ref().map(|viewer| format!("From {}", in_one_line(viewer)))
 }
 
 fn in_one_line(name: &str) -> String {

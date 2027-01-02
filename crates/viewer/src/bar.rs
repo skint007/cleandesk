@@ -873,7 +873,7 @@ fn mode_button(ui: &mut Ui, mode: Mode, status: &Status, compact: bool) -> bool 
         ),
         Mode::Controlling if let Some(other) = &other => {
             ask = format!("Ask {other} for control");
-            wait = format!("Waiting for {other} to hand over control");
+            wait = format!("Waiting for {other}");
             (icons::POINTER, if is_asking { "Asking" } else { "Controlling" }, ask.as_str(), wait.as_str())
         }
         Mode::Controlling => (

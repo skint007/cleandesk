@@ -150,6 +150,7 @@ pub(crate) struct Question {
     pub text: String,
     /// The small print, see [`Caller::origin`].
     pub origin: Option<String>,
+    /// A verb, because Windows makes "Declines in 20 seconds" out of it.
     pub no: &'static str,
     pub yes: &'static str,
     /// The viewer must not be able to say yes. Its input is ignored already, and Windows can tell the difference too.

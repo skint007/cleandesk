@@ -103,9 +103,10 @@ fn contents(
     let (title, detail) = match state {
         CallState::Off => return None,
         CallState::Over(reason) => ("The call is over".into(), Some(sentence(reason))),
-        CallState::Asking => {
-            (format!("Calling {name}"), Some("Your mouse and keyboard are paused until they answer.".into()))
-        }
+        CallState::Asking => (
+            format!("Waiting for someone at {name}"),
+            Some("Your mouse and keyboard are paused until they answer.".into()),
+        ),
         CallState::Offered => {
             (format!("Someone at {name} wants to talk"), Some("They will hear your microphone.".into()))
         }
