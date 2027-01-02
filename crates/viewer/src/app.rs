@@ -596,10 +596,10 @@ impl App {
         self.notice = Some(match remote.session.phase() {
             Phase::Ended(reason) => format!("Disconnected from {}: {reason}", remote.name),
             Phase::OtherVersion(mismatch) => {
-                if !mismatch.other_is_older() && self.updates.as_ref().and_then(Updates::news).is_none() {
-                    // Looks for the update right away.
-                    self.updates =
-                        self.settings.as_ref().map(|s| Updates::follow(&s.server, self.wake.clone()));
+                if !mismatch.other_is_older()
+                    && let Some(updates) = &self.updates
+                {
+                    updates.hurry();
                 }
                 versions::about_computer(mismatch, &remote.name, &remote.os)
             }

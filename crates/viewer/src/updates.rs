@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
@@ -12,7 +12,7 @@ use cleandesk_update::{
     Source, Version, ask_version, beside, clean_up, current, may_change, retire, try_out,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
 use tracing::info;
 
@@ -28,6 +28,8 @@ const WINDOW: &str = "CLEANDESK_WINDOW";
 
 /// This program, as it was when we started.
 static PROGRAM: OnceLock<(PathBuf, Identity)> = OnceLock::new();
+/// Whether we could replace it when we started.
+static MAY_CHANGE: OnceLock<bool> = OnceLock::new();
 
 type Identity = (u64, SystemTime);
 
@@ -42,6 +44,7 @@ pub enum News {
 /// Looks for updates until dropped.
 pub struct Updates {
     news: watch::Receiver<Option<News>>,
+    hurry: Arc<Notify>,
     task: AbortHandle,
 }
 
@@ -50,15 +53,16 @@ pub fn enable() {
     if let Ok(program) = std::env::current_exe()
         && let Some(identity) = identity(&program)
     {
+        // Only now, because it writes a file, and two of them at once would be in each other's way.
+        let _ = MAY_CHANGE.set(may_change(&program));
         let _ = PROGRAM.set((program, identity));
     }
 }
 
 /// Whether new versions install themselves. Otherwise something else is in charge, such as a package manager.
 pub fn by_itself() -> bool {
-    PROGRAM.get().is_some_and(|(program, _)| {
-        may_change(program) || cfg!(windows) && program.with_file_name("cleandesk-agent.exe").exists()
-    })
+    let has_agent = |program: &Path| program.with_file_name("cleandesk-agent.exe").exists();
+    MAY_CHANGE.get() == Some(&true) || cfg!(windows) && PROGRAM.get().is_some_and(|(p, _)| has_agent(p))
 }
 
 /// What stays the same when the window starts again as a new version.
@@ -113,6 +117,8 @@ impl Updates {
     pub fn follow(server: &str, wake: Wake) -> Self {
         let source = Source::new(server_address(server));
         let (tx, news) = watch::channel(None);
+        let hurry = Arc::new(Notify::new());
+        let hurried = hurry.clone();
         let task = tokio::spawn(async move {
             let Some((program, identity)) = PROGRAM.get() else { return };
             tokio::time::sleep(FIRST_CHECK).await;
@@ -131,14 +137,21 @@ impl Updates {
                 // Asking the server takes more than looking at a file.
                 let next = Instant::now() + INTERVAL;
                 while Instant::now() < next {
-                    tokio::time::sleep(LOOK).await;
+                    if tokio::time::timeout(LOOK, hurried.notified()).await.is_ok() {
+                        break;
+                    }
                     if tx.borrow().as_ref() != Some(&News::Installed) && is_replaced(program, identity) {
                         break;
                     }
                 }
             }
         });
-        Self { news, task: task.abort_handle() }
+        Self { news, hurry, task: task.abort_handle() }
+    }
+
+    /// Looks soon, and not only when it is time again. What is being installed already goes on.
+    pub fn hurry(&self) {
+        self.hurry.notify_one();
     }
 
     pub fn news(&self) -> Option<News> {

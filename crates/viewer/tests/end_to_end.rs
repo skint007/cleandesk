@@ -137,7 +137,10 @@ async fn until_in(session: &Session, what: &str, mut done: impl FnMut() -> bool)
     let wait = async {
         while !done() {
             let phase = session.phase();
-            assert!(!matches!(phase, Phase::Ended(_)), "waiting for {what}: {phase:?}");
+            assert!(
+                !matches!(phase, Phase::Ended(_) | Phase::OtherVersion(_)),
+                "waiting for {what}: {phase:?}"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
