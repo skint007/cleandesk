@@ -11,8 +11,8 @@ use cleandesk_chat::{History, Message, Paces, State};
 use cleandesk_proto::net::{self, VersionMismatch, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, ControlRequest, ControlWish, Cursor,
-    Everyone, InputEvent, InputLock, Lockable, Mark, NoControl, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
-    ViewerToAgent, shortened,
+    Everyone, InputEvent, InputLock, Lockable, Mark, NoControl, Quality, SESSION_VERSION, Screen, Secret,
+    VIDEO_LIMIT, ViewerToAgent, shortened,
 };
 use eframe::egui::{Color32, ColorImage};
 use openh264::decoder::Decoder;
@@ -259,6 +259,11 @@ impl Session {
     /// Shows another one of [`Self::screens`].
     pub fn select_screen(&self, screen: usize) {
         let _ = self.messages.send(ViewerToAgent::SelectScreen(screen as u32));
+    }
+
+    /// How good the picture should be.
+    pub fn choose_quality(&self, quality: Quality) {
+        let _ = self.messages.send(ViewerToAgent::Quality(quality));
     }
 
     /// Shows something on top of the computer's screen.

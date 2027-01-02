@@ -24,6 +24,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["accesskit"
 epaint_default_fonts = "0.38.1"
 gethostname = "1.1.0"
 openh264 = "0.9.10"
+# Only for changing the bitrate of an encoder, which the one above cannot do.
+openh264-sys2 = "0.9.10"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tiny-skia = "0.11.4"

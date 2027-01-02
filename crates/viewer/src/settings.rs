@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cleandesk_proto::{Outline, Secret, write_private};
+use cleandesk_proto::{Outline, Quality, Secret, write_private};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +18,9 @@ pub struct Settings {
     /// Whether the bar of a session stays open.
     #[serde(default)]
     pub pin_bar: bool,
+    /// How good the picture of a session should be.
+    #[serde(default)]
+    pub quality: Quality,
 }
 
 fn yes() -> bool {
@@ -33,6 +36,7 @@ impl Settings {
             share_clipboard: true,
             send_shortcuts: true,
             pin_bar: false,
+            quality: Quality::default(),
         }
     }
 

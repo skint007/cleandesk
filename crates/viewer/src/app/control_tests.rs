@@ -21,6 +21,7 @@ struct Test {
     remote: Remote,
     window: Rect,
     focused: bool,
+    quality: Quality,
     input: UnboundedReceiver<InputEvent>,
     messages: UnboundedReceiver<ViewerToAgent>,
     /// All texts that were drawn the last time.
@@ -40,7 +41,8 @@ impl Test {
         remote.set_mode(Mode::Controlling);
         let window = Rect::from_min_size(Pos2::ZERO, window);
         let (texts, icon) = (Vec::new(), egui::CursorIcon::Default);
-        let mut test = Self { ctx, remote, window, focused: true, input, messages, texts, icon };
+        let mut test =
+            Self { ctx, remote, window, focused: true, quality: Quality::Auto, input, messages, texts, icon };
         test.hear(Some(YOU), &[], None);
         test.sent();
         test
@@ -69,6 +71,7 @@ impl Test {
                 can_send_shortcuts: true,
                 shortcuts_released: false,
                 pinned: false,
+                quality: self.quality,
             };
             let frame = eframe::Frame::_new_kittest();
             let mut output = self.ctx.clone().run_ui(input, |ui| {
@@ -145,6 +148,22 @@ fn collect(shape: &Shape, texts: &mut Vec<String>) {
 const WINDOW: egui::Vec2 = vec2(960.0, 640.0);
 /// Somewhere on the picture where nothing ever is.
 const ELSEWHERE: Pos2 = pos2(200.0, 330.0);
+
+#[tokio::test]
+async fn the_computer_hears_once_how_good_the_picture_should_be() {
+    let mut test = Test::new(vec2(960.0, 640.0));
+    let mut told = |quality| {
+        test.quality = quality;
+        for _ in 0..3 {
+            test.run(vec![]);
+        }
+        let all = std::iter::from_fn(|| test.messages.try_recv().ok());
+        all.filter(|message| matches!(message, ViewerToAgent::Quality(other) if *other == quality)).count()
+    };
+    // It was told the first one at the start, before this looked.
+    assert_eq!((told(Quality::Auto), told(Quality::Low), told(Quality::Low)), (0, 1, 0));
+    assert_eq!(told(Quality::Best), 1);
+}
 
 #[tokio::test]
 async fn a_request_is_not_answered_by_accident() {

@@ -243,6 +243,13 @@ orange while controlling. Hover over an icon to see what it does.
 
 If the computer has more than one screen, the bar has a list to choose from.
 
+The sliders in the bar say how good the picture should be. This is only about your own picture, and the viewer
+remembers it:
+
+- **Auto** follows the connection: sharp and smooth if it is fast, and less of both if it is not.
+- **Best** is always as sharp as possible, which can lag on a slow connection.
+- **Balanced** needs at most 5 Mbit/s, and **Low data** at most 1 Mbit/s.
+
 While someone is connected, a red outline goes around the screen that they see, in every mode, so that whoever sits
 there always notices. Clicks go through it. If the viewer is installed on that computer, its settings there have the
 color and thickness, under "Connection and profile". Whoever is connected cannot change them. The outline is not in the

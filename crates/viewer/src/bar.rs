@@ -9,7 +9,7 @@ use eframe::egui::{
     vec2,
 };
 
-use cleandesk_proto::{Everyone, InputLock, Lockable, Mark, MarkColor, Participant, Shape};
+use cleandesk_proto::{Everyone, InputLock, Lockable, Mark, MarkColor, Participant, Quality, Shape};
 
 use crate::drawing::{Pen, Tool};
 use crate::icons::{self, Icon};
@@ -166,6 +166,7 @@ pub(crate) struct Options {
     pub can_send_shortcuts: bool,
     pub shortcuts_released: bool,
     pub pinned: bool,
+    pub quality: Quality,
 }
 
 /// What the bar only shows.
@@ -598,6 +599,7 @@ fn buttons(ui: &mut Ui, status: &Status, options: &mut Options) -> Option<Action
         {
             action = Some(Action::SelectScreen(screen));
         }
+        quality_list(ui, options);
         if Clicks::on("files", &files_button(ui, status)) {
             action = Some(Action::ToggleFiles);
         }
@@ -724,6 +726,32 @@ fn chat_button(ui: &mut Ui, status: &Status) -> Response {
         ui.painter().circle(dot, 5.0, UNREAD, Stroke::new(2.0, BACKGROUND));
     }
     chat
+}
+
+/// Also works for those who only watch, because everybody gets a picture of their own.
+fn quality_list(ui: &mut Ui, options: &mut Options) {
+    let all = [
+        (Quality::Auto, "Auto", "Follows the connection"),
+        (Quality::Best, "Best", "Sharpest, but can lag"),
+        (Quality::Balanced, "Balanced", "Less data"),
+        (Quality::Low, "Low data", "For bad connections"),
+    ];
+    let name = all.iter().find(|(quality, ..)| *quality == options.quality).map_or("", |(_, name, _)| name);
+    let button = button(ui, icons::QUALITY, Look::Plain, &format!("Picture quality: {name}"));
+    let toggle = Clicks::on("quality", &button).then_some(egui::SetOpenCommand::Toggle);
+    Popup::menu(&button).open_memory(toggle).gap(8.0).show(|ui| {
+        for (quality, name, what) in all {
+            let text = egui::WidgetText::from(name);
+            let entry = ui.add(
+                egui::Button::selectable(quality == options.quality, text)
+                    .right_text(egui::RichText::new(what).color(DIMMED)),
+            );
+            if Clicks::on(("quality", quality), &entry) {
+                options.quality = quality;
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Turns the sound on and off, and has a list with the volume next to that.
