@@ -40,7 +40,7 @@ use crate::sound::Sound;
 use crate::updates::{self, News, Updates};
 use crate::voice::Call;
 use crate::widgets::{note, primary};
-use crate::{Settings, Wake, theme, window};
+use crate::{Settings, Wake, theme, versions, window};
 use settings_page::{Code, Form, Joining, Page, State};
 
 /// Of everything that is built into CleanDesk. Made by `packaging/licences/generate.py`.
@@ -130,6 +130,8 @@ enum Dialog {
 
 struct Remote {
     name: String,
+    /// What the computer runs, if we know that.
+    os: String,
     session: Session,
     texture: Option<TextureHandle>,
     /// Every session starts with viewing, so that connecting does not interrupt someone who is using the
@@ -350,7 +352,11 @@ impl App {
                         let name = self.settings.as_ref().map(|s| s.name.clone()).unwrap_or_default();
                         let session = Session::open(address, ticket, name, self.wake.clone());
                         self.filter.clear();
-                        self.remote = Some(Remote::new(requested.name, session, self.wake.clone()));
+                        let mut remote = Remote::new(requested.name, session, self.wake.clone());
+                        if let Some(device) = self.devices.iter().find(|other| other.id == device) {
+                            remote.os = device.os.clone();
+                        }
+                        self.remote = Some(remote);
                     }
                 }
                 Event::Message(ServerToViewer::ConnectFailed { device, reason }) => {
@@ -573,7 +579,8 @@ impl App {
 
     /// Continues as the version that is installed now.
     fn restart(&self, ctx: &egui::Context) {
-        updates::plan_start(updates::Window { notice: self.notice.clone(), ..self.place.clone() });
+        let notice = self.notice.clone().filter(|notice| !versions::is_over_after_update(notice));
+        updates::plan_start(updates::Window { notice, ..self.place.clone() });
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -586,8 +593,18 @@ impl App {
     /// Says why the session has ended, if it has. Returns whether that is so.
     fn leave_ended(&mut self, ctx: &egui::Context) -> bool {
         let Some(remote) = &self.remote else { return false };
-        let Phase::Ended(reason) = remote.session.phase() else { return false };
-        self.notice = Some(format!("Disconnected from {}: {reason}", remote.name));
+        self.notice = Some(match remote.session.phase() {
+            Phase::Ended(reason) => format!("Disconnected from {}: {reason}", remote.name),
+            Phase::OtherVersion(mismatch) => {
+                if !mismatch.other_is_older()
+                    && let Some(updates) = &self.updates
+                {
+                    updates.hurry();
+                }
+                versions::about_computer(mismatch, &remote.name, &remote.os)
+            }
+            _ => return false,
+        });
         self.leave_session(ctx);
         true
     }
@@ -712,6 +729,7 @@ impl Remote {
         let fps = Fps { since: Instant::now(), frames: 0, value: 0 };
         Self {
             name,
+            os: String::new(),
             session,
             texture: None,
             mode: Mode::Viewing,

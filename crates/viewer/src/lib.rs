@@ -20,6 +20,7 @@ mod shortcuts;
 pub mod sound;
 mod theme;
 pub mod updates;
+mod versions;
 pub mod voice;
 mod widgets;
 pub mod window;

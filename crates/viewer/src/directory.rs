@@ -9,7 +9,7 @@ use cleandesk_proto::{
 };
 use tokio::sync::mpsc;
 
-use crate::{Settings, Wake};
+use crate::{Settings, Wake, versions};
 
 #[derive(Debug)]
 pub enum Event {
@@ -49,8 +49,10 @@ impl Directory {
             loop {
                 match run(&settings, &emit, &mut requests_rx).await {
                     Ok(()) => return,
-                    Err(e) if e.is::<Refused>() || e.is::<VersionMismatch>() => {
-                        return emit(Event::Refused(e.to_string()));
+                    Err(e) if e.is::<Refused>() => return emit(Event::Refused(e.to_string())),
+                    Err(e) if e.is::<VersionMismatch>() => {
+                        let text = e.downcast().map_or_else(|e| e.to_string(), versions::about_server);
+                        return emit(Event::Refused(text));
                     }
                     Err(e) => emit(Event::Disconnected(format!("{e:#}"))),
                 }

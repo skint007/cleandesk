@@ -20,7 +20,7 @@ use crate::widgets::{
     self, copyable, danger, labelled_setting, navigation, paint_icon, primary, segments, setting,
     settings_start, switch,
 };
-use crate::{Settings, directory};
+use crate::{Settings, directory, versions};
 
 /// Of an invite code as it is shown, such as `7k3m-9p2x`.
 const CODE_LENGTH: usize = 9;
@@ -326,11 +326,14 @@ impl App {
         match answer {
             Ok(token) => self.use_server(server, token, name),
             Err(e) => {
-                if e.is::<VersionMismatch>() {
-                    // That server has what is missing, not the one that we use so far.
-                    self.updates = Some(Updates::follow(&server, self.wake.clone()));
-                }
-                self.notice = Some(format!("Could not use the invite code: {e:#}"));
+                self.notice = Some(match e.downcast_ref::<VersionMismatch>() {
+                    Some(mismatch) => {
+                        // That server has what is missing, not the one that we use so far.
+                        self.updates = Some(Updates::follow(&server, self.wake.clone()));
+                        versions::about_server(*mismatch)
+                    }
+                    None => format!("Could not use the invite code: {e:#}"),
+                });
             }
         }
     }

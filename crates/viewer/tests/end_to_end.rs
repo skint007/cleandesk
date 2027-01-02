@@ -137,7 +137,10 @@ async fn until_in(session: &Session, what: &str, mut done: impl FnMut() -> bool)
     let wait = async {
         while !done() {
             let phase = session.phase();
-            assert!(!matches!(phase, Phase::Ended(_)), "waiting for {what}: {phase:?}");
+            assert!(
+                !matches!(phase, Phase::Ended(_) | Phase::OtherVersion(_)),
+                "waiting for {what}: {phase:?}"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
@@ -1556,6 +1559,20 @@ async fn joining_a_newer_server_says_so() {
     tokio::spawn(net::listen(listener, DIRECTORY_VERSION + 1, |_: Login, _, _| async { Ok(()) }));
     let error = join(&server, Secret::generate_code(), "Anna".into()).await.unwrap_err();
     assert!(error.is::<net::VersionMismatch>(), "{error:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_with_another_version_says_which_one_is_older() {
+    for (theirs, is_older) in [(SESSION_VERSION - 1, true), (SESSION_VERSION + 1, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(net::listen(listener, theirs, |_: ViewerToAgent, _, _| async { Ok(()) }));
+        let session = Session::open(address, Secret::generate(), "Anna".into(), wake());
+        until("the end", || matches!(session.phase(), Phase::OtherVersion(_))).await;
+        let Phase::OtherVersion(mismatch) = session.phase() else { unreachable!() };
+        assert_eq!((mismatch.ours, mismatch.theirs), (SESSION_VERSION, theirs));
+        assert_eq!(mismatch.other_is_older(), is_older);
+    }
 }
 
 /// Starts a session of the one with this token, who calls themselves like this.
