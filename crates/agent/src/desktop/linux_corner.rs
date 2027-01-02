@@ -57,12 +57,12 @@ impl Corner {
         let monitors = connection.randr_get_monitors(self.root, true)?.reply()?.monitors;
         let main = monitors.iter().find(|monitor| monitor.primary).or(monitors.first());
         let main = main.context("there is no screen")?;
-        let left = i32::from(main.x);
+        let mut left = i32::from(main.x);
         let (mut right, mut bottom) =
             (left + i32::from(main.width), i32::from(main.y) + i32::from(main.height));
         // Not over the panel.
         if let Some([x, y, width, height]) = self.work_area() {
-            (right, bottom) = (right.min(x + width), bottom.min(y + height));
+            (left, right, bottom) = (left.max(x), right.min(x + width), bottom.min(y + height));
         }
         let size = connection.get_geometry(window)?.reply()?;
         let width = i32::from(size.width);
