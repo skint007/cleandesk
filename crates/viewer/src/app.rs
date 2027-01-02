@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cleandesk_audio::Volume;
 use cleandesk_proto::{
     Access, CallState, ControlWish, Device, DeviceId, Everyone, NO_SOUND_IN_CALL, NoControl, Person,
-    PersonId, ServerInfo, ServerToViewer, ViewerToServer, You, net,
+    PersonId, Quality, ServerInfo, ServerToViewer, ViewerToServer, You, net,
 };
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -134,6 +134,8 @@ struct Remote {
     os: String,
     session: Session,
     texture: Option<TextureHandle>,
+    /// What the other computer knows about that.
+    quality: Option<Quality>,
     /// Every session starts with viewing, so that connecting does not interrupt someone who is using the
     /// computer. With [`Mode::Controlling`], the user wants control, and [`Remote::controls`] says whether they have it.
     mode: Mode,
@@ -660,6 +662,7 @@ impl eframe::App for App {
                 can_send_shortcuts: self.shortcuts.as_ref().is_some_and(Shortcuts::supported),
                 shortcuts_released: self.grab.released(),
                 pinned: saved.is_some_and(|s| s.pin_bar),
+                quality: saved.map(|s| s.quality).unwrap_or_default(),
             };
             let leave = remote.show(ui, &phase, &mut options, frame);
             if self.grab.take_refused() {
@@ -683,12 +686,13 @@ impl eframe::App for App {
                 controlling && !typing && options.send_shortcuts && !options.shortcuts_released,
             );
             if let Some(settings) = &mut self.settings
-                && (settings.share_clipboard, settings.send_shortcuts, settings.pin_bar)
-                    != (options.share_clipboard, options.send_shortcuts, options.pinned)
+                && (settings.share_clipboard, settings.send_shortcuts, settings.pin_bar, settings.quality)
+                    != (options.share_clipboard, options.send_shortcuts, options.pinned, options.quality)
             {
                 settings.share_clipboard = options.share_clipboard;
                 settings.send_shortcuts = options.send_shortcuts;
                 settings.pin_bar = options.pinned;
+                settings.quality = options.quality;
                 if let Err(e) = settings.save(&self.settings_path) {
                     tracing::warn!("settings were not saved: {e:#}");
                 }
@@ -731,6 +735,7 @@ impl Remote {
             os: String::new(),
             session,
             texture: None,
+            quality: None,
             mode: Mode::Viewing,
             pen: Pen::default(),
             refused: None,
@@ -982,6 +987,10 @@ impl Remote {
                         self.pointer.rest(ctx.pointer_latest_pos());
                         if self.mode == Mode::Pointing {
                             self.point(ui, rect, &free);
+                            // The picture can be smaller than the screen.
+                            let screens = self.session.screens();
+                            let width = screens.all.get(screens.selected).map_or(size.x, |s| s.width as f32);
+                            self.pen.paint(&ui.painter().with_clip_rect(rect), rect, width, everyone.color());
                         }
                         self.explain_mode(ui, rect, &everyone, &free);
                     }
@@ -1016,6 +1025,10 @@ impl Remote {
             }
         }
         let leave = self.show_bar(&ctx, place, phase, &everyone, options);
+        // Once at the start, and then after every change.
+        if *phase == Phase::Active && self.quality.replace(options.quality) != Some(options.quality) {
+            self.session.choose_quality(options.quality);
+        }
         // After the bar, which finds out what was clicked.
         if *phase == Phase::Active {
             self.show_control_panel(&ctx, place, &everyone);
@@ -1085,7 +1098,10 @@ impl Remote {
             Some(Action::ToggleCall) => self.session.start_call(),
             Some(Action::SetVolume(volume)) => self.volume.set(volume),
             Some(Action::SetMode(mode)) => self.set_mode(mode),
-            Some(Action::Mark(mark)) => self.session.mark(mark),
+            Some(Action::Mark(mark)) => {
+                self.pen.forget(&mark);
+                self.session.mark(mark);
+            }
             Some(Action::LockInput(on)) if self.controls() => self.session.lock_input(on),
             Some(Action::LockInput(_) | Action::Refused) => self.refused = Some(Instant::now()),
             Some(Action::SelectScreen(screen)) => {

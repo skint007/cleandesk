@@ -345,6 +345,8 @@ pub enum ViewerToAgent {
     /// why not. Without control, the computer ignores input, the clipboard and the lock, and files that are sent there. It
     /// also ignores the choice of a screen while somebody else has control.
     Control(ControlWish),
+    /// How good the picture should be. Everybody gets one of their own. It is [`Quality::Auto`] until the viewer sends this.
+    Quality(Quality),
     /// Instead of [`Self::Open`]: use this connection for one request about files. From then on both sides
     /// send only [`FileMsg`]. Each request has its own connection, so that it does not hold up the picture.
     Files {
@@ -366,6 +368,20 @@ pub enum ViewerToAgent {
         /// From [`CallState::On`]. Works once.
         key: Secret,
     },
+}
+
+/// What matters to whoever watches, if the connection cannot have everything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Quality {
+    /// As good as the connection allows right now.
+    #[default]
+    Auto,
+    /// The best picture, even if it comes late.
+    Best,
+    /// Less data, and still good to read.
+    Balanced,
+    /// As little data as possible.
+    Low,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -146,6 +146,7 @@ async fn session(
                         seat.control(Action::Input(event)).await;
                     }
                     Some(ViewerToAgent::Ack) => flow.acknowledged(),
+                    Some(ViewerToAgent::Quality(quality)) => flow.choose(quality),
                     Some(ViewerToAgent::ShareClipboard(share)) => {
                         seat.control(Action::ShareClipboard(share)).await;
                     }

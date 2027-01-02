@@ -253,6 +253,50 @@ impl Frame {
         Some(Self { screen: 0, width, height, bgra })
     }
 
+    /// Makes both sides this part of what they are, which is less than 1.
+    pub(crate) fn shrunk(&self, part: f64) -> Self {
+        // An encoder needs even numbers.
+        let size = |side: usize| ((side as f64 * part).round() as usize & !1).max(2);
+        self.resized(size(self.width), size(self.height))
+    }
+
+    fn resized(&self, width: usize, height: usize) -> Self {
+        // Each pixel of the result only looks at the closest ones, and must not miss any.
+        if self.width >= 2 * width && self.height >= 2 * height {
+            let half = self.half_size();
+            return if (half.width, half.height) == (width, height) {
+                half
+            } else {
+                half.resized(width, height)
+            };
+        }
+        // The pixel before each position, and how much the one after it counts, out of 256.
+        let places = |from: usize, to: usize| -> Vec<(usize, u16)> {
+            let place = |i: usize| {
+                let at = ((i as f64 + 0.5) * from as f64 / to as f64 - 0.5).clamp(0.0, (from - 1) as f64);
+                let before = (at as usize).min(from.saturating_sub(2));
+                (before, ((at - before as f64) * 256.0) as u16)
+            };
+            (0..to).map(place).collect()
+        };
+        let (columns, stride) = (places(self.width, width), self.width * 4);
+        let mix = |a: u8, b: u8, part: u16| ((u16::from(a) * (256 - part) + u16::from(b) * part) >> 8) as u8;
+        let mut row = vec![0; stride];
+        let mut bgra = vec![0; width * height * 4];
+        for (line, (y, part)) in bgra.chunks_exact_mut(width * 4).zip(places(self.height, height)) {
+            let (top, bottom) = self.bgra[y * stride..][..2 * stride].split_at(stride);
+            for ((to, a), b) in row.iter_mut().zip(top).zip(bottom) {
+                *to = mix(*a, *b, part);
+            }
+            let row = row.as_chunks::<4>().0;
+            for (to, (x, part)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                let (a, b) = (row[*x], row[*x + 1]);
+                *to = std::array::from_fn(|c| mix(a[c], b[c], *part));
+            }
+        }
+        Self { screen: self.screen, width, height, bgra }
+    }
+
     /// Averages each 2x2 block.
     pub(crate) fn half_size(&self) -> Self {
         let (width, height) = ((self.width / 2) & !1, (self.height / 2) & !1);
@@ -470,5 +514,27 @@ mod tests {
         let half = Frame { screen: 0, width: 4, height: 4, bgra }.half_size();
         assert_eq!((half.width, half.height), (2, 2));
         assert_eq!(half.bgra, [6u8; 16]);
+    }
+
+    #[test]
+    fn shrunk_frames_look_the_same() {
+        // Gets brighter to the right and darker to the bottom.
+        let (width, height) = (300, 200);
+        let pixel = |i: usize| [(i % width * 255 / (width - 1)) as u8, 255 - (i / width) as u8, 7, 255];
+        let frame = Frame { screen: 1, width, height, bgra: (0..width * height).flat_map(pixel).collect() };
+        for part in [0.9, 0.75, 0.5, 0.4, 0.2] {
+            let small = frame.shrunk(part);
+            assert_eq!((small.screen, small.width), (1, (300.0 * part) as usize & !1));
+            assert_eq!(small.bgra.len(), small.width * small.height * 4);
+            for (i, color) in small.bgra.as_chunks::<4>().0.iter().enumerate() {
+                let right = (i % small.width) as f32 + 0.5;
+                let down = (i / small.width) as f32 + 0.5;
+                let across = right / small.width as f32 * 255.0;
+                let along = 255.0 - down / small.height as f32 * 200.0;
+                assert!((f32::from(color[0]) - across).abs() < 5.0, "{part} {i} {color:?} {across}");
+                assert!((f32::from(color[1]) - along).abs() < 5.0, "{part} {i} {color:?} {along}");
+                assert_eq!(color[2..], [7, 255]);
+            }
+        }
     }
 }
