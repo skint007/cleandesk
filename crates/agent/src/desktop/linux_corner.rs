@@ -19,7 +19,7 @@ use zbus::{OwnedVariant, fdo};
 
 use crate::lock;
 
-/// From the edges of the screen.
+/// From the lower edge of the screen, and at least from the left one.
 const MARGIN: i32 = 16;
 /// How often to ask whether the desktop hides all windows.
 const LOOK: Duration = Duration::from_millis(300);
@@ -57,15 +57,20 @@ impl Corner {
         let monitors = connection.randr_get_monitors(self.root, true)?.reply()?.monitors;
         let main = monitors.iter().find(|monitor| monitor.primary).or(monitors.first());
         let main = main.context("there is no screen")?;
+        let mut left = i32::from(main.x);
         let (mut right, mut bottom) =
-            (i32::from(main.x) + i32::from(main.width), i32::from(main.y) + i32::from(main.height));
+            (left + i32::from(main.width), i32::from(main.y) + i32::from(main.height));
         // Not over the panel.
         if let Some([x, y, width, height]) = self.work_area() {
-            (right, bottom) = (right.min(x + width), bottom.min(y + height));
+            (left, right, bottom) = (left.max(x), right.min(x + width), bottom.min(y + height));
         }
         let size = connection.get_geometry(window)?.reply()?;
+        let width = i32::from(size.width);
+        // KDE shows the note that names everybody in the corner itself, and the menu of our icon opens there. We cannot say
+        // where, and would be above both. They are about as wide as this window, also if everything is larger.
+        let corner = width * 5 / 4;
         let place = ConfigureWindowAux::new()
-            .x(right - i32::from(size.width) - MARGIN)
+            .x((right - corner - width).max(left + MARGIN))
             .y(bottom - i32::from(size.height) - MARGIN)
             .stack_mode(StackMode::ABOVE);
         connection.configure_window(window, &place)?;
