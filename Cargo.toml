@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 # The oldest one that all dependencies work with. It is `parlance` that asks for this one, for the text in windows.
 rust-version = "1.96"
