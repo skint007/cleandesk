@@ -101,12 +101,28 @@ pub fn server_address(host: &str) -> String {
 pub type Halves = (OwnedReadHalf, OwnedWriteHalf);
 
 /// The other side speaks another version, so trying again does not help.
-#[derive(Debug)]
-pub struct VersionMismatch(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionMismatch {
+    pub ours: u16,
+    pub theirs: u16,
+}
+
+impl VersionMismatch {
+    /// Otherwise it is newer.
+    pub fn other_is_older(&self) -> bool {
+        self.theirs < self.ours
+    }
+
+    fn find(ours: u16, hello: &Hello) -> Option<Self> {
+        (hello.version != ours).then_some(Self { ours, theirs: hello.version })
+    }
+}
 
 impl std::fmt::Display for VersionMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        let Self { ours, theirs } = self;
+        let age = if self.other_is_older() { "an older" } else { "a newer" };
+        write!(f, "the other side has {age} version of CleanDesk (protocol {theirs}, and {ours} here)")
     }
 }
 
@@ -181,8 +197,8 @@ async fn greet_again<T: Serialize>(stream: TcpStream, version: u16, first: &T) -
 
 async fn check_version(reader: &mut OwnedReadHalf, ours: u16) -> Result<()> {
     let hello: Hello = read_msg(reader, CONTROL_LIMIT).await?;
-    if let Some(reason) = hello.mismatch(ours) {
-        bail!(VersionMismatch(reason));
+    if let Some(mismatch) = VersionMismatch::find(ours, &hello) {
+        bail!(mismatch);
     }
     Ok(())
 }
@@ -270,8 +286,8 @@ async fn receive<T: DeserializeOwned>(
         if hello.version == UPDATES_VERSION {
             return Ok(First::Updates);
         }
-        if let Some(reason) = hello.mismatch(version) {
-            bail!(VersionMismatch(reason));
+        if let Some(mismatch) = VersionMismatch::find(version, &hello) {
+            bail!(mismatch);
         }
         Ok(First::Message(read_msg(&mut reader, CONTROL_LIMIT).await?))
     })
@@ -476,8 +492,9 @@ mod tests {
     async fn another_version_is_refused_before_anything_is_said() {
         let (address, mut received) = peer(4).await;
         let e = open(&address, 3, &"secret".to_owned()).await.unwrap_err();
-        assert!(e.is::<VersionMismatch>(), "{e:#}");
-        assert!(e.to_string().contains("speaks protocol 3, the other side speaks 4"), "{e}");
+        let mismatch = *e.downcast_ref::<VersionMismatch>().unwrap();
+        assert_eq!(mismatch, VersionMismatch { ours: 3, theirs: 4 });
+        assert!(!mismatch.other_is_older() && e.to_string().contains("a newer version"), "{e}");
         // The peer did not take it for a message either.
         assert!(received.try_recv().is_err());
     }

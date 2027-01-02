@@ -13,18 +13,6 @@ pub struct Hello {
     pub version: u16,
 }
 
-impl Hello {
-    /// The reason to give the peer if it speaks another version than ours.
-    pub fn mismatch(&self, ours: u16) -> Option<String> {
-        (self.version != ours).then(|| {
-            format!(
-                "version mismatch: this side speaks protocol {ours}, the other side speaks {}",
-                self.version
-            )
-        })
-    }
-}
-
 /// Shortens text from another computer that is only there to be read, such as an error. Showing millions of
 /// characters would take all of the memory. Keeps the end too, because that is often the reason.
 pub fn shortened(text: String) -> String {

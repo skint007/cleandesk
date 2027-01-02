@@ -54,6 +54,13 @@ pub fn enable() {
     }
 }
 
+/// Whether new versions install themselves. Otherwise something else is in charge, such as a package manager.
+pub fn by_itself() -> bool {
+    PROGRAM.get().is_some_and(|(program, _)| {
+        may_change(program) || cfg!(windows) && program.with_file_name("cleandesk-agent.exe").exists()
+    })
+}
+
 /// What stays the same when the window starts again as a new version.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

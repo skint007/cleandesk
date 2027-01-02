@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use cleandesk_audio::Volume;
 use cleandesk_chat::{History, Message, Paces, State};
-use cleandesk_proto::net::{self, read_live, spawn_writer};
+use cleandesk_proto::net::{self, VersionMismatch, read_live, spawn_writer};
 use cleandesk_proto::{
     AgentToViewer, CLIPBOARD_LIMIT, CallRequest, CallState, ChatText, ControlRequest, ControlWish, Cursor,
     Everyone, InputEvent, InputLock, Lockable, Mark, NoControl, SESSION_VERSION, Screen, Secret, VIDEO_LIMIT,
@@ -35,6 +35,8 @@ pub enum Phase {
     AwaitingApproval,
     Active,
     Ended(String),
+    /// It never started, because one of the two is too old for the other.
+    OtherVersion(VersionMismatch),
 }
 
 pub struct Picture {
@@ -195,7 +197,7 @@ impl Session {
             let (shared, chat, address) = (shared.clone(), chat.clone(), address.clone());
             async move {
                 let channels = Channels { input: input_rx, messages: messages_rx };
-                let reason = match run(
+                let end = match run(
                     &address,
                     ViewerToAgent::Open { ticket, name },
                     channels,
@@ -205,10 +207,13 @@ impl Session {
                 )
                 .await
                 {
-                    Ok(reason) => reason,
-                    Err(e) => format!("{e:#}"),
+                    Ok(reason) => Phase::Ended(shortened(reason)),
+                    Err(e) => match e.downcast_ref() {
+                        Some(mismatch) => Phase::OtherVersion(*mismatch),
+                        None => Phase::Ended(shortened(format!("{e:#}"))),
+                    },
                 };
-                lock(&shared).phase = Phase::Ended(shortened(reason));
+                lock(&shared).phase = end;
                 wake();
             }
         })

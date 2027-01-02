@@ -55,6 +55,9 @@ async fn main() -> Result<()> {
         if let Phase::Ended(reason) = &phase {
             bail!("{reason}");
         }
+        if let Phase::OtherVersion(mismatch) = phase {
+            bail!(mismatch);
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
