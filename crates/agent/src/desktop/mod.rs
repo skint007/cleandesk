@@ -119,12 +119,12 @@ impl Caller {
     }
 
     pub fn question(&self) -> String {
-        format!("{} wants to view and control this computer, including its files and sound.", self.who())
+        format!("{} wants to connect", self.who())
     }
 
     /// The small print, if the question does not already say it.
     pub fn origin(&self) -> Option<String> {
-        self.name.as_ref().map(|_| format!("Connecting from {}", self.viewer))
+        self.name.as_ref().map(|_| format!("From {}", self.viewer))
     }
 
     /// For the tray and everything else that says who is connected.
@@ -136,19 +136,12 @@ impl Caller {
 /// Says who is connected. Each name has its own line, because it can have a comma in it.
 pub(crate) fn announcement(people: &[Connected]) -> String {
     match people {
-        [person] => format!("{} is connected to this computer", person.name),
+        [person] => format!("{} is connected", person.name),
         _ => {
             let names = people.iter().map(|person| format!("\n{}", person.name));
-            format!("{} people are connected to this computer:{}", people.len(), names.collect::<String>())
+            format!("{} people are connected:{}", people.len(), names.collect::<String>())
         }
     }
-}
-
-/// What is below the question whether to let `caller` in, where these are connected already.
-fn small_print(caller: &Caller, others: &[Connected]) -> Option<String> {
-    let others = others.iter().map(|other| format!("{} is connected already", other.name));
-    let lines: Vec<_> = caller.origin().into_iter().chain(others).collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Something that needs a yes from whoever is at the computer.
@@ -157,11 +150,9 @@ pub(crate) struct Question {
     pub text: String,
     /// The small print, see [`Caller::origin`].
     pub origin: Option<String>,
+    /// A verb, because Windows makes "Declines in 20 seconds" out of it.
     pub no: &'static str,
     pub yes: &'static str,
-    /// What happens without an answer, which is the same as after a no.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub silence: &'static str,
     /// The viewer must not be able to say yes. Its input is ignored already, and Windows can tell the difference too.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub only_here: bool,
@@ -172,54 +163,35 @@ impl Question {
     /// "Quit", by accident.
     pub fn quit(people: &[Connected]) -> Self {
         let text = match people {
-            [person] => {
-                let name = &person.name;
-                format!("{name} is connected to this computer. Quit CleanDesk and end the session?")
-            }
-            _ => {
-                let count = people.len();
-                format!(
-                    "{count} people are connected to this computer. Quit CleanDesk and end their sessions?"
-                )
-            }
+            [person] => format!("{} is connected. Quit anyway?", person.name),
+            _ => format!("{} people are connected. Quit anyway?", people.len()),
         };
-        Self {
-            text,
-            origin: None,
-            no: "Cancel",
-            yes: "Quit",
-            silence: "Without an answer, CleanDesk keeps running.",
-            only_here: false,
-        }
+        Self { text, origin: None, no: "Cancel", yes: "Quit", only_here: false }
     }
 
     /// `caller` wants to talk.
     pub fn call_from(caller: &Caller) -> Self {
         let who = caller.who();
-        let text = format!(
-            "{who} wants to talk to you. If you accept, they can hear the microphone of this computer."
-        );
+        let text = format!("{who} wants to talk to you. They will hear your microphone.");
         Self::microphone(caller, text, "Decline", "Accept")
     }
 
     /// Someone has chosen in the tray to talk to `caller`, who can click there too.
     pub fn call_to(caller: &Caller) -> Self {
         let who = caller.who();
-        let text =
-            format!("Do you want to talk to {who}? They can then hear the microphone of this computer.");
+        let text = format!("Call {who}? They will hear your microphone.");
         Self::microphone(caller, text, "Cancel", "Call")
     }
 
     /// The microphone was turned off during a call.
     pub fn microphone_again(caller: &Caller) -> Self {
         let who = caller.who();
-        let text = format!("Turn the microphone of this computer on again? {who} can then hear you.");
+        let text = format!("Turn your microphone back on? {who} will hear you.");
         Self::microphone(caller, text, "Cancel", "Turn on")
     }
 
     fn microphone(caller: &Caller, text: String, no: &'static str, yes: &'static str) -> Self {
-        let silence = "Without an answer, the microphone stays off.";
-        Self { text, origin: caller.origin(), no, yes, silence, only_here: true }
+        Self { text, origin: caller.origin(), no, yes, only_here: true }
     }
 }
 
@@ -377,12 +349,11 @@ impl Backend {
         matches!(self, Self::Native) && viewer::find().is_some()
     }
 
-    /// Asks whoever is at the computer to let `caller` in, where these are connected already.
-    pub(crate) async fn ask(&self, caller: &Caller, others: &[Connected]) -> Result<Answer> {
+    /// Asks whoever is at the computer to let `caller` in.
+    pub(crate) async fn ask(&self, caller: &Caller) -> Result<Answer> {
         match self {
             Self::Native => {
-                let ask = || native::ask(caller.question(), small_print(caller, others));
-                deliberately(Answer::No, ask).await
+                deliberately(Answer::No, || native::ask(caller.question(), caller.origin())).await
             }
             Self::TestPattern { answer, .. } => Ok(*answer),
         }
@@ -442,22 +413,23 @@ mod tests {
     #[test]
     fn callers() {
         let named = Caller::new("  Anna\n Lee ", "laptop");
-        assert!(named.question().starts_with("Anna Lee wants to view and control"));
-        assert_eq!(named.origin().unwrap(), "Connecting from laptop");
+        assert_eq!(named.question(), "Anna Lee wants to connect");
+        assert_eq!(named.origin().unwrap(), "From laptop");
         assert_eq!((named.viewer(), Caller::new("laptop", "laptop").viewer()), (Some("laptop"), None));
         let unnamed = Caller::new(" \u{202e}<\n>", "laptop");
         let (named, unnamed_one) = (named.connected(7), unnamed.connected(8));
         assert_eq!((named.name.as_str(), named.viewer.as_str()), ("Anna Lee", "laptop"));
         let one = std::slice::from_ref(&unnamed_one);
-        assert_eq!(announcement(one), "laptop is connected to this computer");
-        assert!(Question::quit(one).text.starts_with("laptop is connected"));
+        assert_eq!(announcement(one), "laptop is connected");
+        assert_eq!(Question::quit(one).text, "laptop is connected. Quit anyway?");
         let both = [named, unnamed_one];
-        assert_eq!(announcement(&both), "2 people are connected to this computer:\nAnna Lee\nlaptop");
-        assert!(Question::quit(&both).text.starts_with("2 people are connected"));
+        assert_eq!(announcement(&both), "2 people are connected:\nAnna Lee\nlaptop");
+        assert_eq!(Question::quit(&both).text, "2 people are connected. Quit anyway?");
         let ben = Caller::new("Ben", "phone");
-        assert_eq!(small_print(&ben, &[]).unwrap(), "Connecting from phone");
-        let all = "Connecting from phone\nAnna Lee is connected already\nlaptop is connected already";
-        assert_eq!(small_print(&ben, &both).unwrap(), all);
+        assert_eq!(
+            Question::call_from(&ben).text,
+            "Ben wants to talk to you. They will hear your microphone."
+        );
         assert_eq!((unnamed.origin(), unnamed.viewer()), (None, None));
         assert_eq!(Caller::new(&"x".repeat(100), "").who().len(), 40);
     }

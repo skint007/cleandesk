@@ -37,7 +37,6 @@ const IDALWAYS: i32 = 100;
 pub(super) struct Form {
     /// From right to left, with their widths. The keyboard goes through them in the same order.
     buttons: Vec<(i32, &'static str, i32)>,
-    silence: &'static str,
     /// See [`Question::only_here`].
     only_here: bool,
 }
@@ -46,20 +45,19 @@ impl Form {
     /// Whether to let someone in.
     pub fn access() -> Self {
         let buttons = vec![(IDNO, "Decline", 104), (IDYES, "Allow", 104), (IDALWAYS, "Always allow", 124)];
-        Self { buttons, silence: "Without an answer, nobody is let in.", only_here: false }
+        Self { buttons, only_here: false }
     }
 
     pub fn new(question: &Question) -> Self {
         Self {
             buttons: vec![(IDNO, question.no, 104), (IDYES, question.yes, 104)],
-            silence: question.silence,
             only_here: question.only_here,
         }
     }
 
     /// Not a question.
     fn note() -> Self {
-        Self { buttons: Vec::new(), silence: "", only_here: false }
+        Self { buttons: Vec::new(), only_here: false }
     }
 }
 
@@ -306,7 +304,9 @@ impl Notice {
     /// The small print.
     fn details(&self) -> Vec<u16> {
         let seconds = self.time_left().as_secs_f32().round();
-        let time = format!("{} {seconds} seconds left.", self.form.silence);
+        // The first button is the one for no: "Decline" becomes "Declines in 20 seconds".
+        let no = self.form.buttons.first().map_or("", |(_, label, _)| label);
+        let time = format!("{no}s in {seconds} seconds");
         wide(&if self.origin.is_empty() { time } else { format!("{}\n{time}", self.origin) })
     }
 

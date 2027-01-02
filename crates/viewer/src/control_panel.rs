@@ -279,7 +279,7 @@ fn contents(
                     ui.add(egui::Separator::default().spacing(8.0));
                 }
                 let end = if request.takes_over { "They get control" } else { "This goes away" };
-                about(ui, person, &format!("{} would like to take control", name(person)));
+                about(ui, person, &format!("{} wants control", name(person)));
                 line(ui, request);
                 ui.horizontal(|ui| {
                     let (yes, no) = (Answer::HandOver(request.number), Answer::NotNow(request.number));
@@ -289,11 +289,11 @@ fn contents(
                 });
             }
             if more > 0 {
-                ui.label(RichText::new(format!("{more} more would like to take control")).color(DIM));
+                ui.label(RichText::new(format!("{more} more want control")).color(DIM));
             }
         }
         Content::Waiting(person, request) => {
-            about(ui, person, &format!("Waiting for {} to hand over control", name(person)));
+            about(ui, person, &format!("Waiting for {}", name(person)));
             line(ui, request);
             ui.horizontal(|ui| {
                 let is_ready = is_ready(Answer::Cancel);

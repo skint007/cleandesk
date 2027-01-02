@@ -40,7 +40,7 @@ pub(crate) fn name(person: &Participant) -> String {
 /// The name that can be trusted, if it is another one. Always has to be next to [`name`] where the user decides something,
 /// and never in the same line: a name can look like both of them.
 pub(crate) fn origin(person: &Participant) -> Option<String> {
-    person.viewer.as_ref().map(|viewer| format!("Connecting from {}", cut(viewer, VIEWER)))
+    person.viewer.as_ref().map(|viewer| format!("From {}", cut(viewer, VIEWER)))
 }
 
 pub(crate) fn short(name: &str) -> String {
@@ -218,7 +218,7 @@ pub(crate) mod tests {
         assert_eq!(short(&"ä".repeat(40)), "ä".repeat(40));
         assert_eq!(short(&"ä".repeat(41)), "ä".repeat(40) + "…");
         let ben = person(2, "Anna (connecting from anna)", Some("ben"));
-        assert_eq!(origin(&ben).unwrap(), "Connecting from ben");
+        assert_eq!(origin(&ben).unwrap(), "From ben");
     }
 
     #[test]

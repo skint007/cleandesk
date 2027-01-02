@@ -104,13 +104,12 @@ fn contents(
         CallState::Off => return None,
         CallState::Over(reason) => ("The call is over".into(), Some(sentence(reason))),
         CallState::Asking => (
-            format!("Someone at {name} is asked about a call"),
-            Some("Until they answer, your mouse and keyboard do nothing there.".into()),
+            format!("Waiting for someone at {name}"),
+            Some("Your mouse and keyboard are paused until they answer.".into()),
         ),
-        CallState::Offered => (
-            format!("Someone at {name} wants to talk to you"),
-            Some("If you accept, they can hear your microphone.".into()),
-        ),
+        CallState::Offered => {
+            (format!("Someone at {name} wants to talk"), Some("They will hear your microphone.".into()))
+        }
         CallState::On { microphone, .. } => {
             let title = match &own {
                 // From the moment on which it can be.

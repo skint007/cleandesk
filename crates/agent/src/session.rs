@@ -97,8 +97,7 @@ async fn session(
     let prepare = async {
         if asked {
             tx.send(AgentToViewer::AwaitingApproval).await?;
-            // Looked up when it is their turn.
-            let question = async { agent.backend.ask(caller, &agent.connected()).await };
+            let question = agent.backend.ask(caller);
             match agent.desktop.ask(question).await? {
                 Answer::No => bail!("the request was declined or nobody answered"),
                 Answer::Once => {}

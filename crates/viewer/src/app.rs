@@ -401,7 +401,7 @@ impl App {
                 }
                 Dialog::Remove(device) => {
                     ui.heading(format!("Remove {}?", device.name));
-                    ui.label("It can no longer be reached. To add it back, enrol it again with a new code.");
+                    ui.label("To add it back, you need a new code.");
                     ui.horizontal(|ui| {
                         if ui.button("Remove").clicked() {
                             request = Some(ViewerToServer::Remove { device: device.id.clone() });
@@ -416,14 +416,16 @@ impl App {
                         return;
                     };
                     ui.heading(format!("Share {}", device.name));
-                    ui.label("Choose who can see it and connect to it. Admins always can.");
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| self.show_shares(ui, device));
+                    ui.label("Choose who can connect. Admins always can.");
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| self.show_shares(ui, device));
                     ui.add_space(8.0);
                     done = ui.button("Done").clicked();
                 }
                 Dialog::SetOwner(device, owner) => {
                     ui.heading(format!("Who owns {}?", device.name));
-                    ui.label("The owner can connect to it, and share it with others.");
+                    ui.label("The owner can connect and share it.");
                     let name = |id: &Option<PersonId>| {
                         let person = self.people.iter().find(|person| Some(&person.id) == id.as_ref());
                         person.map_or("Nobody", |person| &person.name)
@@ -444,11 +446,11 @@ impl App {
                 }
                 Dialog::SetAdmin(person, admin) => {
                     let (question, effect, action) = if *admin {
-                        let effect = "They can then connect to every computer, and manage people and the server.";
+                        let effect = "They can connect to every computer, and manage people and the server.";
                         (format!("Make {} an admin?", person.name), effect, "Make admin")
                     } else {
-                        let effect = "They then only see their own computers and those that are shared with them. \
-                                      Sessions that are already open go on.";
+                        let effect =
+                            "They will only see their own and shared computers. Open sessions go on.";
                         (format!("Make {} a member?", person.name), effect, "Make member")
                     };
                     ui.heading(question);
@@ -488,10 +490,7 @@ impl App {
                 }
                 Dialog::RemovePerson(person) => {
                     ui.heading(format!("Remove {}?", person.name));
-                    ui.label(
-                        "They can no longer use the server, and need a new invite to come back. A session that is \
-                         already open goes on.",
-                    );
+                    ui.label("They need a new invite to come back. Open sessions go on.");
                     ui.horizontal(|ui| {
                         if ui.button("Remove").clicked() {
                             request = Some(ViewerToServer::RemovePerson { person: person.id.clone() });
@@ -1197,10 +1196,8 @@ impl Remote {
         self.bar.introduce(left);
         let doing = if self.mode == Mode::Pointing { "pointing" } else { "viewing" };
         let text = match other_in_control(everyone).map(people::name) {
-            Some(other) => format!(
-                "You are only {doing}, and {other} has control. Click the arrow in the bar above to ask for it."
-            ),
-            None => format!("You are only {doing}. Click the arrow in the bar above to take control."),
+            Some(other) => format!("{other} has control. Click the arrow above to ask for it."),
+            None => format!("You are only {doing}. Click the arrow above to take control."),
         };
         paint_hint(ui, rect, self.hint_place(), text);
     }
