@@ -260,10 +260,10 @@ control. Whoever wants it while somebody else has it asks them: they have 10 sec
 An admin or the computer's owner gets it even without an answer. The bar shows who is there and who controls, each with
 their own color.
 
-With "Ask first", each person needs a yes of their own, and the question says who is connected already. At the computer,
-one notification names everybody, and the icon's menu can disconnect or call each of them, or disconnect everybody.
-Anybody can choose any name, so the menu also says what the server calls them. To choose "Let them in without asking"
-there, nobody may be connected. Whoever controls the computer can use that menu too, and disconnect the others.
+With "Ask first", each person needs a yes of their own. At the computer, one notification names everybody, and the
+icon's menu can disconnect or call each of them, or disconnect everybody. Anybody can choose any name, so the menu also
+says what the server calls them. To choose "Let them in without asking" there, nobody may be connected. Whoever controls
+the computer can use that menu too, and disconnect the others.
 
 All can look at files and hear the sound, and there is one chat for everybody. Only one person at a time can talk to
 whoever is at the computer. While they do, the sound is off for all.

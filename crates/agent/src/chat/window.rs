@@ -217,13 +217,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let hint = if self.is_cut {
-            Some(
-                "Somebody else has connected, and could read here what was written before. So it is gone."
-                    .into(),
-            )
+            Some("Somebody else connected, so the chat was cleared.".into())
         } else if self.history.iter().next().is_none() {
             let to = names(&self.people);
-            Some(format!("Write to {to}. The chat is gone when nobody is connected any more."))
+            Some(format!("Write to {to}. The chat is not saved."))
         } else {
             None
         };

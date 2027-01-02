@@ -154,7 +154,7 @@ async fn a_request_is_not_answered_by_accident() {
         assert_eq!(test.clicks(), 1);
         test.hear(Some(YOU), &[(7, BEN)], None);
         // With the name that can be trusted.
-        assert!(test.says("Ben would like to take control") && test.says("Connecting from mallory"));
+        assert!(test.says("Ben wants control") && test.says("Connecting from mallory"));
         let yes = test.button(Answer::HandOver(7));
         assert!(test.window.contains(yes));
         // Right away, and again and again. That only makes it take longer.
@@ -253,7 +253,7 @@ async fn everybody_can_be_answered_in_a_small_window() {
         let buttons = test.remote.control_panel.buttons();
         // Next to the chat there is no room for all of them. The admin has to be there.
         assert!(buttons.iter().any(|(answer, _)| *answer == Answer::NotNow(4)));
-        let is_missing = test.says("more would like to take control");
+        let is_missing = test.says("more want control");
         assert_eq!((buttons.len() == 6, is_missing), (!chat, chat), "{}", buttons.len());
         for (answer, area) in buttons {
             assert!(test.window.contains_rect(area), "{chat} {answer:?} {area}");
@@ -294,7 +294,7 @@ async fn losing_control_is_noticed_at_once() {
     test.remote.set_mode(Mode::Controlling);
     test.hear(Some(CLEO), &[(9, YOU)], None);
     assert!(!test.says("You no longer control den"));
-    assert!(test.says("Waiting for Cleo to hand over control") && !test.says("Controlling"));
+    assert!(test.says("Waiting for Cleo") && !test.says("Controlling"));
     test.wait();
     test.sent();
     test.click(test.button(Answer::Cancel));

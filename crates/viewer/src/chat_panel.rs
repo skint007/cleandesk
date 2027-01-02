@@ -114,7 +114,7 @@ impl ChatPanel {
                 let hint = match (chat.iter().next().is_none(), others) {
                     (false, _) => None,
                     (true, false) => {
-                        Some(format!("Write to {name}. The chat is gone when the session ends."))
+                        Some(format!("Write to {name}. The chat is not saved."))
                     }
                     (true, true) => Some(format!(
                         "Everybody who is connected can read this, and whoever is at {name}. You do not see what was \
