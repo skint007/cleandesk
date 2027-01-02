@@ -1,6 +1,8 @@
 use std::fs;
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::task::Poll;
 use std::time::UNIX_EPOCH;
 
@@ -181,8 +183,8 @@ fn a_cancelled_transfer_leaves_only_complete_files() {
         FileMsg::End,
         FileMsg::Done { note: None },
     ];
-    // Checking the folder, one for the folder, three for "a" and four for "b".
-    const STEPS: usize = 9;
+    // Checking the folder, looking for space, one for the folder, three for "a" and four for "b".
+    const STEPS: usize = 10;
     for before_step in [true, false] {
         for cancelled in 0..=STEPS {
             let to = dir();
@@ -194,7 +196,9 @@ fn a_cancelled_transfer_leaves_only_complete_files() {
                 for msg in &msgs {
                     write_msg(&mut here, msg).await.unwrap();
                 }
-                let mut receiving = Box::pin(receive(to.path().to_owned(), &mut there, |_| ()));
+                let look: receive::Look = Arc::new(|_, _| Some(1 << 40));
+                let folder = to.path().to_owned();
+                let mut receiving = Box::pin(receive::receive_with(look, folder, &mut there, |_| ()));
                 for step in 0.. {
                     let (go_on, wait) = std::sync::mpsc::channel::<()>();
                     tokio::task::spawn_blocking(move || wait.recv());
@@ -259,6 +263,181 @@ async fn the_other_side_cannot_fill_the_disk() {
     // Not the way out of it either.
     let (result, _) = receive_all(vec![FileMsg::Total(10), file(), FileMsg::End, FileMsg::Total(99)]).await;
     assert!(result.is_err());
+}
+
+const MB: u64 = 1024 * 1024;
+const RESERVE: u64 = 100 * MB;
+
+/// A small disk that everything in `folder` is on, and what others have written there.
+struct Disk {
+    folder: TempDir,
+    size: u64,
+    others: AtomicU64,
+    /// What it says is free. Some are late to say it.
+    says: AtomicU64,
+    /// How often somebody has looked, and how often they wanted to know it exactly.
+    looks: AtomicUsize,
+    exact: AtomicUsize,
+}
+
+impl Disk {
+    fn new(size: u64) -> Arc<Self> {
+        let (others, looks, exact) = Default::default();
+        Arc::new(Self { folder: dir(), size, others, says: size.into(), looks, exact })
+    }
+
+    fn free(&self) -> u64 {
+        let files = fs::read_dir(self.folder.path()).unwrap();
+        // Not what the folder says, because on Windows, that is out of date for a file that is still open. They can go while
+        // we look.
+        let sizes = files.filter_map(|file| fs::metadata(file.ok()?.path()).ok());
+        self.size - self.others.load(Relaxed) - sizes.map(|file| file.len()).sum::<u64>()
+    }
+
+    /// Starts to send a file to it that is announced with this size.
+    async fn receive(self: &Arc<Self>, name: &str, size: u64, late: bool) -> Sending {
+        let disk = self.clone();
+        let look: receive::Look = Arc::new(move |_, exact| {
+            disk.looks.fetch_add(1, Relaxed);
+            disk.exact.fetch_add(usize::from(exact), Relaxed);
+            if exact || !late {
+                disk.says.store(disk.free(), Relaxed);
+            }
+            Some(disk.says.load(Relaxed))
+        });
+        send_to(look, self.folder.path(), name, size).await
+    }
+}
+
+/// Starts to send a file there that is announced with this size.
+async fn send_to(look: receive::Look, folder: &Path, name: &str, size: u64) -> Sending {
+    let (mut to, mut from) = duplex(1000);
+    let folder = folder.to_owned();
+    let received = tokio::spawn(async move {
+        receive::receive_with(look, folder, &mut from, |_| ()).await.map(|received| received.saved)
+    });
+    write_msg(&mut to, &FileMsg::Total(size)).await.unwrap();
+    write_msg(&mut to, &FileMsg::File { name: name.into(), modified: None }).await.unwrap();
+    Sending { to, received }
+}
+
+struct Sending {
+    to: tokio::io::DuplexStream,
+    received: tokio::task::JoinHandle<Result<Vec<PathBuf>>>,
+}
+
+impl Sending {
+    /// Returns whether the other side still takes it.
+    async fn send(&mut self, size: u64) -> bool {
+        for _ in 0..size / CHUNK as u64 {
+            if write_msg(&mut self.to, &FileMsg::Data(vec![0; CHUNK])).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn finish(mut self) -> Result<Vec<PathBuf>> {
+        for msg in [FileMsg::End, FileMsg::Done { note: None }] {
+            let _ = write_msg(&mut self.to, &msg).await;
+        }
+        self.received.await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn two_transfers_at_once_do_not_fill_the_disk() {
+    for late in [false, true] {
+        // Room for one of them.
+        let disk = Disk::new(RESERVE + 50 * MB);
+        let mut first = disk.receive("first", 40 * MB, late).await;
+        let mut second = disk.receive("second", 40 * MB, late).await;
+        assert!(second.send(2 * MB).await && first.send(28 * MB).await);
+        // It notices although nobody tells it, and long before the disk is full.
+        assert!(!second.send(40 * MB).await);
+        assert!(second.finish().await.unwrap_err().to_string().contains("not enough space"));
+        assert!(disk.free() > RESERVE);
+        // The other one has the room for itself then.
+        assert!(first.send(12 * MB).await);
+        assert_eq!(first.finish().await.unwrap(), [disk.folder.path().join("first")]);
+        assert_eq!(names(disk.folder.path()), ["first"]);
+        assert!(disk.free() >= RESERVE);
+    }
+}
+
+#[tokio::test]
+async fn a_transfer_stops_when_something_else_fills_the_disk() {
+    let disk = Disk::new(RESERVE + 100 * MB);
+    let mut sending = disk.receive("complete", 90 * MB, false).await;
+    assert!(sending.send(10 * MB).await);
+    write_msg(&mut sending.to, &FileMsg::End).await.unwrap();
+    write_msg(&mut sending.to, &FileMsg::File { name: "partial".into(), modified: None }).await.unwrap();
+    assert!(sending.send(10 * MB).await);
+    disk.others.store(75 * MB, Relaxed);
+    assert!(!sending.send(70 * MB).await);
+    assert!(sending.finish().await.unwrap_err().to_string().contains("not enough space"));
+    assert_eq!(names(disk.folder.path()), ["complete"]);
+
+    // It only counts if it is still so when the room is needed.
+    disk.others.store(0, Relaxed);
+    let mut sending = disk.receive("another", 40 * MB, false).await;
+    assert!(sending.send(10 * MB).await);
+    disk.others.store(50 * MB, Relaxed);
+    assert!(sending.send(20 * MB).await);
+    disk.others.store(0, Relaxed);
+    // More than announced.
+    assert!(sending.send(60 * MB).await);
+    sending.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn what_fits_exactly_is_not_refused() {
+    const ITEM_SIZE: u64 = 4096;
+    let disk = Disk::new(RESERVE + 30 * MB + ITEM_SIZE);
+    let mut sending = disk.receive("a", 30 * MB, false).await;
+    assert!(sending.send(30 * MB).await);
+    sending.finish().await.unwrap();
+    assert!(disk.free() >= RESERVE);
+}
+
+#[tokio::test]
+async fn it_does_not_look_more_often_than_it_has_to() {
+    // At the start, and every 64 MB. Exactly only if there is less than there can be without the disk saying so.
+    for (size, expected) in [(1 << 40, (3, 0)), (8 << 30, (6, 3))] {
+        let disk = Disk::new(size);
+        let mut sending = disk.receive("a", 130 * MB, true).await;
+        assert!(sending.send(130 * MB).await);
+        sending.finish().await.unwrap();
+        assert_eq!((disk.looks.load(Relaxed), disk.exact.load(Relaxed)), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_transfer_goes_on_if_another_one_gives_up() {
+    let looks = AtomicUsize::new(0);
+    // Twice at the start, and twice before it waits.
+    let look: receive::Look = Arc::new(move |_, _| {
+        let is_full = (2..4).contains(&looks.fetch_add(1, Relaxed));
+        Some(if is_full { RESERVE } else { RESERVE + 30 * MB })
+    });
+    let to = dir();
+    let mut sending = send_to(look, to.path(), "a", 20 * MB).await;
+    assert!(sending.send(20 * MB).await);
+    sending.finish().await.unwrap();
+}
+
+/// Such as a network folder, at first or at some point.
+#[tokio::test]
+async fn a_disk_that_does_not_say_what_is_free_is_no_reason_to_stop() {
+    for answers in [0, 2] {
+        let looks = AtomicUsize::new(0);
+        let look: receive::Look =
+            Arc::new(move |_, _| (looks.fetch_add(1, Relaxed) < answers).then_some(RESERVE + 30 * MB));
+        let to = dir();
+        let mut sending = send_to(look, to.path(), "a", 20 * MB).await;
+        assert!(sending.send(20 * MB).await);
+        sending.finish().await.unwrap();
+    }
 }
 
 #[tokio::test]

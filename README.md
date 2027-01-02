@@ -301,6 +301,8 @@ Nothing is overwritten: if a name is taken, the copy is called "photo (1).jpg". 
 close the panel, but stop when you disconnect. Files that were not complete by then are deleted. If a file gets shorter
 while it is copied, for example because a program is writing it again, the panel says that the copy is incomplete.
 
+A transfer stops before the disk is full, also if several run at once, so that 100 MB stay free there.
+
 Sending files needs control of the computer. Looking at files and downloading them does not.
 
 The viewer can reach whatever the user who is signed in can reach. On Windows, nobody being signed in means
